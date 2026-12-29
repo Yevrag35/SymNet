@@ -1,3 +1,9 @@
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
+using Microsoft.Extensions.Logging;
+using SymNet.Analysis;
+using SymNet.Mcp;
+
 namespace SymNet;
 
 /// <summary>
@@ -6,13 +12,46 @@ namespace SymNet;
 internal static class Program
 {
 	/// <summary>
-	/// Runs the application.
+	/// Runs the MCP server for one solution until the client disconnects.
 	/// </summary>
-	/// <returns>The process exit code.</returns>
-	private static int Main()
+	/// <param name="args">The command-line arguments, which must be only the path of the solution file.</param>
+	/// <returns>Zero when the server stops normally, or one when the arguments aren't valid.</returns>
+	private static async Task<int> Main(string[] args)
 	{
-		Console.Error.WriteLine("SymNet can't analyze a solution yet.");
+		if (args.Length != 1)
+		{
+			await Console.Error.WriteLineAsync("Usage: SymNet <path of a .slnx or .sln file>");
+			return 1;
+		}
 
-		return 1;
+		string solutionPath = Path.GetFullPath(args[0]);
+		if (!File.Exists(solutionPath))
+		{
+			await Console.Error.WriteLineAsync($"The solution file '{solutionPath}' doesn't exist.");
+			return 1;
+		}
+
+		// Standard output carries the MCP messages, and the transport writes to the underlying stream directly. This
+		// sends any other Console.Write, such as one in a source generator of the analyzed solution, to standard error.
+		Console.SetOut(Console.Error);
+
+		// The usual builder also reads appsettings.json from the current directory. That can be the folder of the
+		// analyzed solution, whose settings must not affect this server.
+		HostApplicationBuilder builder = Host.CreateEmptyApplicationBuilder(settings: null);
+
+		_ = builder.Logging.AddConsole(static options => options.LogToStandardErrorThreshold = LogLevel.Trace);
+
+		// Registered through a factory because the container only disposes objects that it creates.
+		_ = builder.Services.AddSingleton(_ => new SolutionHost(solutionPath));
+
+		_ = builder.Services
+			.AddMcpServer()
+			.WithStdioServerTransport()
+			.WithTools<SolutionTools>();
+
+		using IHost host = builder.Build();
+		await host.RunAsync();
+
+		return 0;
 	}
 }
