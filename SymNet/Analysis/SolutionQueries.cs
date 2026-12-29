@@ -1,4 +1,5 @@
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.FindSymbols;
 
 namespace SymNet.Analysis;
 
@@ -6,10 +7,150 @@ namespace SymNet.Analysis;
 /// Provides the questions that can be asked about a loaded solution.
 /// </summary>
 /// <remarks>
+/// <para>
 /// Results are plain data. They hold no Roslyn objects, so keeping one doesn't keep the solution in memory.
+/// </para>
+/// <para>
+/// Results from different target frameworks of the same project are never merged, because conditional compilation can
+/// make them differ.
+/// </para>
 /// </remarks>
 public static class SolutionQueries
 {
+	private static readonly SymbolDisplayFormat s_typeFormat = new(
+		typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameAndContainingTypesAndNamespaces,
+		genericsOptions: SymbolDisplayGenericsOptions.IncludeTypeParameters);
+
+	private static readonly SymbolDisplayFormat s_memberFormat = new(
+		typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameAndContainingTypesAndNamespaces,
+		genericsOptions: SymbolDisplayGenericsOptions.IncludeTypeParameters
+			| SymbolDisplayGenericsOptions.IncludeTypeConstraints
+			| SymbolDisplayGenericsOptions.IncludeVariance,
+		memberOptions: SymbolDisplayMemberOptions.IncludeAccessibility
+			| SymbolDisplayMemberOptions.IncludeConstantValue
+			| SymbolDisplayMemberOptions.IncludeExplicitInterface
+			| SymbolDisplayMemberOptions.IncludeModifiers
+			| SymbolDisplayMemberOptions.IncludeParameters
+			| SymbolDisplayMemberOptions.IncludeRef
+			| SymbolDisplayMemberOptions.IncludeType,
+		parameterOptions: SymbolDisplayParameterOptions.IncludeDefaultValue
+			| SymbolDisplayParameterOptions.IncludeExtensionThis
+			| SymbolDisplayParameterOptions.IncludeModifiers
+			| SymbolDisplayParameterOptions.IncludeName
+			| SymbolDisplayParameterOptions.IncludeType,
+		propertyStyle: SymbolDisplayPropertyStyle.ShowReadWriteDescriptor,
+		kindOptions: SymbolDisplayKindOptions.IncludeMemberKeyword | SymbolDisplayKindOptions.IncludeTypeKeyword,
+		miscellaneousOptions: SymbolDisplayMiscellaneousOptions.EscapeKeywordIdentifiers
+			| SymbolDisplayMiscellaneousOptions.IncludeNullableReferenceTypeModifier
+			| SymbolDisplayMiscellaneousOptions.UseSpecialTypes);
+
+	/// <summary>
+	/// Finds the types and nested types whose name contains the specified text.
+	/// </summary>
+	/// <param name="loaded">The solution to search.</param>
+	/// <param name="name">
+	/// The text to look for in each type's simple name, ignoring case. Namespaces and type parameters aren't searched.
+	/// </param>
+	/// <param name="maxResults">The highest number of types to return.</param>
+	/// <param name="cancellationToken">The token that cancels the search.</param>
+	/// <returns>The matching types, with one entry for each project and target framework that declares one.</returns>
+	/// <exception cref="AnalysisException">
+	/// Thrown when <paramref name="name"/> is blank or <paramref name="maxResults"/> is less than one.
+	/// </exception>
+	public static async Task<TypeSearchResult> FindTypesAsync(
+		LoadedSolution loaded,
+		string name,
+		int maxResults,
+		CancellationToken cancellationToken)
+	{
+		if (string.IsNullOrWhiteSpace(name))
+		{
+			throw new AnalysisException("The name to search for can't be blank.");
+		}
+
+		if (maxResults < 1)
+		{
+			throw new AnalysisException("The maximum number of results must be at least one.");
+		}
+
+		List<(Project Project, INamedTypeSymbol Type)> matches = [];
+		foreach (Project project in loaded.Solution.Projects)
+		{
+			Compilation? compilation = await project.GetCompilationAsync(cancellationToken);
+			if (compilation is null)
+			{
+				continue;
+			}
+
+			matches.AddRange(compilation
+				.GetSymbolsWithName(
+					candidate => candidate.Contains(name, StringComparison.OrdinalIgnoreCase),
+					SymbolFilter.Type,
+					cancellationToken)
+				.OfType<INamedTypeSymbol>()
+				.Select(type => (project, type)));
+		}
+
+		TypeSummary[] types = [.. matches
+			.OrderByDescending(match => match.Type.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
+			.ThenBy(static match => match.Type.ToDisplayString(s_typeFormat), StringComparer.Ordinal)
+			.ThenBy(match => loaded.GetIdentity(match.Project).ToString(), StringComparer.Ordinal)
+			.Take(maxResults)
+			.Select(match => Summarize(loaded, match.Project, match.Type))];
+
+		return new TypeSearchResult(matches.Count, types, loaded.Problems.Count);
+	}
+
+	/// <summary>
+	/// Finds the classes and structs that implement an interface.
+	/// </summary>
+	/// <remarks>
+	/// The search covers only the compilation that the identity names and the projects that reference it. Another target
+	/// framework of the same project has its own interface, with an identity and implementations of its own.
+	/// </remarks>
+	/// <param name="loaded">The solution to search.</param>
+	/// <param name="interfaceId">The interface's identity.</param>
+	/// <param name="cancellationToken">The token that cancels the search.</param>
+	/// <returns>The interface and the types that implement it.</returns>
+	/// <exception cref="AnalysisException">
+	/// Thrown when <paramref name="interfaceId"/> doesn't identify exactly one type, or identifies a type that isn't an
+	/// interface.
+	/// </exception>
+	public static async Task<ImplementationsResult> FindImplementationsAsync(
+		LoadedSolution loaded,
+		TypeIdentity interfaceId,
+		CancellationToken cancellationToken)
+	{
+		(Project project, INamedTypeSymbol type) = await ResolveTypeAsync(loaded, interfaceId, cancellationToken);
+		if (type.TypeKind != TypeKind.Interface)
+		{
+			throw new AnalysisException(
+				$"'{type.ToDisplayString(s_typeFormat)}' isn't an interface. Its kind is {type.TypeKind}.");
+		}
+
+		IEnumerable<INamedTypeSymbol> implementations = await SymbolFinder.FindImplementationsAsync(
+			type,
+			loaded.Solution,
+			transitive: true,
+			cancellationToken: cancellationToken);
+
+		List<TypeSummary> summaries = [];
+		foreach (INamedTypeSymbol implementation in implementations)
+		{
+			if (loaded.Solution.GetProject(implementation.ContainingAssembly, cancellationToken) is Project owner)
+			{
+				summaries.Add(Summarize(loaded, owner, implementation));
+			}
+		}
+
+		return new ImplementationsResult(
+			Summarize(loaded, project, type),
+			[.. summaries
+				.OrderBy(static summary => summary.Name, StringComparer.Ordinal)
+				.ThenBy(static summary => summary.Id.Project.ToString(), StringComparer.Ordinal)],
+			loaded.Problems.Count);
+	}
+
 	/// <summary>
 	/// Gets the projects of a solution and the problems found while loading it.
 	/// </summary>
@@ -31,5 +172,187 @@ public static class SolutionQueries
 			.OrderBy(static project => project.Id.ToString(), StringComparer.Ordinal)];
 
 		return new SolutionOverview(loaded.FullPath, loaded.LoadedAt, projects, loaded.Problems);
+	}
+
+	/// <summary>
+	/// Gets the members that a type declares in source.
+	/// </summary>
+	/// <param name="loaded">The solution that contains the type.</param>
+	/// <param name="typeId">The type's identity.</param>
+	/// <param name="cancellationToken">The token that cancels the query.</param>
+	/// <returns>The type and its members.</returns>
+	/// <exception cref="AnalysisException">
+	/// Thrown when <paramref name="typeId"/> doesn't identify exactly one type.
+	/// </exception>
+	public static async Task<TypeMembersResult> GetTypeMembersAsync(
+		LoadedSolution loaded,
+		TypeIdentity typeId,
+		CancellationToken cancellationToken)
+	{
+		(Project project, INamedTypeSymbol type) = await ResolveTypeAsync(loaded, typeId, cancellationToken);
+
+		List<MemberSummary> members = [];
+		foreach (ISymbol member in type.GetMembers())
+		{
+			// Roslyn models an extension block as a nested type. Its members belong in the list, not the block itself.
+			if (member is INamedTypeSymbol { TypeKind: TypeKind.Extension } block)
+			{
+				string blockText = block.ToDisplayString(s_memberFormat);
+				members.AddRange(block.GetMembers()
+					.Where(IsWrittenInSource)
+					.Select(blockMember => Summarize(loaded, blockMember, blockText)));
+			}
+			else if (IsWrittenInSource(member))
+			{
+				members.Add(Summarize(loaded, member, extensionBlock: null));
+			}
+		}
+
+		return new TypeMembersResult(Summarize(loaded, project, type), members, loaded.Problems.Count);
+	}
+
+	/// <summary>
+	/// Gets the source file that a type's identity needs.
+	/// </summary>
+	/// <param name="loaded">The solution that contains the type.</param>
+	/// <param name="type">The type.</param>
+	/// <returns>
+	/// The relative path of the source file if the type or a type that contains it has <see langword="file"/>
+	/// accessibility; otherwise, <see langword="null"/>.
+	/// </returns>
+	private static string? GetFileLocalSource(LoadedSolution loaded, INamedTypeSymbol type)
+	{
+		INamedTypeSymbol outermost = type;
+		while (outermost.ContainingType is not null)
+		{
+			outermost = outermost.ContainingType;
+		}
+
+		return outermost.IsFileLocal ? GetLocations(loaded, outermost)[0].File : null;
+	}
+
+	/// <summary>
+	/// Gets the places in source that declare a symbol.
+	/// </summary>
+	/// <param name="loaded">The solution that contains the symbol.</param>
+	/// <param name="symbol">The symbol.</param>
+	/// <returns>The locations, in the order that the compiler reports them.</returns>
+	private static SourceLocation[] GetLocations(LoadedSolution loaded, ISymbol symbol)
+	{
+		return [.. symbol.Locations
+			.Where(static location => location.IsInSource)
+			.Select(static location => location.GetLineSpan())
+			.Select(span => new SourceLocation(loaded.GetRelativePath(span.Path), span.StartLinePosition.Line + 1))];
+	}
+
+	/// <summary>
+	/// Determines whether a member is part of the source, rather than something that the compiler adds.
+	/// </summary>
+	/// <param name="member">The member.</param>
+	/// <returns>
+	/// <see langword="true"/> if the member is written in source and isn't an accessor, which its property or event
+	/// already represents; otherwise, <see langword="false"/>.
+	/// </returns>
+	private static bool IsWrittenInSource(ISymbol member)
+	{
+		return !member.IsImplicitlyDeclared && member is not IMethodSymbol { AssociatedSymbol: not null };
+	}
+
+	/// <summary>
+	/// Finds the type that an identity refers to.
+	/// </summary>
+	/// <param name="loaded">The solution to look in.</param>
+	/// <param name="id">The type's identity.</param>
+	/// <param name="cancellationToken">The token that cancels the lookup.</param>
+	/// <returns>The type, and the project that declares it.</returns>
+	/// <exception cref="AnalysisException">
+	/// Thrown when <paramref name="id"/> doesn't identify exactly one type that its project declares.
+	/// </exception>
+	private static async Task<(Project Project, INamedTypeSymbol Type)> ResolveTypeAsync(
+		LoadedSolution loaded,
+		TypeIdentity id,
+		CancellationToken cancellationToken)
+	{
+		Project? project = loaded.Solution.Projects.SingleOrDefault(project => loaded.GetIdentity(project) == id.Project);
+		if (project is null)
+		{
+			string[] frameworks = [.. loaded.Solution.Projects
+				.Select(loaded.GetIdentity)
+				.Where(candidate => candidate.Path == id.Project.Path)
+				.Select(static candidate => candidate.TargetFramework ?? "none")];
+
+			throw new AnalysisException(frameworks.Length == 0
+				? $"The solution has no project '{id.Project.Path}'."
+				: $"The solution has no project '{id.Project}'. The target frameworks of that project are: {string.Join(", ", frameworks)}.");
+		}
+
+		Compilation? compilation = await project.GetCompilationAsync(cancellationToken);
+
+		// The lookup also searches referenced assemblies, where an unrelated type can have the same ID.
+		INamedTypeSymbol[] matches = compilation is null
+			? []
+			: [.. DocumentationCommentId.GetSymbolsForDeclarationId(id.DocumentationId, compilation)
+				.OfType<INamedTypeSymbol>()
+				.Where(type => SymbolEqualityComparer.Default.Equals(type.ContainingAssembly, compilation.Assembly))
+				.Where(type => id.SourceFile is null || GetFileLocalSource(loaded, type) == id.SourceFile)];
+
+		return matches.Length switch
+		{
+			1 => (project, matches[0]),
+			0 => throw new AnalysisException($"The project '{id.Project}' doesn't declare a type with the ID '{id.DocumentationId}'."),
+			_ => throw new AnalysisException(
+				$"The project '{id.Project}' declares {matches.Length} file-local types with the ID '{id.DocumentationId}'. "
+					+ $"Specify the source file, which is one of: {string.Join(", ", matches.Select(type => GetFileLocalSource(loaded, type)))}."),
+		};
+	}
+
+	/// <summary>
+	/// Creates the summary of a member.
+	/// </summary>
+	/// <param name="loaded">The solution that contains the member.</param>
+	/// <param name="member">The member.</param>
+	/// <param name="extensionBlock">
+	/// The text of the extension block that declares the member, or <see langword="null"/> if it isn't in one.
+	/// </param>
+	/// <returns>The summary.</returns>
+	private static MemberSummary Summarize(LoadedSolution loaded, ISymbol member, string? extensionBlock)
+	{
+		string kind = member switch
+		{
+			INamedTypeSymbol type => type.TypeKind.ToString(),
+			IMethodSymbol { MethodKind: MethodKind.Ordinary } => "Method",
+			IMethodSymbol method => method.MethodKind.ToString(),
+			_ => member.Kind.ToString(),
+		};
+
+		return new MemberSummary(
+			kind,
+			member.ToDisplayString(s_memberFormat),
+			member.GetDocumentationCommentId(),
+			extensionBlock,
+			GetLocations(loaded, member));
+	}
+
+	/// <summary>
+	/// Creates the summary of a type.
+	/// </summary>
+	/// <param name="loaded">The solution that contains the type.</param>
+	/// <param name="project">The project that declares the type.</param>
+	/// <param name="type">The type.</param>
+	/// <returns>The summary.</returns>
+	private static TypeSummary Summarize(LoadedSolution loaded, Project project, INamedTypeSymbol type)
+	{
+		// The ID is only null for symbols that source can't declare, such as an array type.
+		TypeIdentity id = new(
+			loaded.GetIdentity(project),
+			type.GetDocumentationCommentId()!,
+			GetFileLocalSource(loaded, type));
+
+		return new TypeSummary(
+			id,
+			type.ToDisplayString(s_typeFormat),
+			type.TypeKind.ToString(),
+			type.DeclaredAccessibility.ToString(),
+			GetLocations(loaded, type));
 	}
 }

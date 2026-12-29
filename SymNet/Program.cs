@@ -45,9 +45,9 @@ internal static class Program
 		_ = builder.Services.AddSingleton(_ => new SolutionHost(solutionPath));
 
 		_ = builder.Services
-			.AddMcpServer()
+			.AddMcpServer(static options => options.ServerInstructions = SolutionTools.ServerInstructions)
 			.WithStdioServerTransport()
-			.WithTools<SolutionTools>();
+			.WithTools<SolutionTools>(SolutionTools.SerializerOptions);
 
 		using IHost host = builder.Build();
 		await host.RunAsync();

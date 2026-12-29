@@ -1,0 +1,13 @@
+namespace SymNet.Analysis;
+
+/// <summary>
+/// Represents the types that match a search.
+/// </summary>
+/// <param name="TotalMatches">
+/// The number of types that match, which is higher than the number returned when the search reached its limit.
+/// </param>
+/// <param name="Types">The matching types, with exact name matches first.</param>
+/// <param name="LoadProblemCount">
+/// The number of problems found while loading the solution. When it isn't zero, matches can be missing.
+/// </param>
+public sealed record TypeSearchResult(int TotalMatches, IReadOnlyList<TypeSummary> Types, int LoadProblemCount);

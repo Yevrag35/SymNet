@@ -16,7 +16,7 @@ namespace SymNet.Analysis;
 /// <param name="TargetFramework">
 /// The target framework moniker, such as <c>net11.0</c>, or <see langword="null"/> if the project doesn't have one.
 /// </param>
-public sealed record ProjectIdentity(string Path, string? TargetFramework)
+public sealed record ProjectIdentity(string Path, string? TargetFramework = null)
 {
 	/// <summary>
 	/// Returns the project path, followed by the target framework if there is one.

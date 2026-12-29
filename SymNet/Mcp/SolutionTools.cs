@@ -1,4 +1,7 @@
 using System.ComponentModel;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using System.Text.Json.Serialization;
 using ModelContextProtocol;
 using ModelContextProtocol.Server;
 using SymNet.Analysis;
@@ -14,7 +17,31 @@ namespace SymNet.Mcp;
 /// </remarks>
 public sealed class SolutionTools
 {
+	/// <summary>
+	/// The guidance that a client receives about the server as a whole when it connects.
+	/// </summary>
+	public const string ServerInstructions = """
+		SymNet answers questions about one .NET solution from the C# compiler's own view of the code. Prefer it to text
+		search for finding types, members, and interface implementations. Start with find_types, then pass the id of a
+		result to the other tools. Results describe the source as it was when the solution was last loaded, so call
+		reload_solution after files change.
+		""";
+
 	private readonly SolutionHost _host;
+
+	/// <summary>
+	/// Gets the options that convert arguments and results to and from JSON.
+	/// </summary>
+	/// <remarks>
+	/// The default encoder escapes characters such as <c>&lt;</c> and <c>`</c>, which makes generic names hard to read
+	/// and IDs hard to copy. That only protects JSON embedded in HTML, and results are never used that way.
+	/// </remarks>
+	/// <value>The options to register the tools with.</value>
+	public static JsonSerializerOptions SerializerOptions { get; } = new(McpJsonUtilities.DefaultOptions)
+	{
+		DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+		Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+	};
 
 	/// <summary>
 	/// Initializes a new <see cref="SolutionTools"/> instance that queries the specified host.
@@ -23,6 +50,78 @@ public sealed class SolutionTools
 	public SolutionTools(SolutionHost host)
 	{
 		_host = host;
+	}
+
+	/// <summary>
+	/// Finds the types that implement an interface.
+	/// </summary>
+	/// <param name="interfaceId">The interface's identity.</param>
+	/// <param name="cancellationToken">The token that cancels the call.</param>
+	/// <returns>The interface and the types that implement it.</returns>
+	/// <exception cref="McpException">
+	/// Thrown when the solution can't be loaded, or the identity isn't that of an interface.
+	/// </exception>
+	[McpServerTool(Name = "find_implementations", ReadOnly = true, OpenWorld = false)]
+	[Description("""
+		Finds the classes and structs that implement an interface declared in the solution, including those that get it
+		from a base class or a derived interface. The search covers one target framework of the interface's project and
+		the projects that reference it. For another target framework, call this again with that framework's id.
+		""")]
+	public Task<ImplementationsResult> FindImplementationsAsync(
+		[Description("The interface's id object, copied unchanged from a find_types result.")] TypeIdentity interfaceId,
+		CancellationToken cancellationToken)
+	{
+		return this.QueryAsync(
+			loaded => SolutionQueries.FindImplementationsAsync(loaded, interfaceId, cancellationToken),
+			cancellationToken);
+	}
+
+	/// <summary>
+	/// Finds types by name.
+	/// </summary>
+	/// <param name="name">The text that the type's name must contain.</param>
+	/// <param name="maxResults">The highest number of types to return.</param>
+	/// <param name="cancellationToken">The token that cancels the call.</param>
+	/// <returns>The matching types.</returns>
+	/// <exception cref="McpException">Thrown when the solution can't be loaded or an argument isn't valid.</exception>
+	[McpServerTool(Name = "find_types", ReadOnly = true, OpenWorld = false)]
+	[Description("""
+		Finds the types declared in the solution whose name contains the given text, ignoring case. Each result has an
+		id that the other tools accept. A type in a project that targets several frameworks appears once for each,
+		because conditional compilation can give each one different members. Types from NuGet packages and the .NET
+		libraries aren't included.
+		""")]
+	public Task<TypeSearchResult> FindTypesAsync(
+		[Description("All or part of the type's simple name, without its namespace or type parameters.")] string name,
+		CancellationToken cancellationToken,
+		[Description("The highest number of types to return. Compare totalMatches to see whether any were left out.")] int maxResults = 50)
+	{
+		return this.QueryAsync(
+			loaded => SolutionQueries.FindTypesAsync(loaded, name, maxResults, cancellationToken),
+			cancellationToken);
+	}
+
+	/// <summary>
+	/// Gets the members that a type declares.
+	/// </summary>
+	/// <param name="typeId">The type's identity.</param>
+	/// <param name="cancellationToken">The token that cancels the call.</param>
+	/// <returns>The type and its members.</returns>
+	/// <exception cref="McpException">
+	/// Thrown when the solution can't be loaded, or the identity isn't that of a type in it.
+	/// </exception>
+	[McpServerTool(Name = "get_type_members", ReadOnly = true, OpenWorld = false)]
+	[Description("""
+		Gets the members that a type declares in source, with their signatures and locations. Inherited members and
+		members that the compiler adds aren't included.
+		""")]
+	public Task<TypeMembersResult> GetTypeMembersAsync(
+		[Description("The type's id object, copied unchanged from a find_types or find_implementations result.")] TypeIdentity typeId,
+		CancellationToken cancellationToken)
+	{
+		return this.QueryAsync(
+			loaded => SolutionQueries.GetTypeMembersAsync(loaded, typeId, cancellationToken),
+			cancellationToken);
 	}
 
 	/// <summary>
@@ -43,24 +142,60 @@ public sealed class SolutionTools
 	}
 
 	/// <summary>
-	/// Runs a query and passes the message of an expected failure on to the client.
+	/// Loads the solution again from disk.
 	/// </summary>
-	/// <remarks>
-	/// The MCP SDK only shows the client the message of an <see cref="McpException"/>. It replaces the message of any
-	/// other exception with generic text.
-	/// </remarks>
+	/// <param name="cancellationToken">The token that cancels the call.</param>
+	/// <returns>The projects and the problems found while loading them.</returns>
+	/// <exception cref="McpException">Thrown when the solution can't be loaded.</exception>
+	[McpServerTool(Name = "reload_solution", Destructive = false, Idempotent = true, OpenWorld = false)]
+	[Description("""
+		Loads the solution again from disk. The other tools answer from the source as it was when the solution was last
+		loaded, so call this after source or project files change and before relying on their results. Returns the same
+		information as list_projects.
+		""")]
+	public Task<SolutionOverview> ReloadSolutionAsync(CancellationToken cancellationToken)
+	{
+		return TranslateFailuresAsync(async () =>
+		{
+			await _host.ReloadAsync(cancellationToken);
+
+			return await _host.QueryAsync(
+				static loaded => Task.FromResult(SolutionQueries.GetOverview(loaded)),
+				cancellationToken);
+		});
+	}
+
+	/// <summary>
+	/// Runs a query against the solution.
+	/// </summary>
 	/// <typeparam name="TResult">The type of the query's result.</typeparam>
 	/// <param name="query">The query to run.</param>
 	/// <param name="cancellationToken">The token that cancels the query.</param>
 	/// <returns>The query's result.</returns>
 	/// <exception cref="McpException">Thrown when the query fails for a reason that the client can act on.</exception>
-	private async Task<TResult> QueryAsync<TResult>(
+	private Task<TResult> QueryAsync<TResult>(
 		Func<LoadedSolution, Task<TResult>> query,
 		CancellationToken cancellationToken)
 	{
+		return TranslateFailuresAsync(() => _host.QueryAsync(query, cancellationToken));
+	}
+
+	/// <summary>
+	/// Runs an operation and passes the message of an expected failure on to the client.
+	/// </summary>
+	/// <remarks>
+	/// The MCP SDK only shows the client the message of an <see cref="McpException"/>. It replaces the message of any
+	/// other exception with generic text.
+	/// </remarks>
+	/// <typeparam name="TResult">The type of the operation's result.</typeparam>
+	/// <param name="operation">The operation to run.</param>
+	/// <returns>The operation's result.</returns>
+	/// <exception cref="McpException">Thrown when the operation fails for a reason that the client can act on.</exception>
+	private static async Task<TResult> TranslateFailuresAsync<TResult>(Func<Task<TResult>> operation)
+	{
 		try
 		{
-			return await _host.QueryAsync(query, cancellationToken);
+			return await operation();
 		}
 		catch (AnalysisException exception)
 		{

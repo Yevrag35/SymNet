@@ -5,7 +5,11 @@ namespace SymNet.Analysis;
 /// </summary>
 /// <remarks>
 /// <para>
-/// The members are thread-safe. Queries run one at a time.
+/// Queries and reloads are thread-safe, and run one at a time. A reload waits for the current query to finish, so the
+/// solution that a query is using is never disposed.
+/// </para>
+/// <para>
+/// The solution doesn't follow changes on disk. Queries see the source as it was when the solution was last loaded.
 /// </para>
 /// </remarks>
 public sealed class SolutionHost : IDisposable
@@ -47,6 +51,33 @@ public sealed class SolutionHost : IDisposable
 			_current ??= await LoadedSolution.LoadAsync(_solutionPath, cancellationToken);
 
 			return await query(_current);
+		}
+		finally
+		{
+			_ = _gate.Release();
+		}
+	}
+
+	/// <summary>
+	/// Discards the loaded solution and loads it again from disk.
+	/// </summary>
+	/// <remarks>
+	/// If loading fails or is canceled, the previous solution isn't kept. The next query tries to load it again, so a
+	/// query never returns outdated results after a failed reload.
+	/// </remarks>
+	/// <param name="cancellationToken">The token that cancels waiting and loading.</param>
+	/// <returns>The task that completes when the solution has been loaded.</returns>
+	/// <exception cref="AnalysisException">Thrown when the solution can't be loaded.</exception>
+	/// <exception cref="OperationCanceledException">Thrown when the operation is canceled.</exception>
+	public async Task ReloadAsync(CancellationToken cancellationToken)
+	{
+		await _gate.WaitAsync(cancellationToken);
+		try
+		{
+			// Disposing first also means that two copies of the solution are never in memory together.
+			_current?.Dispose();
+			_current = null;
+			_current = await LoadedSolution.LoadAsync(_solutionPath, cancellationToken);
 		}
 		finally
 		{

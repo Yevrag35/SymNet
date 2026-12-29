@@ -1,0 +1,240 @@
+using SymNet.Analysis;
+
+namespace SymNet.Tests;
+
+public sealed class SolutionQueriesTests
+{
+	private static readonly ProjectIdentity s_legacy = new("Legacy/Shapes.csproj", "net10.0");
+	private static readonly ProjectIdentity s_rendering = new("Rendering/Rendering.csproj", "net11.0");
+	private static readonly ProjectIdentity s_shapesNet10 = new("Shapes/Shapes.csproj", "net10.0");
+	private static readonly ProjectIdentity s_shapesNet11 = new("Shapes/Shapes.csproj", "net11.0");
+
+	private readonly LoadedSolution _loaded;
+
+	public SolutionQueriesTests(SampleSolutionFixture sample)
+	{
+		_loaded = sample.Loaded;
+	}
+
+	[Fact]
+	public async Task Find_types_keeps_projects_and_target_frameworks_apart()
+	{
+		TypeSearchResult result = await this.FindTypesAsync("Circle");
+
+		Assert.Equal(
+			[
+				("Shapes.Circle", s_legacy),
+				("Shapes.Circle", s_shapesNet10),
+				("Shapes.Circle", s_shapesNet11),
+				("Rendering.CircleRenderer", s_rendering),
+				("Rendering.LabeledCircle", s_rendering),
+			],
+			result.Types.Select(static type => (type.Name, type.Id.Project)));
+	}
+
+	[Fact]
+	public async Task Find_types_omits_a_type_from_a_target_framework_that_does_not_compile_it()
+	{
+		TypeSearchResult result = await this.FindTypesAsync("hexagon");
+
+		Assert.Equal(s_shapesNet11, Assert.Single(result.Types).Id.Project);
+	}
+
+	[Fact]
+	public async Task Find_types_includes_nested_generic_types_and_every_part_of_a_partial_type()
+	{
+		TypeSummary layer = Assert.Single((await this.FindTypesAsync("Layer")).Types);
+		TypeSummary canvas = Assert.Single((await this.FindTypesAsync("Canvas")).Types);
+
+		Assert.Equal("Rendering.Canvas.Layer<TShape>", layer.Name);
+		Assert.Equal("T:Rendering.Canvas.Layer`1", layer.Id.DocumentationId);
+		Assert.Equal(
+			["Rendering/Canvas-Drawing.cs", "Rendering/Canvas.cs"],
+			canvas.Locations.Select(static location => location.File).Order(StringComparer.Ordinal));
+	}
+
+	[Fact]
+	public async Task Find_types_reports_how_many_matches_the_limit_left_out()
+	{
+		TypeSearchResult result = await SolutionQueries.FindTypesAsync(
+			_loaded,
+			"Circle",
+			maxResults: 2,
+			TestContext.Current.CancellationToken);
+
+		Assert.Equal(5, result.TotalMatches);
+		Assert.Equal(2, result.Types.Count);
+	}
+
+	[Fact]
+	public async Task Every_type_found_resolves_back_to_itself()
+	{
+		foreach (string name in new[] { "Circle", "Shape", "Square", "Canvas", "Layer", "Helper", "Size", "Render" })
+		{
+			foreach (TypeSummary type in (await this.FindTypesAsync(name)).Types)
+			{
+				TypeMembersResult members = await this.GetMembersAsync(type.Id);
+
+				Assert.Equivalent(type, members.Type, strict: true);
+			}
+		}
+	}
+
+	[Fact]
+	public async Task File_local_types_with_the_same_id_are_told_apart_by_their_source_file()
+	{
+		TypeSearchResult result = await this.FindTypesAsync("Helper");
+
+		Assert.Equal(2, result.Types.Count);
+		Assert.Single(result.Types.Select(static type => type.Id.DocumentationId).Distinct());
+
+		TypeSummary second = Assert.Single(result.Types, static type => type.Id.SourceFile == "Rendering/FileLocalB.cs");
+		TypeMembersResult members = await this.GetMembersAsync(second.Id);
+		Assert.Equal("public int FromB { get; set; }", Assert.Single(members.Members).Signature);
+
+		AnalysisException exception = await Assert.ThrowsAsync<AnalysisException>(() =>
+			this.GetMembersAsync(second.Id with { SourceFile = null }));
+		Assert.Contains("Rendering/FileLocalA.cs, Rendering/FileLocalB.cs", exception.Message);
+	}
+
+	[Fact]
+	public async Task Members_differ_between_the_target_frameworks_of_one_type()
+	{
+		TypeMembersResult net10 = await this.GetMembersAsync(new TypeIdentity(s_shapesNet10, "T:Shapes.IShape"));
+		TypeMembersResult net11 = await this.GetMembersAsync(new TypeIdentity(s_shapesNet11, "T:Shapes.IShape"));
+
+		Assert.Equal(["double Area { get; }"], net10.Members.Select(static member => WithoutModifiers(member)));
+		Assert.Equal(
+			["double Area { get; }", "string Describe()"],
+			net11.Members.Select(static member => WithoutModifiers(member)));
+
+		// Interface members are always public and abstract, so the modifiers aren't what this test is about.
+		static string WithoutModifiers(MemberSummary member)
+		{
+			return member.Signature.Replace("public ", "").Replace("abstract ", "");
+		}
+	}
+
+	[Fact]
+	public async Task Members_are_the_ones_written_in_source()
+	{
+		TypeMembersResult circle = await this.GetMembersAsync(new TypeIdentity(s_shapesNet11, "T:Shapes.Circle"));
+
+		Assert.Equal(
+			[
+				("Field", "private readonly double _radius"),
+				("Constructor", "public Circle(double radius)"),
+				("Event", "public event System.EventHandler? Resized"),
+				("Property", "public double Area { get; }"),
+				("Method", "public string Describe()"),
+				("Method", "public string Describe(string prefix)"),
+				("Method", "public void Resize()"),
+			],
+			circle.Members.Select(static member => (member.Kind, member.Signature)));
+	}
+
+	[Fact]
+	public async Task Members_of_a_record_include_its_positional_properties_but_nothing_synthesized()
+	{
+		TypeMembersResult size = await this.GetMembersAsync(new TypeIdentity(s_rendering, "T:Rendering.Size"));
+
+		Assert.Equal(
+			[
+				"Constructor: public Size(double Width, double Height)",
+				"Field: public const double Unit = 1",
+				"Property: public double Height { get; init; }",
+				"Property: public double Width { get; init; }",
+				"UserDefinedOperator: public static Rendering.Size operator +(Rendering.Size left, Rendering.Size right)",
+			],
+			size.Members.Select(static member => $"{member.Kind}: {member.Signature}").Order(StringComparer.Ordinal));
+	}
+
+	[Fact]
+	public async Task Members_of_an_extension_block_name_the_block()
+	{
+		TypeMembersResult extensions = await this.GetMembersAsync(
+			new TypeIdentity(s_rendering, "T:Rendering.ShapeExtensions"));
+
+		Assert.Equal(
+			["public bool IsEmpty { get; }", "public double Scale(double factor)"],
+			extensions.Members.Select(static member => member.Signature));
+		Assert.All(extensions.Members, static member =>
+			Assert.Equal("Rendering.ShapeExtensions.extension(Shapes.IShape)", member.ExtensionBlock));
+	}
+
+	[Fact]
+	public async Task Implementations_stay_within_the_target_framework_of_the_interface()
+	{
+		ImplementationsResult net10 = await this.FindImplementationsAsync(new TypeIdentity(s_shapesNet10, "T:Shapes.IShape"));
+		ImplementationsResult net11 = await this.FindImplementationsAsync(new TypeIdentity(s_shapesNet11, "T:Shapes.IShape"));
+		ImplementationsResult legacy = await this.FindImplementationsAsync(new TypeIdentity(s_legacy, "T:Shapes.IShape"));
+
+		Assert.Equal(
+			[("Shapes.Circle", s_shapesNet10)],
+			net10.Implementations.Select(static type => (type.Name, type.Id.Project)));
+		Assert.Equal(
+			[
+				("Rendering.LabeledCircle", s_rendering),
+				("Shapes.Circle", s_shapesNet11),
+				("Shapes.Hexagon", s_shapesNet11),
+				("Shapes.Square", s_shapesNet11),
+			],
+			net11.Implementations.Select(static type => (type.Name, type.Id.Project)));
+		Assert.Equal(
+			[("Shapes.Circle", s_legacy)],
+			legacy.Implementations.Select(static type => (type.Name, type.Id.Project)));
+	}
+
+	[Fact]
+	public async Task Implementations_of_a_generic_interface_include_types_that_close_it()
+	{
+		ImplementationsResult result = await this.FindImplementationsAsync(
+			new TypeIdentity(s_rendering, "T:Rendering.IRenderer`1"));
+
+		Assert.Equal("Rendering.CircleRenderer", Assert.Single(result.Implementations).Name);
+	}
+
+	[Fact]
+	public async Task Implementations_reject_a_type_that_is_not_an_interface()
+	{
+		AnalysisException exception = await Assert.ThrowsAsync<AnalysisException>(() =>
+			this.FindImplementationsAsync(new TypeIdentity(s_shapesNet11, "T:Shapes.Circle")));
+
+		Assert.Contains("isn't an interface", exception.Message);
+	}
+
+	[Theory]
+	[InlineData("Nowhere/Nowhere.csproj", "net11.0", "T:Shapes.Circle", "has no project 'Nowhere/Nowhere.csproj'")]
+	[InlineData("Shapes/Shapes.csproj", null, "T:Shapes.Circle", "are: net10.0, net11.0")]
+	[InlineData("Shapes/Shapes.csproj", "net10.0", "T:Shapes.Hexagon", "doesn't declare a type")]
+	[InlineData("Rendering/Rendering.csproj", "net11.0", "T:Shapes.Circle", "doesn't declare a type")]
+	[InlineData("Rendering/Rendering.csproj", "net11.0", "T:System.String", "doesn't declare a type")]
+	[InlineData("Rendering/Rendering.csproj", "net11.0", "not an ID", "doesn't declare a type")]
+	public async Task An_identity_that_does_not_match_one_type_is_an_error(
+		string path,
+		string? targetFramework,
+		string documentationId,
+		string expectedMessage)
+	{
+		TypeIdentity id = new(new ProjectIdentity(path, targetFramework), documentationId);
+
+		AnalysisException exception = await Assert.ThrowsAsync<AnalysisException>(() => this.GetMembersAsync(id));
+
+		Assert.Contains(expectedMessage, exception.Message);
+	}
+
+	private Task<ImplementationsResult> FindImplementationsAsync(TypeIdentity id)
+	{
+		return SolutionQueries.FindImplementationsAsync(_loaded, id, TestContext.Current.CancellationToken);
+	}
+
+	private Task<TypeSearchResult> FindTypesAsync(string name)
+	{
+		return SolutionQueries.FindTypesAsync(_loaded, name, maxResults: 50, TestContext.Current.CancellationToken);
+	}
+
+	private Task<TypeMembersResult> GetMembersAsync(TypeIdentity id)
+	{
+		return SolutionQueries.GetTypeMembersAsync(_loaded, id, TestContext.Current.CancellationToken);
+	}
+}

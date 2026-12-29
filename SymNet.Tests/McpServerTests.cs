@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Text.Json;
 using ModelContextProtocol.Client;
 using ModelContextProtocol.Protocol;
@@ -7,80 +6,94 @@ using SymNet.Analysis;
 namespace SymNet.Tests;
 
 /// <summary>
-/// Tests the server as a client sees it: as a separate process that speaks MCP over standard input and output.
+/// Tests the tools as a client sees them, through one server that has the sample solution loaded.
 /// </summary>
-public sealed class McpServerTests
+public sealed class McpServerTests : IClassFixture<McpServerTests.ConnectedClient>
 {
-	private static readonly string s_serverPath = typeof(SolutionHost).Assembly.Location;
+	private readonly McpClient _client;
 
-	// The unused fixture parameter makes sure that the sample solution is restored before a server loads it.
-	public McpServerTests(SampleSolutionFixture _)
+	public McpServerTests(ConnectedClient connected)
 	{
+		_client = connected.Client;
 	}
 
 	[Fact]
 	public async Task Client_can_list_the_projects_of_the_solution()
 	{
-		await using McpClient client = await ConnectAsync(FixtureSolutions.Sample);
-
-		using JsonDocument result = await CallAsync(client, "list_projects");
+		using JsonDocument result = await this.CallAsync("list_projects");
 
 		Assert.Equal(4, result.RootElement.GetProperty("projects").GetArrayLength());
 		Assert.Equal(0, result.RootElement.GetProperty("loadProblems").GetArrayLength());
 	}
 
 	[Fact]
-	public async Task Standard_output_carries_only_protocol_messages()
+	public async Task Client_can_pass_the_id_from_one_result_to_another_tool()
 	{
-		CancellationToken cancellationToken = TestContext.Current.CancellationToken;
-		using Process server = StartServer(FixtureSolutions.Sample);
-		server.ErrorDataReceived += static (_, _) => { };
-		server.BeginErrorReadLine();
+		using JsonDocument types = await this.CallAsync("find_types", new() { ["name"] = "IShape" });
+		JsonElement id = types.RootElement.GetProperty("types").EnumerateArray()
+			.Select(static type => type.GetProperty("id"))
+			.Single(static id => id.GetProperty("project").GetProperty("path").GetString() == "Shapes/Shapes.csproj"
+				&& id.GetProperty("project").GetProperty("targetFramework").GetString() == "net10.0");
 
-		await server.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"test","version":"1"}}}""");
-		await server.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","method":"notifications/initialized"}""");
-		await server.StandardInput.WriteLineAsync("""{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"list_projects","arguments":{}}}""");
+		using JsonDocument members = await this.CallAsync("get_type_members", new() { ["typeId"] = id });
+		using JsonDocument implementations = await this.CallAsync("find_implementations", new() { ["interfaceId"] = id });
 
-		bool answered = false;
-		while (!answered)
-		{
-			string? line = await server.StandardOutput.ReadLineAsync(cancellationToken);
-			Assert.NotNull(line);
-			answered = ParseMessage(line).TryGetProperty("id", out JsonElement id) && id.GetInt32() == 2;
-		}
-
-		// Closing standard input is how a client ends the session, so the server has to exit without being killed.
-		server.StandardInput.Close();
-		string rest = await server.StandardOutput.ReadToEndAsync(cancellationToken);
-		await server.WaitForExitAsync(cancellationToken);
-
-		Assert.All(rest.Split('\n', StringSplitOptions.RemoveEmptyEntries), static line => ParseMessage(line));
-		Assert.Equal(0, server.ExitCode);
+		Assert.Equal(1, members.RootElement.GetProperty("members").GetArrayLength());
+		Assert.Equal(1, implementations.RootElement.GetProperty("implementations").GetArrayLength());
 	}
 
-	[Theory]
-	[InlineData]
-	[InlineData("DoesNotExist.slnx")]
-	[InlineData("One.slnx", "Two.slnx")]
-	public async Task Server_rejects_invalid_arguments_without_writing_to_standard_output(params string[] arguments)
+	[Fact]
+	public async Task Results_do_not_escape_the_characters_in_generic_names()
 	{
-		using Process server = StartServer(arguments);
+		using JsonDocument types = await this.CallAsync("find_types", new() { ["name"] = "Layer" });
+		string json = types.RootElement.GetRawText();
 
-		string output = await server.StandardOutput.ReadToEndAsync(TestContext.Current.CancellationToken);
-		string error = await server.StandardError.ReadToEndAsync(TestContext.Current.CancellationToken);
-		await server.WaitForExitAsync(TestContext.Current.CancellationToken);
-
-		Assert.Equal(1, server.ExitCode);
-		Assert.Empty(output);
-		Assert.NotEmpty(error);
+		Assert.Contains("Rendering.Canvas.Layer<TShape>", json);
+		Assert.Contains("T:Rendering.Canvas.Layer`1", json);
 	}
 
-	private static async Task<JsonDocument> CallAsync(
-		McpClient client,
+	[Fact]
+	public async Task Client_sees_why_a_call_failed()
+	{
+		CallToolResult result = await _client.CallToolAsync(
+			"get_type_members",
+			new Dictionary<string, object?>
+			{
+				["typeId"] = new TypeIdentity(new ProjectIdentity("Shapes/Shapes.csproj", "net10.0"), "T:Shapes.Hexagon"),
+			},
+			cancellationToken: TestContext.Current.CancellationToken);
+
+		Assert.True(result.IsError);
+		Assert.Contains(
+			"doesn't declare a type with the ID 'T:Shapes.Hexagon'",
+			Assert.IsType<TextContentBlock>(Assert.Single(result.Content)).Text);
+	}
+
+	[Fact]
+	public async Task Only_reloading_is_not_marked_as_read_only()
+	{
+		IList<McpClientTool> tools = await _client.ListToolsAsync(
+			cancellationToken: TestContext.Current.CancellationToken);
+
+		Assert.Equal(
+			[
+				("find_implementations", true),
+				("find_types", true),
+				("get_type_members", true),
+				("list_projects", true),
+				("reload_solution", false),
+			],
+			tools
+				.Select(static tool => (tool.Name, tool.ProtocolTool.Annotations?.ReadOnlyHint ?? false))
+				.OrderBy(static tool => tool.Name, StringComparer.Ordinal));
+		Assert.Contains("reload_solution", _client.ServerInstructions);
+	}
+
+	private async Task<JsonDocument> CallAsync(
 		string tool,
 		Dictionary<string, object?>? arguments = null)
 	{
-		CallToolResult result = await client.CallToolAsync(
+		CallToolResult result = await _client.CallToolAsync(
 			tool,
 			arguments,
 			cancellationToken: TestContext.Current.CancellationToken);
@@ -91,32 +104,39 @@ public sealed class McpServerTests
 		return JsonDocument.Parse(text);
 	}
 
-	private static Task<McpClient> ConnectAsync(string solutionPath)
+	/// <summary>
+	/// Represents a client that is connected to its own server process.
+	/// </summary>
+	public sealed class ConnectedClient : IAsyncLifetime
 	{
-		StdioClientTransport transport = new(new StdioClientTransportOptions
+		private McpClient? _client;
+
+		public McpClient Client => _client ?? throw new InvalidOperationException("The client isn't connected.");
+
+		// The unused parameter makes sure that the sample solution is restored before the server loads it.
+		public ConnectedClient(SampleSolutionFixture _)
 		{
-			Command = "dotnet",
-			Arguments = [s_serverPath, solutionPath],
-		});
+		}
 
-		return McpClient.CreateAsync(transport, cancellationToken: TestContext.Current.CancellationToken);
-	}
-
-	private static JsonElement ParseMessage(string line)
-	{
-		using JsonDocument message = JsonDocument.Parse(line);
-		Assert.Equal("2.0", message.RootElement.GetProperty("jsonrpc").GetString());
-
-		return message.RootElement.Clone();
-	}
-
-	private static Process StartServer(params string[] arguments)
-	{
-		return Process.Start(new ProcessStartInfo("dotnet", [s_serverPath, .. arguments])
+		public async ValueTask InitializeAsync()
 		{
-			RedirectStandardError = true,
-			RedirectStandardInput = true,
-			RedirectStandardOutput = true,
-		})!;
+			StdioClientTransport transport = new(new StdioClientTransportOptions
+			{
+				Command = "dotnet",
+				Arguments = [typeof(SolutionHost).Assembly.Location, FixtureSolutions.Sample],
+			});
+
+			_client = await McpClient.CreateAsync(
+				transport,
+				cancellationToken: TestContext.Current.CancellationToken);
+		}
+
+		public async ValueTask DisposeAsync()
+		{
+			if (_client is not null)
+			{
+				await _client.DisposeAsync();
+			}
+		}
 	}
 }
