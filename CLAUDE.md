@@ -40,7 +40,7 @@ The MSBuild files are the authoritative source for build settings and dependency
 
 - Keep analysis independent of MCP. Code in `SymNet.Analysis` never references an MCP type. Code in `SymNet.Mcp` translates between the protocol and `SymNet.Analysis`, and contains no analysis of its own.
 - Answer questions from compiler symbols, not from text matching.
-- Identify a symbol by its project, its target framework, and its documentation ID together. A documentation ID is unique only within one compilation: two projects can declare the same type name, and a multi-targeted project compiles the same type once per framework.
+- Identify a symbol by its project file, its target framework, and its documentation ID together. A documentation ID says nothing about which compilation it came from: two projects can declare the same type name, and a multi-targeted project compiles the same type once per framework. A `file`-scoped type also needs its source file, because two of them can share an ID within one compilation. Identify a project by its path, because project names can repeat too.
 - Don't merge results from different target frameworks. Conditional compilation can give each one different types, members, and implementations.
 - Report problems that Roslyn found while loading a solution. An incomplete load must never look like a complete one.
 - Standard output carries only MCP protocol messages. Logs and everything else go to standard error.

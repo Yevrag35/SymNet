@@ -1,0 +1,13 @@
+using Shapes;
+
+namespace Rendering;
+
+public static class ShapeExtensions
+{
+	extension(IShape shape)
+	{
+		public bool IsEmpty => shape.Area == 0;
+
+		public double Scale(double factor) => shape.Area * factor;
+	}
+}

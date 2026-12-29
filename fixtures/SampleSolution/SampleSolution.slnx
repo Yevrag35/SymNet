@@ -1,0 +1,7 @@
+<Solution>
+  <Folder Name="/Legacy/">
+    <Project Path="Legacy/Shapes.csproj" />
+  </Folder>
+  <Project Path="Rendering/Rendering.csproj" />
+  <Project Path="Shapes/Shapes.csproj" />
+</Solution>

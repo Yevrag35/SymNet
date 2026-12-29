@@ -8,10 +8,16 @@
 
 	<ItemGroup>
 		<PackageReference Include="xunit.v3" />
+		<Using Include="Xunit" />
 	</ItemGroup>
 
 	<ItemGroup>
 		<ProjectReference Include="..\SymNet\SymNet.csproj" />
+	</ItemGroup>
+
+	<!-- Tells the tests where the fixture solutions are, whatever folder the tests run from. -->
+	<ItemGroup>
+		<AssemblyMetadata Include="FixturesDirectory" Value="$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', '..', 'fixtures'))" />
 	</ItemGroup>
 
 </Project>
