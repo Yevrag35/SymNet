@@ -1,0 +1,25 @@
+<Project>
+
+	<!--
+		Shared defaults, imported before the body of every project. A project overrides one by setting
+		the same property in its own .csproj.
+	-->
+	<PropertyGroup>
+		<Version>0.1.0</Version>
+		<TargetFramework>net11.0</TargetFramework>
+		<LangVersion>latest</LangVersion>
+		<Nullable>enable</Nullable>
+		<ImplicitUsings>enable</ImplicitUsings>
+	</PropertyGroup>
+
+	<!--
+		EnforceCodeStyleInBuild applies the .editorconfig style severities to command-line builds, not
+		just to the IDE. The unused-using rule (IDE0005) only runs in a build that also generates the
+		XML documentation file.
+	-->
+	<PropertyGroup>
+		<EnforceCodeStyleInBuild>true</EnforceCodeStyleInBuild>
+		<GenerateDocumentationFile>true</GenerateDocumentationFile>
+	</PropertyGroup>
+
+</Project>

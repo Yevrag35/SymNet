@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<OutputType>Exe</OutputType>
+		<RootNamespace>SymNet</RootNamespace>
+	</PropertyGroup>
+
+	<!--
+		MSBuildWorkspace discovers language support at run time, so nothing in the code has to name a type
+		from Microsoft.CodeAnalysis.CSharp.Workspaces. Without the package, C# projects fail to load.
+	-->
+	<ItemGroup>
+		<PackageReference Include="Microsoft.CodeAnalysis.CSharp.Workspaces" />
+		<PackageReference Include="Microsoft.CodeAnalysis.Workspaces.MSBuild" />
+	</ItemGroup>
+
+</Project>
