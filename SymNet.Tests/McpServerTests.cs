@@ -43,6 +43,23 @@ public sealed class McpServerTests : IClassFixture<McpServerTests.ConnectedClien
 	}
 
 	[Fact]
+	public async Task Client_can_reload_the_solution()
+	{
+		using JsonDocument before = await this.CallAsync("list_projects");
+		using JsonDocument reloaded = await this.CallAsync("reload_solution");
+		using JsonDocument after = await this.CallAsync("list_projects");
+
+		Assert.Equal(4, reloaded.RootElement.GetProperty("projects").GetArrayLength());
+		Assert.True(LoadedAt(reloaded) > LoadedAt(before));
+		Assert.Equal(LoadedAt(reloaded), LoadedAt(after));
+
+		static DateTimeOffset LoadedAt(JsonDocument overview)
+		{
+			return overview.RootElement.GetProperty("loadedAt").GetDateTimeOffset();
+		}
+	}
+
+	[Fact]
 	public async Task Results_do_not_escape_the_characters_in_generic_names()
 	{
 		using JsonDocument types = await this.CallAsync("find_types", new() { ["name"] = "Layer" });
