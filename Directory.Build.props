@@ -13,6 +13,21 @@
 	</PropertyGroup>
 
 	<!--
+		Company and Copyright are embedded in the assemblies. Authors and the license properties only
+		apply when a project is packed for NuGet.
+	-->
+	<PropertyGroup>
+		<Authors>Mike Garvey</Authors>
+		<Company>Yevrag35, LLC.</Company>
+		<Copyright>Copyright (c) 2026-2027 Yevrag35, LLC.</Copyright>
+		<PackageLicenseExpression>MIT</PackageLicenseExpression>
+		<PackageLicenseUrl>https://raw.githubusercontent.com/Yevrag35/SymNet/master/LICENSE</PackageLicenseUrl>
+		<PackageProjectUrl>https://github.com/Yevrag35/SymNet</PackageProjectUrl>
+		<RepositoryType>Git</RepositoryType>
+		<RepositoryUrl>https://github.com/Yevrag35/SymNet</RepositoryUrl>
+	</PropertyGroup>
+
+	<!--
 		EnforceCodeStyleInBuild applies the .editorconfig style severities to command-line builds, not
 		just to the IDE. The unused-using rule (IDE0005) only runs in a build that also generates the
 		XML documentation file.
