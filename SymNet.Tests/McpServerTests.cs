@@ -40,7 +40,10 @@ public sealed class McpServerTests : IClassFixture<McpServerTests.ConnectedClien
 		using JsonDocument implementations = await this.CallAsync("find_implementations", new() { ["interfaceId"] = id });
 
 		Assert.Equal(1, members.RootElement.GetProperty("members").GetArrayLength());
-		Assert.Equal(1, implementations.RootElement.GetProperty("implementations").GetArrayLength());
+		JsonElement implementation = Assert.Single(implementations.RootElement.GetProperty("implementations").EnumerateArray());
+		Assert.Equal("Shapes.Circle", implementation.GetProperty("type").GetProperty("name").GetString());
+		Assert.True(implementation.GetProperty("isDirect").GetBoolean());
+		Assert.Equal(0, implementation.GetProperty("inheritedFrom").GetArrayLength());
 	}
 
 	[Fact]

@@ -171,7 +171,7 @@ public sealed class SolutionQueriesTests
 
 		Assert.Equal(
 			[("Shapes.Circle", s_shapesNet10)],
-			net10.Implementations.Select(static type => (type.Name, type.Id.Project)));
+			net10.Implementations.Select(static implementation => (implementation.Type.Name, implementation.Type.Id.Project)));
 		Assert.Equal(
 			[
 				("Rendering.LabeledCircle", s_rendering),
@@ -179,10 +179,10 @@ public sealed class SolutionQueriesTests
 				("Shapes.Hexagon", s_shapesNet11),
 				("Shapes.Square", s_shapesNet11),
 			],
-			net11.Implementations.Select(static type => (type.Name, type.Id.Project)));
+			net11.Implementations.Select(static implementation => (implementation.Type.Name, implementation.Type.Id.Project)));
 		Assert.Equal(
 			[("Shapes.Circle", s_legacy)],
-			legacy.Implementations.Select(static type => (type.Name, type.Id.Project)));
+			legacy.Implementations.Select(static implementation => (implementation.Type.Name, implementation.Type.Id.Project)));
 	}
 
 	[Fact]
@@ -191,7 +191,9 @@ public sealed class SolutionQueriesTests
 		ImplementationsResult result = await this.FindImplementationsAsync(
 			new TypeIdentity(s_rendering, "T:Rendering.IRenderer`1"));
 
-		Assert.Equal("Rendering.CircleRenderer", Assert.Single(result.Implementations).Name);
+		ImplementationSummary implementation = Assert.Single(result.Implementations);
+		Assert.Equal("Rendering.CircleRenderer", implementation.Type.Name);
+		Assert.True(implementation.IsDirect);
 	}
 
 	[Fact]

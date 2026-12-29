@@ -57,15 +57,17 @@ public sealed class SolutionTools
 	/// </summary>
 	/// <param name="interfaceId">The interface's identity.</param>
 	/// <param name="cancellationToken">The token that cancels the call.</param>
-	/// <returns>The interface and the types that implement it.</returns>
+	/// <returns>The interface and the types that implement it, with how each type gets the interface.</returns>
 	/// <exception cref="McpException">
 	/// Thrown when the solution can't be loaded, or the identity isn't that of an interface.
 	/// </exception>
 	[McpServerTool(Name = "find_implementations", ReadOnly = true, OpenWorld = false)]
 	[Description("""
 		Finds the classes and structs that implement an interface declared in the solution, including those that get it
-		from a base class or a derived interface. The search covers one target framework of the interface's project and
-		the projects that reference it. For another target framework, call this again with that framework's id.
+		from a base class or a derived interface. For each one, isDirect says whether its own declaration names the
+		interface, and inheritedFrom lists the base class and interfaces in that declaration that also bring it in. The
+		search covers one target framework of the interface's project and the projects that reference it. For another
+		target framework, call this again with that framework's id.
 		""")]
 	public Task<ImplementationsResult> FindImplementationsAsync(
 		[Description("The interface's id object, copied unchanged from a find_types result.")] TypeIdentity interfaceId,

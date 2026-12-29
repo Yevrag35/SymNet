@@ -12,6 +12,8 @@ internal static class FixtureSolutions
 
 	public static string Incomplete { get; } = Path.Combine(s_directory, "IncompleteSolution", "IncompleteSolution.slnx");
 
+	public static string Inheritance { get; } = Path.Combine(s_directory, "InheritanceSolution", "InheritanceSolution.slnx");
+
 	public static string Sample { get; } = Path.Combine(s_directory, "SampleSolution", "SampleSolution.slnx");
 
 	public static string Warning { get; } = Path.Combine(s_directory, "WarningSolution", "WarningSolution.slnx");

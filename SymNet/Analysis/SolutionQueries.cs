@@ -111,7 +111,7 @@ public static class SolutionQueries
 	/// <param name="loaded">The solution to search.</param>
 	/// <param name="interfaceId">The interface's identity.</param>
 	/// <param name="cancellationToken">The token that cancels the search.</param>
-	/// <returns>The interface and the types that implement it.</returns>
+	/// <returns>The interface and the types that implement it, with how each type gets the interface.</returns>
 	/// <exception cref="AnalysisException">
 	/// Thrown when <paramref name="interfaceId"/> doesn't identify exactly one type, or identifies a type that isn't an
 	/// interface.
@@ -134,21 +134,36 @@ public static class SolutionQueries
 			transitive: true,
 			cancellationToken: cancellationToken);
 
-		List<TypeSummary> summaries = [];
+		TypeSummary interfaceSummary = Summarize(loaded, project, type);
+		List<ImplementationSummary> summaries = [];
 		foreach (INamedTypeSymbol implementation in implementations)
 		{
-			if (loaded.Solution.GetProject(implementation.ContainingAssembly, cancellationToken) is Project owner)
+			if (TrySummarize(loaded, implementation, cancellationToken) is TypeSummary summary)
 			{
-				summaries.Add(Summarize(loaded, owner, implementation));
+				summaries.Add(new ImplementationSummary(
+					summary,
+					implementation.Interfaces.Any(IsRequestedInterface),
+					[.. GetDeclaredBaseTypes(implementation)
+						.Where(baseType => baseType.AllInterfaces.Any(IsRequestedInterface))
+						.Select(baseType => TrySummarize(loaded, baseType, cancellationToken))
+						.OfType<TypeSummary>()]));
 			}
 		}
 
 		return new ImplementationsResult(
-			Summarize(loaded, project, type),
+			interfaceSummary,
 			[.. summaries
-				.OrderBy(static summary => summary.Name, StringComparer.Ordinal)
-				.ThenBy(static summary => summary.Id.Project.ToString(), StringComparer.Ordinal)],
+				.OrderBy(static summary => summary.Type.Name, StringComparer.Ordinal)
+				.ThenBy(static summary => summary.Type.Id.Project.ToString(), StringComparer.Ordinal)],
 			loaded.Problems.Count);
+
+		// Symbols can't be compared directly. When a project targets another framework than the project it references,
+		// Roslyn can give it symbols of its own for the types in that reference. The name only avoids needless summaries.
+		bool IsRequestedInterface(INamedTypeSymbol candidate)
+		{
+			return candidate.MetadataName == type.MetadataName
+				&& TrySummarize(loaded, candidate, cancellationToken)?.Id == interfaceSummary.Id;
+		}
 	}
 
 	/// <summary>
@@ -209,6 +224,16 @@ public static class SolutionQueries
 		}
 
 		return new TypeMembersResult(Summarize(loaded, project, type), members, loaded.Problems.Count);
+	}
+
+	/// <summary>
+	/// Gets the types that a type's own declaration derives from or implements.
+	/// </summary>
+	/// <param name="type">The type.</param>
+	/// <returns>The base class, if there is one, followed by the interfaces that the declaration names.</returns>
+	private static IEnumerable<INamedTypeSymbol> GetDeclaredBaseTypes(INamedTypeSymbol type)
+	{
+		return type.BaseType is null ? type.Interfaces : type.Interfaces.Prepend(type.BaseType);
 	}
 
 	/// <summary>
@@ -354,5 +379,22 @@ public static class SolutionQueries
 			type.TypeKind.ToString(),
 			type.DeclaredAccessibility.ToString(),
 			GetLocations(loaded, type));
+	}
+
+	/// <summary>
+	/// Creates the summary of a type that any project of the solution can declare.
+	/// </summary>
+	/// <param name="loaded">The solution that contains the type.</param>
+	/// <param name="type">The type. If it is a generic type with type arguments, its definition is summarized.</param>
+	/// <param name="cancellationToken">The token that cancels finding the project.</param>
+	/// <returns>The summary, or <see langword="null"/> if no project of the solution declares the type.</returns>
+	private static TypeSummary? TrySummarize(
+		LoadedSolution loaded,
+		INamedTypeSymbol type,
+		CancellationToken cancellationToken)
+	{
+		return loaded.Solution.GetProject(type.ContainingAssembly, cancellationToken) is Project owner
+			? Summarize(loaded, owner, type.OriginalDefinition)
+			: null;
 	}
 }
