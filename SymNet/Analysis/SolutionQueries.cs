@@ -152,7 +152,7 @@ public static class SolutionQueries
 	}
 
 	/// <summary>
-	/// Gets the projects of a solution and the problems found while loading it.
+	/// Gets the projects of a solution, and the problems and warnings found while loading it.
 	/// </summary>
 	/// <param name="loaded">The solution to describe.</param>
 	/// <returns>The overview, with one project entry for each target framework.</returns>
@@ -171,7 +171,7 @@ public static class SolutionQueries
 					.Select(loaded.GetIdentity)]))
 			.OrderBy(static project => project.Id.ToString(), StringComparer.Ordinal)];
 
-		return new SolutionOverview(loaded.FullPath, loaded.LoadedAt, projects, loaded.Problems);
+		return new SolutionOverview(loaded.FullPath, loaded.LoadedAt, projects, loaded.Problems, loaded.Warnings);
 	}
 
 	/// <summary>

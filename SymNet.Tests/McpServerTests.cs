@@ -24,6 +24,7 @@ public sealed class McpServerTests : IClassFixture<McpServerTests.ConnectedClien
 
 		Assert.Equal(4, result.RootElement.GetProperty("projects").GetArrayLength());
 		Assert.Equal(0, result.RootElement.GetProperty("loadProblems").GetArrayLength());
+		Assert.Equal(0, result.RootElement.GetProperty("loadWarnings").GetArrayLength());
 	}
 
 	[Fact]

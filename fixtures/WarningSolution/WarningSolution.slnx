@@ -1,0 +1,4 @@
+<Solution>
+  <Project Path="Failing/Failing.csproj" />
+  <Project Path="Noisy/Noisy.csproj" />
+</Solution>

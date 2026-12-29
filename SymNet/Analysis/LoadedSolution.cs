@@ -42,6 +42,12 @@ public sealed class LoadedSolution : IDisposable
 	public IReadOnlyList<LoadProblem> Problems { get; }
 
 	/// <summary>
+	/// Gets the warnings that MSBuild gave while loading, which don't make results from this solution incomplete.
+	/// </summary>
+	/// <value>The warnings, without repetitions, or an empty list if there are none.</value>
+	public IReadOnlyList<LoadWarning> Warnings { get; }
+
+	/// <summary>
 	/// Gets the Roslyn snapshot of the solution.
 	/// </summary>
 	/// <value>The immutable snapshot.</value>
@@ -64,12 +70,14 @@ public sealed class LoadedSolution : IDisposable
 	/// <param name="fullPath">The full path of the solution file.</param>
 	/// <param name="loadedAt">The time that loading started.</param>
 	/// <param name="problems">The problems found while loading.</param>
+	/// <param name="warnings">The warnings that MSBuild gave while loading.</param>
 	private LoadedSolution(
 		MSBuildWorkspace workspace,
 		Solution solution,
 		string fullPath,
 		DateTimeOffset loadedAt,
-		IReadOnlyList<LoadProblem> problems)
+		IReadOnlyList<LoadProblem> problems,
+		IReadOnlyList<LoadWarning> warnings)
 	{
 		_workspace = workspace;
 		_solution = solution;
@@ -77,6 +85,7 @@ public sealed class LoadedSolution : IDisposable
 		this.FullPath = fullPath;
 		this.LoadedAt = loadedAt;
 		this.Problems = problems;
+		this.Warnings = warnings;
 	}
 
 	/// <summary>
@@ -105,16 +114,30 @@ public sealed class LoadedSolution : IDisposable
 		MSBuildWorkspace workspace = MSBuildWorkspace.Create();
 		try
 		{
-			Solution solution = await workspace.OpenSolutionAsync(fullPath, cancellationToken: cancellationToken);
+			using MSBuildLog log = new();
+			Solution solution = await workspace.OpenSolutionAsync(
+				fullPath,
+				log.Logger,
+				cancellationToken: cancellationToken);
+			log.Read(cancellationToken);
 
-			List<LoadProblem> problems = [];
-			foreach (WorkspaceDiagnostic diagnostic in workspace.Diagnostics)
-			{
-				problems.Add(new LoadProblem(diagnostic.Kind.ToString(), diagnostic.Message));
-			}
+			// The kind that Roslyn gives a diagnostic says little. An MSBuild warning is a Failure, while a reference that
+			// Roslyn had to remove from a project is a Warning. Everything that isn't known to be harmless is a problem.
+			List<LoadProblem> problems = [.. workspace.Diagnostics
+				.Where(diagnostic => !log.IsWarning(diagnostic))
+				.Select(static diagnostic => new LoadProblem("Failure", diagnostic.Message))];
+			List<LoadWarning> warnings = [];
 
-			LoadedSolution loaded = new(workspace, solution, fullPath, loadedAt, problems);
+			LoadedSolution loaded = new(workspace, solution, fullPath, loadedAt, problems, warnings);
 			await loaded.AddCompileProblemsAsync(problems, cancellationToken);
+
+			// A project that targets several frameworks gives the same warning once for each.
+			warnings.AddRange(log.Warnings
+				.Select(warning => new LoadWarning(
+					warning.Code,
+					warning.ProjectFile is null ? null : loaded.GetRelativePath(warning.ProjectFile),
+					warning.Message ?? string.Empty))
+				.Distinct());
 
 			return loaded;
 		}

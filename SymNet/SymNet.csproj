@@ -14,6 +14,11 @@
 		<PackageReference Include="Microsoft.CodeAnalysis.Workspaces.MSBuild" />
 	</ItemGroup>
 
+	<!-- Reads the log of the MSBuild that loads the solution. It doesn't run MSBuild in this process. -->
+	<ItemGroup>
+		<PackageReference Include="Microsoft.Build" />
+	</ItemGroup>
+
 	<ItemGroup>
 		<PackageReference Include="Microsoft.Extensions.Hosting" />
 		<PackageReference Include="ModelContextProtocol" />

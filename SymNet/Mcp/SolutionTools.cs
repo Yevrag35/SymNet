@@ -128,13 +128,14 @@ public sealed class SolutionTools
 	/// Lists the projects of the solution.
 	/// </summary>
 	/// <param name="cancellationToken">The token that cancels the call.</param>
-	/// <returns>The projects and the problems found while loading them.</returns>
+	/// <returns>The projects, and the problems and warnings found while loading them.</returns>
 	/// <exception cref="McpException">Thrown when the solution can't be loaded.</exception>
 	[McpServerTool(Name = "list_projects", ReadOnly = true, OpenWorld = false)]
 	[Description("""
 		Lists the projects of the loaded .NET solution, with their assemblies and project references. A project that
 		targets several frameworks appears once for each, because conditional compilation can make them differ.
-		Also reports loadProblems: when there are any, results from every tool can be incomplete.
+		Also reports loadProblems: when there are any, results from every tool can be incomplete. The loadWarnings are
+		harmless: MSBuild gave them while loading, but they don't make results incomplete.
 		""")]
 	public Task<SolutionOverview> ListProjectsAsync(CancellationToken cancellationToken)
 	{
@@ -145,7 +146,7 @@ public sealed class SolutionTools
 	/// Loads the solution again from disk.
 	/// </summary>
 	/// <param name="cancellationToken">The token that cancels the call.</param>
-	/// <returns>The projects and the problems found while loading them.</returns>
+	/// <returns>The projects, and the problems and warnings found while loading them.</returns>
 	/// <exception cref="McpException">Thrown when the solution can't be loaded.</exception>
 	[McpServerTool(Name = "reload_solution", Destructive = false, Idempotent = true, OpenWorld = false)]
 	[Description("""

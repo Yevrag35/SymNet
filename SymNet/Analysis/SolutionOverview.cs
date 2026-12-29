@@ -1,7 +1,7 @@
 namespace SymNet.Analysis;
 
 /// <summary>
-/// Represents the projects of a loaded solution and any problems found while loading it.
+/// Represents the projects of a loaded solution, and any problems and warnings found while loading it.
 /// </summary>
 /// <param name="SolutionPath">The full path of the solution file.</param>
 /// <param name="LoadedAt">
@@ -9,8 +9,12 @@ namespace SymNet.Analysis;
 /// </param>
 /// <param name="Projects">The solution's projects, with one entry for each target framework.</param>
 /// <param name="LoadProblems">The reasons that results can be incomplete, or an empty list if there are none.</param>
+/// <param name="LoadWarnings">
+/// The warnings that MSBuild gave, which don't make results incomplete, or an empty list if there are none.
+/// </param>
 public sealed record SolutionOverview(
 	string SolutionPath,
 	DateTimeOffset LoadedAt,
 	IReadOnlyList<ProjectSummary> Projects,
-	IReadOnlyList<LoadProblem> LoadProblems);
+	IReadOnlyList<LoadProblem> LoadProblems,
+	IReadOnlyList<LoadWarning> LoadWarnings);

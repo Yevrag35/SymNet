@@ -25,6 +25,7 @@ public sealed class LoadedSolutionTests
 			],
 			overview.Projects.Select(static project => project.Id));
 		Assert.Empty(overview.LoadProblems);
+		Assert.Empty(overview.LoadWarnings);
 	}
 
 	[Fact]
@@ -47,6 +48,33 @@ public sealed class LoadedSolutionTests
 			problem.Kind == "Failure" && problem.Message.Contains("Missing.csproj"));
 		Assert.Contains(loaded.Problems, static problem =>
 			problem.Kind == "CompileErrors" && problem.Message.Contains("Broken/Broken.csproj") && problem.Message.Contains("CS0246"));
+	}
+
+	[Fact]
+	public async Task Load_counts_an_MSBuild_error_as_a_problem_but_not_an_MSBuild_warning()
+	{
+		await FixtureSolutions.RestoreAsync(FixtureSolutions.Warning, TestContext.Current.CancellationToken);
+		using LoadedSolution loaded = await LoadedSolution.LoadAsync(
+			FixtureSolutions.Warning,
+			TestContext.Current.CancellationToken);
+
+		SolutionOverview overview = SolutionQueries.GetOverview(loaded);
+		TypeSearchResult types = await SolutionQueries.FindTypesAsync(
+			loaded,
+			"Widget",
+			maxResults: 50,
+			TestContext.Current.CancellationToken);
+
+		LoadProblem problem = Assert.Single(overview.LoadProblems);
+		Assert.Equal("Failure", problem.Kind);
+		Assert.Contains("Failing.csproj", problem.Message);
+		Assert.Contains("The source couldn't be generated.", problem.Message);
+		Assert.Equal(1, types.LoadProblemCount);
+
+		// The project targets two frameworks, and both give the warning.
+		Assert.Equal(
+			[new LoadWarning("FIXTURE001", "Noisy/Noisy.csproj", "This warning doesn't affect the source.")],
+			overview.LoadWarnings);
 	}
 
 	[Fact]

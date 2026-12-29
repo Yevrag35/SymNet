@@ -6,6 +6,7 @@
 
 	<!-- The Microsoft.CodeAnalysis packages must stay on the same version as each other. -->
 	<ItemGroup>
+		<PackageVersion Include="Microsoft.Build" Version="18.13.1" />
 		<PackageVersion Include="Microsoft.CodeAnalysis.CSharp.Workspaces" Version="5.13.0" />
 		<PackageVersion Include="Microsoft.CodeAnalysis.Workspaces.MSBuild" Version="5.13.0" />
 		<PackageVersion Include="Microsoft.Extensions.Hosting" Version="11.0.1" />

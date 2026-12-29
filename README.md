@@ -39,7 +39,7 @@ To update SymNet, close the Claude Code sessions that use it, publish again, and
 
 ## Troubleshooting
 
-- **Types or implementations are missing.** Ask for the project list and look at `loadProblems`. The most common cause is a solution that isn't restored. Restore it, then reload it.
+- **Types or implementations are missing.** Ask for the project list and look at `loadProblems`. The most common cause is a solution that isn't restored. Restore it, then reload it. MSBuild's own warnings, such as those about vulnerable packages, are listed separately in `loadWarnings` and don't hide anything.
 - **The server doesn't connect.** Run the registered command yourself in a terminal. If an argument is wrong, the server prints the reason and exits. If it keeps running, it started correctly, and Ctrl+C stops it.
 
 ## How it works
