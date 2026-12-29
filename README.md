@@ -1,0 +1,50 @@
+# SymNet
+
+SymNet (Symbol Network) is a local [MCP](https://modelcontextprotocol.io) server that answers questions about a .NET solution from the C# compiler's own view of the code. It lets an LLM agent find types, members, and interface implementations without reconstructing those relationships from source text.
+
+## Requirements
+
+- The .NET 11 SDK, and any other SDK that the solution you analyze needs.
+- A solution that has been restored. If it contains its own source generators, build it too. Otherwise the code that they generate is missing from the results.
+- A solution that you trust. Loading one runs its MSBuild logic and its source generators, just as opening it in an IDE does.
+
+## Set up Claude Code
+
+1. From the root of this repository, publish SymNet to a folder of its own:
+
+   ```
+   dotnet publish SymNet -c Release -o publish
+   ```
+
+   A running server locks its files on Windows. Publishing separately keeps that from blocking your builds.
+
+2. From the root of the repository that you want to analyze, register the server. Replace both placeholders with full paths:
+
+   ```
+   claude mcp add symnet -- dotnet "<SymNet repository>/publish/SymNet.dll" "<solution file>.slnx"
+   ```
+
+   This registers the server only for you, and only in that repository. Each server answers questions about one solution, so register another one, under another name, for a second solution.
+
+3. Check the connection with `claude mcp list`, or with `/mcp` inside Claude Code.
+
+To update SymNet, close the Claude Code sessions that use it, publish again, and start a new session.
+
+## What to expect
+
+- **The first question is the slowest.** The server starts immediately and loads the solution when a tool first needs it.
+- **Results don't follow your edits.** They describe the source as it was when the solution was last loaded. The `reload_solution` tool loads it again.
+- **A multi-targeted project appears once for each target framework.** Conditional compilation can give each one different types and members, so SymNet never merges them.
+- **SymNet never changes source files.** Loading a solution can still update generated files in its `obj` folders, because MSBuild writes them.
+
+## Troubleshooting
+
+- **Types or implementations are missing.** Ask for the project list and look at `loadProblems`. The most common cause is a solution that isn't restored. Restore it, then reload it.
+- **The server doesn't connect.** Run the registered command yourself in a terminal. If an argument is wrong, the server prints the reason and exits. If it keeps running, it started correctly, and Ctrl+C stops it.
+
+## How it works
+
+1. Claude Code starts SymNet as a child process and sends it MCP messages through standard input. Replies go to standard output, and logs go to standard error.
+2. Roslyn's `MSBuildWorkspace` loads the solution. It starts a separate process that evaluates each project with the installed SDK, and turns the result into an immutable snapshot of the solution.
+3. A query asks the snapshot for *symbols*, the compiler's resolved view of the declarations, and returns them as plain data.
+4. Each type in a result has an `id` made of its project's path, its target framework, and its documentation ID. Other tools accept that `id` to refer to exactly the same type. It stays valid after a reload, as long as the type still exists.

@@ -17,12 +17,14 @@ Documentation in this repository is a hub with spokes.
 
 Spokes:
 
+- `README.md`: publishing SymNet, configuring Claude Code to use it, and what its users should expect.
 - `.claude/rules/guidance-docs.md`: what belongs in `CLAUDE.md`, rules, and skills, and when to change them.
 
 ## Commands
 
 - Build: `dotnet build`
 - Run all tests: `dotnet test`
+- Run one test class: `dotnet test --filter-class SymNet.Tests.<class name>`
 
 ## Build configuration
 
