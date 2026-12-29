@@ -13,7 +13,7 @@
 	</PropertyGroup>
 
 	<!--
-		Company and Copyright are embedded in the assemblies. Authors and the license properties only
+		Company and Copyright are embedded in the assemblies. Authors and PackageLicenseExpression only
 		apply when a project is packed for NuGet.
 	-->
 	<PropertyGroup>
@@ -21,7 +21,6 @@
 		<Company>Yevrag35, LLC.</Company>
 		<Copyright>Copyright (c) 2026-2027 Yevrag35, LLC.</Copyright>
 		<PackageLicenseExpression>MIT</PackageLicenseExpression>
-		<PackageLicenseUrl>https://raw.githubusercontent.com/Yevrag35/SymNet/master/LICENSE</PackageLicenseUrl>
 		<PackageProjectUrl>https://github.com/Yevrag35/SymNet</PackageProjectUrl>
 		<RepositoryType>Git</RepositoryType>
 		<RepositoryUrl>https://github.com/Yevrag35/SymNet</RepositoryUrl>
