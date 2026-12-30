@@ -38,8 +38,19 @@ public sealed class LoadedSolution : IDisposable
 	/// <summary>
 	/// Gets the reasons that results from this solution can be incomplete.
 	/// </summary>
-	/// <value>The problems found while loading, or an empty list if there are none.</value>
+	/// <remarks>
+	/// An empty list doesn't mean that the solution compiles. Loading checks that the source files of every project exist
+	/// and that their declarations compile, but it only checks the method bodies of a project that Roslyn warned about.
+	/// </remarks>
+	/// <value>The problems detected while loading, or an empty list if there are none.</value>
 	public IReadOnlyList<LoadProblem> Problems { get; }
+
+	/// <summary>
+	/// Gets the warnings that MSBuild and Roslyn gave while loading, which by themselves don't make results from this
+	/// solution incomplete.
+	/// </summary>
+	/// <value>The warnings, without repetitions, or an empty list if there are none.</value>
+	public IReadOnlyList<LoadWarning> Warnings { get; }
 
 	/// <summary>
 	/// Gets the Roslyn snapshot of the solution.
@@ -64,12 +75,14 @@ public sealed class LoadedSolution : IDisposable
 	/// <param name="fullPath">The full path of the solution file.</param>
 	/// <param name="loadedAt">The time that loading started.</param>
 	/// <param name="problems">The problems found while loading.</param>
+	/// <param name="warnings">The warnings that MSBuild and Roslyn gave while loading.</param>
 	private LoadedSolution(
 		MSBuildWorkspace workspace,
 		Solution solution,
 		string fullPath,
 		DateTimeOffset loadedAt,
-		IReadOnlyList<LoadProblem> problems)
+		IReadOnlyList<LoadProblem> problems,
+		IReadOnlyList<LoadWarning> warnings)
 	{
 		_workspace = workspace;
 		_solution = solution;
@@ -77,6 +90,7 @@ public sealed class LoadedSolution : IDisposable
 		this.FullPath = fullPath;
 		this.LoadedAt = loadedAt;
 		this.Problems = problems;
+		this.Warnings = warnings;
 	}
 
 	/// <summary>
@@ -105,16 +119,44 @@ public sealed class LoadedSolution : IDisposable
 		MSBuildWorkspace workspace = MSBuildWorkspace.Create();
 		try
 		{
-			Solution solution = await workspace.OpenSolutionAsync(fullPath, cancellationToken: cancellationToken);
+			using MSBuildLog log = new();
+			Solution solution = await workspace.OpenSolutionAsync(
+				fullPath,
+				log.Logger,
+				cancellationToken: cancellationToken);
+			log.Read(cancellationToken);
 
-			List<LoadProblem> problems = [];
-			foreach (WorkspaceDiagnostic diagnostic in workspace.Diagnostics)
-			{
-				problems.Add(new LoadProblem(diagnostic.Kind.ToString(), diagnostic.Message));
-			}
+			// Roslyn calls every MSBuild warning a Failure, so the log has to tell those apart.
+			List<LoadProblem> problems = [.. workspace.Diagnostics
+				.Where(diagnostic => diagnostic.Kind == WorkspaceDiagnosticKind.Failure && !log.IsWarning(diagnostic))
+				.Select(static diagnostic => new LoadProblem("Failure", diagnostic.Message))];
+			List<LoadWarning> warnings = [];
 
-			LoadedSolution loaded = new(workspace, solution, fullPath, loadedAt, problems);
-			await loaded.AddCompileProblemsAsync(problems, cancellationToken);
+			// Roslyn's own warnings look alike whether they are harmless, such as a file that is listed twice, or not, such
+			// as a reference that it had to remove. Only compiling the project shows whether anything is missing.
+			WorkspaceDiagnostic[] notices = [.. workspace.Diagnostics
+				.Where(static diagnostic => diagnostic.Kind == WorkspaceDiagnosticKind.Warning)];
+			HashSet<ProjectId> suspects = notices.All(static notice => notice is ProjectDiagnostic)
+				? [.. notices.OfType<ProjectDiagnostic>().Select(static notice => notice.ProjectId)]
+				: [.. solution.ProjectIds];
+
+			LoadedSolution loaded = new(workspace, solution, fullPath, loadedAt, problems, warnings);
+			loaded.AddMissingSourceProblems(problems);
+			await loaded.AddCompileProblemsAsync(problems, suspects, cancellationToken);
+
+			// A project that targets several frameworks gives the same warning once for each.
+			warnings.AddRange(log.Warnings
+				.Select(warning => new LoadWarning(
+					warning.Code,
+					warning.ProjectFile is null ? null : loaded.GetRelativePath(warning.ProjectFile),
+					warning.Message ?? string.Empty))
+				.Concat(notices.Select(notice => new LoadWarning(
+					Code: null,
+					notice is ProjectDiagnostic { ProjectId: ProjectId id } && solution.GetProject(id)?.FilePath is string path
+						? loaded.GetRelativePath(path)
+						: null,
+					notice.Message)))
+				.Distinct());
 
 			return loaded;
 		}
@@ -167,8 +209,8 @@ public sealed class LoadedSolution : IDisposable
 	/// </summary>
 	/// <param name="path">The path to convert.</param>
 	/// <returns>
-	/// The path relative to the solution's folder, with forward slashes. A path that isn't absolute, such as that of a
-	/// source-generated file, is only given forward slashes.
+	/// The path relative to the solution's folder, with forward slashes. A path that isn't absolute is only given forward
+	/// slashes.
 	/// </returns>
 	public string GetRelativePath(string path)
 	{
@@ -178,17 +220,22 @@ public sealed class LoadedSolution : IDisposable
 	}
 
 	/// <summary>
-	/// Adds a problem for each project whose declarations have compile errors.
+	/// Adds a problem for each project that has compile errors.
 	/// </summary>
 	/// <remarks>
 	/// Roslyn doesn't report a missing NuGet package as a load problem. The project loads without the reference, and
 	/// each type that depends on it quietly becomes an error type. Declaration diagnostics expose that, and they cost
-	/// much less than a full set of diagnostics because the compiler doesn't bind any method bodies to find them.
+	/// much less than a full set of diagnostics because the compiler doesn't bind any method bodies to find them. Only
+	/// the suspects get the full set, so an error that is in a method body of another project isn't found.
 	/// </remarks>
 	/// <param name="problems">The list to add to.</param>
+	/// <param name="suspects">The projects to check completely, because something was unusual about loading them.</param>
 	/// <param name="cancellationToken">The token that cancels the check.</param>
 	/// <returns>The task that completes when every project has been checked.</returns>
-	private async Task AddCompileProblemsAsync(List<LoadProblem> problems, CancellationToken cancellationToken)
+	private async Task AddCompileProblemsAsync(
+		List<LoadProblem> problems,
+		HashSet<ProjectId> suspects,
+		CancellationToken cancellationToken)
 	{
 		foreach (Project project in _solution.Projects)
 		{
@@ -198,16 +245,48 @@ public sealed class LoadedSolution : IDisposable
 				continue;
 			}
 
-			Diagnostic[] errors = [.. compilation.GetDeclarationDiagnostics(cancellationToken)
+			bool isSuspect = suspects.Contains(project.Id);
+			Diagnostic[] errors = [.. (isSuspect
+				? compilation.GetDiagnostics(cancellationToken)
+				: compilation.GetDeclarationDiagnostics(cancellationToken))
 				.Where(static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error && !diagnostic.IsWarningAsError)];
 
 			if (errors.Length > 0)
 			{
 				problems.Add(new LoadProblem(
 					"CompileErrors",
-					$"{this.GetIdentity(project)} has {errors.Length} compile error(s) in its declarations, so results "
-						+ $"that involve it can be incomplete. The first is {errors[0].Id}: {errors[0].GetMessage()} "
+					$"{this.GetIdentity(project)} has {errors.Length} compile error(s){(isSuspect ? "" : " in its declarations")}, "
+						+ $"so results that involve it can be incomplete. The first is {errors[0].Id}: {errors[0].GetMessage()} "
 						+ "If packages are missing, restore the solution and then reload it."));
+			}
+		}
+	}
+
+	/// <summary>
+	/// Adds a problem for each project that lists source files that don't exist.
+	/// </summary>
+	/// <remarks>
+	/// The compiler refuses to build such a project, but Roslyn treats each of the files as an empty one and doesn't report
+	/// anything. Files that the build generates aren't a false alarm, because loading a solution generates them too.
+	/// </remarks>
+	/// <param name="problems">The list to add to.</param>
+	private void AddMissingSourceProblems(List<LoadProblem> problems)
+	{
+		foreach (Project project in _solution.Projects)
+		{
+			string[] missing = [.. project.Documents
+				.Select(static document => document.FilePath)
+				.OfType<string>()
+				.Where(static path => !File.Exists(path))
+				.Select(this.GetRelativePath)];
+
+			if (missing.Length > 0)
+			{
+				problems.Add(new LoadProblem(
+					"MissingSource",
+					$"{this.GetIdentity(project)} lists {missing.Length} source file(s) that don't exist, so whatever they should "
+						+ $"declare or use is missing from results. The first is '{missing[0]}'. If a build creates them, build the "
+						+ "solution and then reload it."));
 			}
 		}
 	}

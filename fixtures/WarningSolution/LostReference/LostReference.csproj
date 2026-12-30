@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<TargetFramework>net11.0</TargetFramework>
+	</PropertyGroup>
+
+	<!--
+		Gives the compiler a reference to an assembly that doesn't exist. Roslyn drops the reference and only warns about
+		it, with the same kind of diagnostic as for a file that is listed twice.
+	-->
+	<Target Name="AddLostReference" BeforeTargets="CoreCompile">
+		<ItemGroup>
+			<ReferencePathWithRefAssemblies Include="$(MSBuildProjectDirectory)\Lost.dll" />
+		</ItemGroup>
+	</Target>
+
+</Project>

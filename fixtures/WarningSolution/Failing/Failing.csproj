@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<TargetFramework>net11.0</TargetFramework>
+	</PropertyGroup>
+
+	<!-- Stands in for a code generator that fails. The rest of the source still compiles, so only MSBuild knows. -->
+	<Target Name="FailToGenerateSource" BeforeTargets="CoreCompile">
+		<Error Code="FIXTURE002" Text="The source couldn't be generated." />
+	</Target>
+
+</Project>

@@ -14,9 +14,19 @@
 		<PackageReference Include="Microsoft.CodeAnalysis.Workspaces.MSBuild" />
 	</ItemGroup>
 
+	<!-- Reads the log of the MSBuild that loads the solution. It doesn't run MSBuild in this process. -->
+	<ItemGroup>
+		<PackageReference Include="Microsoft.Build" />
+	</ItemGroup>
+
 	<ItemGroup>
 		<PackageReference Include="Microsoft.Extensions.Hosting" />
 		<PackageReference Include="ModelContextProtocol" />
+	</ItemGroup>
+
+	<!-- Lets the tests check the Roslyn internals that this project depends on. -->
+	<ItemGroup>
+		<InternalsVisibleTo Include="SymNet.Tests" />
 	</ItemGroup>
 
 </Project>

@@ -12,7 +12,15 @@ internal static class FixtureSolutions
 
 	public static string Incomplete { get; } = Path.Combine(s_directory, "IncompleteSolution", "IncompleteSolution.slnx");
 
+	public static string Inheritance { get; } = Path.Combine(s_directory, "InheritanceSolution", "InheritanceSolution.slnx");
+
+	public static string Reference { get; } = Path.Combine(s_directory, "ReferenceSolution", "ReferenceSolution.slnx");
+
+	public static string RepeatedFile { get; } = Path.Combine(s_directory, "RepeatedFileSolution", "RepeatedFileSolution.slnx");
+
 	public static string Sample { get; } = Path.Combine(s_directory, "SampleSolution", "SampleSolution.slnx");
+
+	public static string Warning { get; } = Path.Combine(s_directory, "WarningSolution", "WarningSolution.slnx");
 
 	/// <summary>
 	/// Copies the sample solution to the test output, so that a test can change it, and restores the copy.

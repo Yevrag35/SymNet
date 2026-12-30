@@ -5,4 +5,8 @@ namespace SymNet.Analysis;
 /// </summary>
 /// <param name="File">The file's path, relative to the solution's folder, with forward slashes.</param>
 /// <param name="Line">The line number, starting from one.</param>
-public sealed record SourceLocation(string File, int Line);
+/// <param name="IsSourceGenerated">
+/// <see langword="true"/> if a source generator produced the file while the solution was compiled, in which case it
+/// usually doesn't exist on disk; otherwise, <see langword="false"/>.
+/// </param>
+public sealed record SourceLocation(string File, int Line, bool IsSourceGenerated);

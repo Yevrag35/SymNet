@@ -54,6 +54,55 @@ public sealed class SolutionQueriesTests
 	}
 
 	[Fact]
+	public async Task Locations_in_source_generated_files_are_marked()
+	{
+		TypeSummary parser = Assert.Single((await this.FindTypesAsync("LabelParser")).Types);
+		TypeSummary generated = Assert.Single((await this.FindTypesAsync("UpperCase")).Types);
+
+		SourceLocation written = Assert.Single(parser.Locations, static location => !location.IsSourceGenerated);
+		Assert.Equal("Rendering/LabelParser.cs", written.File);
+
+		SourceLocation otherPart = Assert.Single(parser.Locations, static location => location.IsSourceGenerated);
+		Assert.EndsWith("/RegexGenerator.g.cs", otherPart.File);
+		Assert.False(File.Exists(Path.Combine(Path.GetDirectoryName(FixtureSolutions.Sample)!, otherPart.File)));
+
+		Assert.True(Assert.Single(generated.Locations).IsSourceGenerated);
+		Assert.All(
+			(await this.GetMembersAsync(generated.Id)).Members.SelectMany(static member => member.Locations),
+			static location => Assert.True(location.IsSourceGenerated));
+	}
+
+	[Fact]
+	public async Task Locations_of_a_partial_member_are_its_declaration_and_then_its_implementation()
+	{
+		TypeMembersResult gauge = await this.GetMembersAsync(new TypeIdentity(s_rendering, "T:Rendering.Gauge"));
+		TypeMembersResult parser = await this.GetMembersAsync(new TypeIdentity(s_rendering, "T:Rendering.LabelParser"));
+
+		Assert.Equal(
+			[
+				"Constructor .ctor: Gauge.cs:6, Gauge-Implementation.cs:7",
+				"Event Emptied: Gauge.cs:8, Gauge-Implementation.cs:12",
+				"Field _limit: Gauge-Implementation.cs:5",
+				"Method IsFull: Gauge.cs:12, Gauge-Implementation.cs:28",
+				"Method OnLevelChanged: Gauge.cs:15",
+				"Property Level: Gauge.cs:10, Gauge-Implementation.cs:18",
+			],
+			gauge.Members.Select(static member => Describe(member)).Order(StringComparer.Ordinal));
+		Assert.Equal(
+			[false, true],
+			Assert.Single(parser.Members).Locations.Select(static location => location.IsSourceGenerated));
+
+		static string Describe(MemberSummary member)
+		{
+			// Reads the name from an ID such as M:Rendering.Gauge.#ctor(System.Double).
+			string name = member.DocumentationId!.Split('(')[0].Split('.')[^1].Replace('#', '.');
+
+			return $"{member.Kind} {name}: "
+				+ string.Join(", ", member.Locations.Select(static location => $"{Path.GetFileName(location.File)}:{location.Line}"));
+		}
+	}
+
+	[Fact]
 	public async Task Find_types_reports_how_many_matches_the_limit_left_out()
 	{
 		TypeSearchResult result = await SolutionQueries.FindTypesAsync(
@@ -69,7 +118,7 @@ public sealed class SolutionQueriesTests
 	[Fact]
 	public async Task Every_type_found_resolves_back_to_itself()
 	{
-		foreach (string name in new[] { "Circle", "Shape", "Square", "Canvas", "Layer", "Helper", "Size", "Render" })
+		foreach (string name in new[] { "Circle", "Shape", "Square", "Canvas", "Layer", "Helper", "Size", "Render", "UpperCase" })
 		{
 			foreach (TypeSummary type in (await this.FindTypesAsync(name)).Types)
 			{
@@ -171,7 +220,7 @@ public sealed class SolutionQueriesTests
 
 		Assert.Equal(
 			[("Shapes.Circle", s_shapesNet10)],
-			net10.Implementations.Select(static type => (type.Name, type.Id.Project)));
+			net10.Implementations.Select(static implementation => (implementation.Type.Name, implementation.Type.Id.Project)));
 		Assert.Equal(
 			[
 				("Rendering.LabeledCircle", s_rendering),
@@ -179,10 +228,10 @@ public sealed class SolutionQueriesTests
 				("Shapes.Hexagon", s_shapesNet11),
 				("Shapes.Square", s_shapesNet11),
 			],
-			net11.Implementations.Select(static type => (type.Name, type.Id.Project)));
+			net11.Implementations.Select(static implementation => (implementation.Type.Name, implementation.Type.Id.Project)));
 		Assert.Equal(
 			[("Shapes.Circle", s_legacy)],
-			legacy.Implementations.Select(static type => (type.Name, type.Id.Project)));
+			legacy.Implementations.Select(static implementation => (implementation.Type.Name, implementation.Type.Id.Project)));
 	}
 
 	[Fact]
@@ -191,7 +240,9 @@ public sealed class SolutionQueriesTests
 		ImplementationsResult result = await this.FindImplementationsAsync(
 			new TypeIdentity(s_rendering, "T:Rendering.IRenderer`1"));
 
-		Assert.Equal("Rendering.CircleRenderer", Assert.Single(result.Implementations).Name);
+		ImplementationSummary implementation = Assert.Single(result.Implementations);
+		Assert.Equal("Rendering.CircleRenderer", implementation.Type.Name);
+		Assert.True(implementation.IsDirect);
 	}
 
 	[Fact]

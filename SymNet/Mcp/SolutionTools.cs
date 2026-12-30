@@ -22,9 +22,11 @@ public sealed class SolutionTools
 	/// </summary>
 	public const string ServerInstructions = """
 		SymNet answers questions about one .NET solution from the C# compiler's own view of the code. Prefer it to text
-		search for finding types, members, and interface implementations. Start with find_types, then pass the id of a
-		result to the other tools. Results describe the source as it was when the solution was last loaded, so call
-		reload_solution after files change.
+		search for finding types, members, interface implementations, and references. Start with find_types, then pass the
+		id of a result to the other tools. Results describe the source as it was when the solution was last loaded, so call
+		reload_solution after files change. A location whose isSourceGenerated is true was written by a source generator:
+		its file usually isn't on disk, so don't try to open or edit it. A loadProblemCount of zero means that no problem
+		was detected while loading. It doesn't mean that the solution compiles, so build it to find that out.
 		""";
 
 	private readonly SolutionHost _host;
@@ -57,15 +59,17 @@ public sealed class SolutionTools
 	/// </summary>
 	/// <param name="interfaceId">The interface's identity.</param>
 	/// <param name="cancellationToken">The token that cancels the call.</param>
-	/// <returns>The interface and the types that implement it.</returns>
+	/// <returns>The interface and the types that implement it, with how each type gets the interface.</returns>
 	/// <exception cref="McpException">
 	/// Thrown when the solution can't be loaded, or the identity isn't that of an interface.
 	/// </exception>
 	[McpServerTool(Name = "find_implementations", ReadOnly = true, OpenWorld = false)]
 	[Description("""
 		Finds the classes and structs that implement an interface declared in the solution, including those that get it
-		from a base class or a derived interface. The search covers one target framework of the interface's project and
-		the projects that reference it. For another target framework, call this again with that framework's id.
+		from a base class or a derived interface. For each one, isDirect says whether its own declaration names the
+		interface, and inheritedFrom lists the base class and interfaces in that declaration that also bring it in. The
+		search covers one target framework of the interface's project and the projects that reference it. For another
+		target framework, call this again with that framework's id.
 		""")]
 	public Task<ImplementationsResult> FindImplementationsAsync(
 		[Description("The interface's id object, copied unchanged from a find_types result.")] TypeIdentity interfaceId,
@@ -73,6 +77,47 @@ public sealed class SolutionTools
 	{
 		return this.QueryAsync(
 			loaded => SolutionQueries.FindImplementationsAsync(loaded, interfaceId, cancellationToken),
+			cancellationToken);
+	}
+
+	/// <summary>
+	/// Finds the places that refer to a type or a member.
+	/// </summary>
+	/// <param name="typeId">The identity of the type, or of the type that declares the member.</param>
+	/// <param name="memberId">The member's documentation comment ID, or <see langword="null"/> for the type itself.</param>
+	/// <param name="maxResults">The highest number of entries to return in each list.</param>
+	/// <param name="includeUnresolved">
+	/// <see langword="true"/> to also look for uses of the name that the compiler can't resolve; otherwise,
+	/// <see langword="false"/>.
+	/// </param>
+	/// <param name="cancellationToken">The token that cancels the call.</param>
+	/// <returns>The references, and the members that are related to the member through inheritance.</returns>
+	/// <exception cref="McpException">
+	/// Thrown when the solution can't be loaded, an identity isn't that of a type or member in it, or an argument isn't
+	/// valid.
+	/// </exception>
+	[McpServerTool(Name = "find_references", ReadOnly = true, OpenWorld = false)]
+	[Description("""
+		Finds the places in the solution that refer to a type, or to one of its members when memberId is given. Each one
+		has the line of source and the member that contains it. isImplicit marks a use that the source doesn't name, such
+		as Dispose in a using statement. isCandidate marks code with an error that might refer to something else.
+		Only references to exactly this symbol are included. For a member, relatedMembers lists what it implements or
+		overrides, and what implements or overrides it. A call to a member that it implements or overrides can also run
+		this one, so call this again with the ids of those members to find such calls. The search covers one target
+		framework of the symbol's project and the projects that reference it.
+		Code that doesn't compile can hide references. Set includeUnresolved to true to also list the places that use the
+		same name without the compiler knowing what it refers to. Text in strings, and uses through reflection, are never
+		found.
+		""")]
+	public Task<ReferencesResult> FindReferencesAsync(
+		[Description("The id object of the type, or of the type that declares the member, copied unchanged from another result.")] TypeIdentity typeId,
+		CancellationToken cancellationToken,
+		[Description("The documentationId of a member from get_type_members, or the memberId from another result. Leave it out to find references to the type itself.")] string? memberId = null,
+		[Description("The highest number of entries to return in each list. Compare the totals to see whether any were left out.")] int maxResults = 50,
+		[Description("Whether to also look for uses of the name that the compiler can't resolve. This takes longer.")] bool includeUnresolved = false)
+	{
+		return this.QueryAsync(
+			loaded => SolutionQueries.FindReferencesAsync(loaded, typeId, memberId, maxResults, includeUnresolved, cancellationToken),
 			cancellationToken);
 	}
 
@@ -113,7 +158,8 @@ public sealed class SolutionTools
 	[McpServerTool(Name = "get_type_members", ReadOnly = true, OpenWorld = false)]
 	[Description("""
 		Gets the members that a type declares in source, with their signatures and locations. Inherited members and
-		members that the compiler adds aren't included.
+		members that the compiler adds aren't included. A partial member lists the location of its declaration first,
+		and then that of its implementation.
 		""")]
 	public Task<TypeMembersResult> GetTypeMembersAsync(
 		[Description("The type's id object, copied unchanged from a find_types or find_implementations result.")] TypeIdentity typeId,
@@ -128,13 +174,15 @@ public sealed class SolutionTools
 	/// Lists the projects of the solution.
 	/// </summary>
 	/// <param name="cancellationToken">The token that cancels the call.</param>
-	/// <returns>The projects and the problems found while loading them.</returns>
+	/// <returns>The projects, and the problems and warnings found while loading them.</returns>
 	/// <exception cref="McpException">Thrown when the solution can't be loaded.</exception>
 	[McpServerTool(Name = "list_projects", ReadOnly = true, OpenWorld = false)]
 	[Description("""
 		Lists the projects of the loaded .NET solution, with their assemblies and project references. A project that
 		targets several frameworks appears once for each, because conditional compilation can make them differ.
-		Also reports loadProblems: when there are any, results from every tool can be incomplete.
+		Also reports loadProblems: when there are any, results from every tool can be incomplete. When there are none, no
+		problem was detected, but the solution can still have compile errors, mostly inside method bodies. The
+		loadWarnings came up while loading but don't make results incomplete by themselves.
 		""")]
 	public Task<SolutionOverview> ListProjectsAsync(CancellationToken cancellationToken)
 	{
@@ -145,7 +193,7 @@ public sealed class SolutionTools
 	/// Loads the solution again from disk.
 	/// </summary>
 	/// <param name="cancellationToken">The token that cancels the call.</param>
-	/// <returns>The projects and the problems found while loading them.</returns>
+	/// <returns>The projects, and the problems and warnings found while loading them.</returns>
 	/// <exception cref="McpException">Thrown when the solution can't be loaded.</exception>
 	[McpServerTool(Name = "reload_solution", Destructive = false, Idempotent = true, OpenWorld = false)]
 	[Description("""

@@ -15,7 +15,7 @@ namespace SymNet.Analysis;
 /// make them differ.
 /// </para>
 /// </remarks>
-public static class SolutionQueries
+public static partial class SolutionQueries
 {
 	private static readonly SymbolDisplayFormat s_typeFormat = new(
 		typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameAndContainingTypesAndNamespaces,
@@ -111,7 +111,7 @@ public static class SolutionQueries
 	/// <param name="loaded">The solution to search.</param>
 	/// <param name="interfaceId">The interface's identity.</param>
 	/// <param name="cancellationToken">The token that cancels the search.</param>
-	/// <returns>The interface and the types that implement it.</returns>
+	/// <returns>The interface and the types that implement it, with how each type gets the interface.</returns>
 	/// <exception cref="AnalysisException">
 	/// Thrown when <paramref name="interfaceId"/> doesn't identify exactly one type, or identifies a type that isn't an
 	/// interface.
@@ -134,25 +134,40 @@ public static class SolutionQueries
 			transitive: true,
 			cancellationToken: cancellationToken);
 
-		List<TypeSummary> summaries = [];
+		TypeSummary interfaceSummary = Summarize(loaded, project, type);
+		List<ImplementationSummary> summaries = [];
 		foreach (INamedTypeSymbol implementation in implementations)
 		{
-			if (loaded.Solution.GetProject(implementation.ContainingAssembly, cancellationToken) is Project owner)
+			if (TrySummarize(loaded, implementation, cancellationToken) is TypeSummary summary)
 			{
-				summaries.Add(Summarize(loaded, owner, implementation));
+				summaries.Add(new ImplementationSummary(
+					summary,
+					implementation.Interfaces.Any(IsRequestedInterface),
+					[.. GetDeclaredBaseTypes(implementation)
+						.Where(baseType => baseType.AllInterfaces.Any(IsRequestedInterface))
+						.Select(baseType => TrySummarize(loaded, baseType, cancellationToken))
+						.OfType<TypeSummary>()]));
 			}
 		}
 
 		return new ImplementationsResult(
-			Summarize(loaded, project, type),
+			interfaceSummary,
 			[.. summaries
-				.OrderBy(static summary => summary.Name, StringComparer.Ordinal)
-				.ThenBy(static summary => summary.Id.Project.ToString(), StringComparer.Ordinal)],
+				.OrderBy(static summary => summary.Type.Name, StringComparer.Ordinal)
+				.ThenBy(static summary => summary.Type.Id.Project.ToString(), StringComparer.Ordinal)],
 			loaded.Problems.Count);
+
+		// Symbols can't be compared directly. When a project targets another framework than the project it references,
+		// Roslyn can give it symbols of its own for the types in that reference. The name only avoids needless summaries.
+		bool IsRequestedInterface(INamedTypeSymbol candidate)
+		{
+			return candidate.MetadataName == type.MetadataName
+				&& TrySummarize(loaded, candidate, cancellationToken)?.Id == interfaceSummary.Id;
+		}
 	}
 
 	/// <summary>
-	/// Gets the projects of a solution and the problems found while loading it.
+	/// Gets the projects of a solution, and the problems and warnings found while loading it.
 	/// </summary>
 	/// <param name="loaded">The solution to describe.</param>
 	/// <returns>The overview, with one project entry for each target framework.</returns>
@@ -171,7 +186,7 @@ public static class SolutionQueries
 					.Select(loaded.GetIdentity)]))
 			.OrderBy(static project => project.Id.ToString(), StringComparer.Ordinal)];
 
-		return new SolutionOverview(loaded.FullPath, loaded.LoadedAt, projects, loaded.Problems);
+		return new SolutionOverview(loaded.FullPath, loaded.LoadedAt, projects, loaded.Problems, loaded.Warnings);
 	}
 
 	/// <summary>
@@ -191,24 +206,20 @@ public static class SolutionQueries
 	{
 		(Project project, INamedTypeSymbol type) = await ResolveTypeAsync(loaded, typeId, cancellationToken);
 
-		List<MemberSummary> members = [];
-		foreach (ISymbol member in type.GetMembers())
-		{
-			// Roslyn models an extension block as a nested type. Its members belong in the list, not the block itself.
-			if (member is INamedTypeSymbol { TypeKind: TypeKind.Extension } block)
-			{
-				string blockText = block.ToDisplayString(s_memberFormat);
-				members.AddRange(block.GetMembers()
-					.Where(IsWrittenInSource)
-					.Select(blockMember => Summarize(loaded, blockMember, blockText)));
-			}
-			else if (IsWrittenInSource(member))
-			{
-				members.Add(Summarize(loaded, member, extensionBlock: null));
-			}
-		}
+		return new TypeMembersResult(
+			Summarize(loaded, project, type),
+			[.. GetWrittenMembers(type).Select(member => Summarize(loaded, member))],
+			loaded.Problems.Count);
+	}
 
-		return new TypeMembersResult(Summarize(loaded, project, type), members, loaded.Problems.Count);
+	/// <summary>
+	/// Gets the types that a type's own declaration derives from or implements.
+	/// </summary>
+	/// <param name="type">The type.</param>
+	/// <returns>The base class, if there is one, followed by the interfaces that the declaration names.</returns>
+	private static IEnumerable<INamedTypeSymbol> GetDeclaredBaseTypes(INamedTypeSymbol type)
+	{
+		return type.BaseType is null ? type.Interfaces : type.Interfaces.Prepend(type.BaseType);
 	}
 
 	/// <summary>
@@ -236,13 +247,41 @@ public static class SolutionQueries
 	/// </summary>
 	/// <param name="loaded">The solution that contains the symbol.</param>
 	/// <param name="symbol">The symbol.</param>
-	/// <returns>The locations, in the order that the compiler reports them.</returns>
+	/// <returns>
+	/// The locations, in the order that the compiler reports them. For a partial member, the part that declares it comes
+	/// before the part that implements it.
+	/// </returns>
 	private static SourceLocation[] GetLocations(LoadedSolution loaded, ISymbol symbol)
 	{
+		// Roslyn gives each part of a partial member a symbol of its own, and lists only the declaring one as a member. The
+		// parts of a partial type share one symbol.
+		ISymbol? implementation = symbol switch
+		{
+			IMethodSymbol method => method.PartialImplementationPart,
+			IPropertySymbol property => property.PartialImplementationPart,
+			IEventSymbol @event => @event.PartialImplementationPart,
+			_ => null,
+		};
+
 		return [.. symbol.Locations
+			.Concat(implementation?.Locations ?? [])
 			.Where(static location => location.IsInSource)
-			.Select(static location => location.GetLineSpan())
-			.Select(span => new SourceLocation(loaded.GetRelativePath(span.Path), span.StartLinePosition.Line + 1))];
+			.Select(location => Summarize(loaded, location))];
+	}
+
+	/// <summary>
+	/// Gets the members that a type declares in source, including those in its extension blocks.
+	/// </summary>
+	/// <param name="type">The type.</param>
+	/// <returns>The members, in the order that the compiler reports them.</returns>
+	private static IEnumerable<ISymbol> GetWrittenMembers(INamedTypeSymbol type)
+	{
+		// Roslyn models an extension block as a nested type. Its members belong in the list, not the block itself.
+		return type.GetMembers()
+			.SelectMany(static member => member is INamedTypeSymbol { TypeKind: TypeKind.Extension } block
+				? block.GetMembers()
+				: [member])
+			.Where(IsWrittenInSource);
 	}
 
 	/// <summary>
@@ -311,11 +350,8 @@ public static class SolutionQueries
 	/// </summary>
 	/// <param name="loaded">The solution that contains the member.</param>
 	/// <param name="member">The member.</param>
-	/// <param name="extensionBlock">
-	/// The text of the extension block that declares the member, or <see langword="null"/> if it isn't in one.
-	/// </param>
 	/// <returns>The summary.</returns>
-	private static MemberSummary Summarize(LoadedSolution loaded, ISymbol member, string? extensionBlock)
+	private static MemberSummary Summarize(LoadedSolution loaded, ISymbol member)
 	{
 		string kind = member switch
 		{
@@ -329,8 +365,26 @@ public static class SolutionQueries
 			kind,
 			member.ToDisplayString(s_memberFormat),
 			member.GetDocumentationCommentId(),
-			extensionBlock,
+			member.ContainingType is { TypeKind: TypeKind.Extension } block ? block.ToDisplayString(s_memberFormat) : null,
 			GetLocations(loaded, member));
+	}
+
+	/// <summary>
+	/// Creates the summary of a place in source.
+	/// </summary>
+	/// <param name="loaded">The solution that contains the source.</param>
+	/// <param name="location">The place, which must be in source.</param>
+	/// <returns>The summary.</returns>
+	private static SourceLocation Summarize(LoadedSolution loaded, Location location)
+	{
+		FileLinePositionSpan span = location.GetLineSpan();
+
+		// The path doesn't show whether the file exists. Roslyn puts source-generated files in the obj folder, where MSBuild
+		// also writes real ones.
+		return new SourceLocation(
+			loaded.GetRelativePath(span.Path),
+			span.StartLinePosition.Line + 1,
+			loaded.Solution.GetDocument(location.SourceTree) is SourceGeneratedDocument);
 	}
 
 	/// <summary>
@@ -354,5 +408,22 @@ public static class SolutionQueries
 			type.TypeKind.ToString(),
 			type.DeclaredAccessibility.ToString(),
 			GetLocations(loaded, type));
+	}
+
+	/// <summary>
+	/// Creates the summary of a type that any project of the solution can declare.
+	/// </summary>
+	/// <param name="loaded">The solution that contains the type.</param>
+	/// <param name="type">The type. If it is a generic type with type arguments, its definition is summarized.</param>
+	/// <param name="cancellationToken">The token that cancels finding the project.</param>
+	/// <returns>The summary, or <see langword="null"/> if no project of the solution declares the type.</returns>
+	private static TypeSummary? TrySummarize(
+		LoadedSolution loaded,
+		INamedTypeSymbol type,
+		CancellationToken cancellationToken)
+	{
+		return loaded.Solution.GetProject(type.ContainingAssembly, cancellationToken) is Project owner
+			? Summarize(loaded, owner, type.OriginalDefinition)
+			: null;
 	}
 }

@@ -25,6 +25,7 @@ Spokes:
 - Build: `dotnet build`
 - Run all tests: `dotnet test`
 - Run one test class: `dotnet test --filter-class SymNet.Tests.<class name>`
+- Measure reference searches: `dotnet run --project SymNet.Benchmarks -c Release -- stress`. The generated solution is a worst case. For a representative workload, replace `stress` with the path of a real solution that the user has authorized.
 
 ## Build configuration
 
@@ -44,7 +45,7 @@ The MSBuild files are the authoritative source for build settings and dependency
 - Answer questions from compiler symbols, not from text matching.
 - Identify a symbol by its project file, its target framework, and its documentation ID together. A documentation ID says nothing about which compilation it came from: two projects can declare the same type name, and a multi-targeted project compiles the same type once per framework. A `file`-scoped type also needs its source file, because two of them can share an ID within one compilation. Identify a project by its path, because project names can repeat too.
 - Don't merge results from different target frameworks. Conditional compilation can give each one different types, members, and implementations.
-- Report problems that Roslyn found while loading a solution. An incomplete load must never look like a complete one.
+- Report problems that Roslyn found while loading a solution. An incomplete load must never look like a complete one. Zero load problems means that none were detected, so never present it as proof that the solution compiles.
 - Standard output carries only MCP protocol messages. Logs and everything else go to standard error.
 - Tools never change the source of the solution they analyze.
 - Prefer a direct implementation to a new abstraction or project.

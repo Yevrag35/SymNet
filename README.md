@@ -1,6 +1,6 @@
 # SymNet
 
-SymNet (Symbol Network) is a local [MCP](https://modelcontextprotocol.io) server that answers questions about a .NET solution from the C# compiler's own view of the code. It lets an LLM agent find types, members, and interface implementations without reconstructing those relationships from source text.
+SymNet (Symbol Network) is a local [MCP](https://modelcontextprotocol.io) server that answers questions about a .NET solution from the C# compiler's own view of the code. It lets an LLM agent find types, members, interface implementations, and references without reconstructing those relationships from source text.
 
 ## Requirements
 
@@ -35,11 +35,15 @@ To update SymNet, close the Claude Code sessions that use it, publish again, and
 - **The first question is the slowest.** The server starts immediately and loads the solution when a tool first needs it.
 - **Results don't follow your edits.** They describe the source as it was when the solution was last loaded. The `reload_solution` tool loads it again.
 - **A multi-targeted project appears once for each target framework.** Conditional compilation can give each one different types and members, so SymNet never merges them.
+- **References are exact.** The `find_references` tool returns the uses of one type or member. The members that it implements or overrides, and those that implement or override it, are listed separately, because a call to one of those can reach it too. Code that doesn't compile can hide a use, so the tool can also look for names that the compiler couldn't resolve. It doesn't do that unless it is asked, because it takes longer.
+- **Some uses can't be found.** The compiler doesn't see a name in a string, in XAML, or in a configuration file, nor what reflection does at run time.
+- **No load problems doesn't mean no errors.** An empty `loadProblems` list means that SymNet didn't detect a problem while loading. It checks every declaration, but few method bodies, so build the solution to find out whether it compiles.
+- **Source-generated code usually has no file.** Its locations have a path, but the file usually isn't on disk. They are marked with `isSourceGenerated`.
 - **SymNet never changes source files.** Loading a solution can still update generated files in its `obj` folders, because MSBuild writes them.
 
 ## Troubleshooting
 
-- **Types or implementations are missing.** Ask for the project list and look at `loadProblems`. The most common cause is a solution that isn't restored. Restore it, then reload it.
+- **Types or implementations are missing.** Ask for the project list and look at `loadProblems`. The most common cause is a solution that isn't restored. Restore it, then reload it. If a project lists source files that don't exist, `loadProblems` says so too. When a build creates those files, build the solution before you reload it. Warnings that came up while loading, such as those about vulnerable packages or a file that a project lists twice, are listed separately in `loadWarnings`. By themselves, they don't hide anything.
 - **The server doesn't connect.** Run the registered command yourself in a terminal. If an argument is wrong, the server prints the reason and exits. If it keeps running, it started correctly, and Ctrl+C stops it.
 
 ## How it works

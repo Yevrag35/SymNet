@@ -3,9 +3,13 @@ namespace SymNet.Analysis;
 /// <summary>
 /// Represents a reason that the results from a loaded solution can be incomplete.
 /// </summary>
+/// <remarks>
+/// Loading a solution doesn't compile all of it, so the absence of problems only means that none were detected.
+/// </remarks>
 /// <param name="Kind">
-/// The kind of problem: <c>Failure</c> or <c>Warning</c> when it comes from evaluating the project files, or
-/// <c>CompileErrors</c> when a project loaded but its declarations don't compile.
+/// The kind of problem: <c>Failure</c> when the solution or one of its projects didn't load completely,
+/// <c>MissingSource</c> when a project lists source files that don't exist, or <c>CompileErrors</c> when a project loaded
+/// but doesn't compile.
 /// </param>
 /// <param name="Message">The description of the problem.</param>
 public sealed record LoadProblem(string Kind, string Message);

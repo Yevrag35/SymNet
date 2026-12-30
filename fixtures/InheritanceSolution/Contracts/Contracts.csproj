@@ -1,0 +1,11 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<!--
+		An older framework than that of the project that references this one. Roslyn then gives the referencing project
+		symbols of its own for these types, which don't equal the ones from this project.
+	-->
+	<PropertyGroup>
+		<TargetFramework>net10.0</TargetFramework>
+	</PropertyGroup>
+
+</Project>

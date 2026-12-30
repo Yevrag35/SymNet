@@ -1,0 +1,6 @@
+<Solution>
+  <Project Path="Failing/Failing.csproj" />
+  <Project Path="LostReference/LostReference.csproj" />
+  <Project Path="LostSource/LostSource.csproj" />
+  <Project Path="Noisy/Noisy.csproj" />
+</Solution>
