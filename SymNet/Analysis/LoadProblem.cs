@@ -7,8 +7,9 @@ namespace SymNet.Analysis;
 /// Loading a solution doesn't compile all of it, so the absence of problems only means that none were detected.
 /// </remarks>
 /// <param name="Kind">
-/// The kind of problem: <c>Failure</c> when the solution or one of its projects didn't load completely, or
-/// <c>CompileErrors</c> when a project loaded but doesn't compile.
+/// The kind of problem: <c>Failure</c> when the solution or one of its projects didn't load completely,
+/// <c>MissingSource</c> when a project lists source files that don't exist, or <c>CompileErrors</c> when a project loaded
+/// but doesn't compile.
 /// </param>
 /// <param name="Message">The description of the problem.</param>
 public sealed record LoadProblem(string Kind, string Message);

@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<TargetFramework>net11.0</TargetFramework>
+	</PropertyGroup>
+
+	<!-- Lists source files that don't exist. A build fails because of them, but Roslyn treats them as empty files. -->
+	<ItemGroup>
+		<Compile Include="Missing.cs" />
+		<Compile Include="Missing/Other.cs" />
+	</ItemGroup>
+
+</Project>

@@ -39,8 +39,8 @@ public sealed class LoadedSolution : IDisposable
 	/// Gets the reasons that results from this solution can be incomplete.
 	/// </summary>
 	/// <remarks>
-	/// An empty list doesn't mean that the solution compiles. Loading checks the declarations of every project, but it
-	/// only checks the method bodies of a project that Roslyn warned about.
+	/// An empty list doesn't mean that the solution compiles. Loading checks that the source files of every project exist
+	/// and that their declarations compile, but it only checks the method bodies of a project that Roslyn warned about.
 	/// </remarks>
 	/// <value>The problems detected while loading, or an empty list if there are none.</value>
 	public IReadOnlyList<LoadProblem> Problems { get; }
@@ -141,6 +141,7 @@ public sealed class LoadedSolution : IDisposable
 				: [.. solution.ProjectIds];
 
 			LoadedSolution loaded = new(workspace, solution, fullPath, loadedAt, problems, warnings);
+			loaded.AddMissingSourceProblems(problems);
 			await loaded.AddCompileProblemsAsync(problems, suspects, cancellationToken);
 
 			// A project that targets several frameworks gives the same warning once for each.
@@ -257,6 +258,35 @@ public sealed class LoadedSolution : IDisposable
 					$"{this.GetIdentity(project)} has {errors.Length} compile error(s){(isSuspect ? "" : " in its declarations")}, "
 						+ $"so results that involve it can be incomplete. The first is {errors[0].Id}: {errors[0].GetMessage()} "
 						+ "If packages are missing, restore the solution and then reload it."));
+			}
+		}
+	}
+
+	/// <summary>
+	/// Adds a problem for each project that lists source files that don't exist.
+	/// </summary>
+	/// <remarks>
+	/// The compiler refuses to build such a project, but Roslyn treats each of the files as an empty one and doesn't report
+	/// anything. Files that the build generates aren't a false alarm, because loading a solution generates them too.
+	/// </remarks>
+	/// <param name="problems">The list to add to.</param>
+	private void AddMissingSourceProblems(List<LoadProblem> problems)
+	{
+		foreach (Project project in _solution.Projects)
+		{
+			string[] missing = [.. project.Documents
+				.Select(static document => document.FilePath)
+				.OfType<string>()
+				.Where(static path => !File.Exists(path))
+				.Select(this.GetRelativePath)];
+
+			if (missing.Length > 0)
+			{
+				problems.Add(new LoadProblem(
+					"MissingSource",
+					$"{this.GetIdentity(project)} lists {missing.Length} source file(s) that don't exist, so whatever they should "
+						+ $"declare or use is missing from results. The first is '{missing[0]}'. If a build creates them, build the "
+						+ "solution and then reload it."));
 			}
 		}
 	}

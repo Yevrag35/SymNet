@@ -43,7 +43,7 @@ To update SymNet, close the Claude Code sessions that use it, publish again, and
 
 ## Troubleshooting
 
-- **Types or implementations are missing.** Ask for the project list and look at `loadProblems`. The most common cause is a solution that isn't restored. Restore it, then reload it. Warnings that came up while loading, such as those about vulnerable packages or a file that a project lists twice, are listed separately in `loadWarnings`. By themselves, they don't hide anything.
+- **Types or implementations are missing.** Ask for the project list and look at `loadProblems`. The most common cause is a solution that isn't restored. Restore it, then reload it. If a project lists source files that don't exist, `loadProblems` says so too. When a build creates those files, build the solution before you reload it. Warnings that came up while loading, such as those about vulnerable packages or a file that a project lists twice, are listed separately in `loadWarnings`. By themselves, they don't hide anything.
 - **The server doesn't connect.** Run the registered command yourself in a terminal. If an argument is wrong, the server prints the reason and exits. If it keeps running, it started correctly, and Ctrl+C stops it.
 
 ## How it works

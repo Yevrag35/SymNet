@@ -80,12 +80,17 @@ public sealed class LoadedSolutionTests
 		SolutionOverview overview = SolutionQueries.GetOverview(loaded);
 		TypeSearchResult types = await FindWidgetsAsync(loaded);
 
-		Assert.Equal(2, overview.LoadProblems.Count);
-		Assert.Equal(2, types.LoadProblemCount);
+		Assert.Equal(3, overview.LoadProblems.Count);
+		Assert.Equal(3, types.LoadProblemCount);
 
 		LoadProblem failure = Assert.Single(overview.LoadProblems, static problem => problem.Kind == "Failure");
 		Assert.Contains("Failing.csproj", failure.Message);
 		Assert.Contains("The source couldn't be generated.", failure.Message);
+
+		// Roslyn says nothing at all about source files that don't exist.
+		LoadProblem missing = Assert.Single(overview.LoadProblems, static problem => problem.Kind == "MissingSource");
+		Assert.Contains("LostSource/LostSource.csproj (net11.0) lists 2 source file(s)", missing.Message);
+		Assert.Contains("'LostSource/Missing.cs'", missing.Message);
 
 		// Roslyn only warns about the lost reference, but the method body that needs it doesn't compile.
 		LoadProblem errors = Assert.Single(overview.LoadProblems, static problem => problem.Kind == "CompileErrors");
