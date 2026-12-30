@@ -46,11 +46,26 @@ The MSBuild files are the authoritative source for build settings and dependency
 - Identify a symbol by its project file, its target framework, and its documentation ID together. A documentation ID says nothing about which compilation it came from: two projects can declare the same type name, and a multi-targeted project compiles the same type once per framework. A `file`-scoped type also needs its source file, because two of them can share an ID within one compilation. Identify a project by its path, because project names can repeat too.
 - Don't merge results from different target frameworks. Conditional compilation can give each one different types, members, and implementations.
 - Report problems that Roslyn found while loading a solution. An incomplete load must never look like a complete one. Zero load problems means that none were detected, so never present it as proof that the solution compiles.
+- All dependencies on non-public Roslyn APIs must remain isolated within `RoslynInternals`. Each dependency must have compatibility tests, documented failure behavior, and a public fallback where semantic equivalence can be established.
 - Standard output carries only MCP protocol messages. Logs and everything else go to standard error.
 - Tools never change the source of the solution they analyze.
 - Prefer a direct implementation to a new abstraction or project.
 
 Databases, persistent indexes, file watchers, web interfaces, plugin systems, LLM integrations, and generated wikis are out of scope for now. Don't add them, or infrastructure that anticipates them, without the user's approval.
+
+## Performance philosophy
+
+SymNet is built **performance-first and allocation-aware**.
+
+- Consider execution time, memory consumption, and allocation behavior independently.
+- Avoid unnecessary intermediate collections, repeated enumeration, redundant transformations, and premature materialization.
+- Be aware that accessing Roslyn properties and enumerating its collections can trigger expensive computation or lazy allocation.
+- Prefer reusing compiler-derived information over independently reconstructing it.
+- Favor optimizations that improve both correctness and performance.
+- Evaluate significant optimizations against representative workloads as well as synthetic stress tests.
+- Preserve semantic correctness when optimizing. Verify equivalence through automated tests where applicable.
+- Distinguish initialization costs from recurring query costs.
+- Consider serialized response size and token consumption when designing MCP results.
 
 ## Testing
 

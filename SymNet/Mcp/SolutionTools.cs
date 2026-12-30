@@ -25,8 +25,9 @@ public sealed class SolutionTools
 		search for finding types, members, interface implementations, and references. Start with find_types, then pass the
 		id of a result to the other tools. Results describe the source as it was when the solution was last loaded, so call
 		reload_solution after files change. A location whose isSourceGenerated is true was written by a source generator:
-		its file usually isn't on disk, so don't try to open or edit it. A loadProblemCount of zero means that no problem
-		was detected while loading. It doesn't mean that the solution compiles, so build it to find that out.
+		its file usually isn't on disk, so don't try to open or edit it. When loadProblemCount isn't zero, results can be
+		incomplete, and list_projects says why. Zero means that no problem was detected while loading.
+		It doesn't mean that the solution compiles, so build it to find that out.
 		""";
 
 	private readonly SolutionHost _host;

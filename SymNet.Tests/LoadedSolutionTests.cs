@@ -107,6 +107,77 @@ public sealed class LoadedSolutionTests
 	}
 
 	[Fact]
+	public async Task Load_reports_a_source_file_that_exists_but_can_not_be_read()
+	{
+		string solutionPath = await FixtureSolutions.CopySampleAsync("UnreadSource", TestContext.Current.CancellationToken);
+		string shapes = Path.Combine(Path.GetDirectoryName(solutionPath)!, "Shapes");
+		string held = Path.Combine(shapes, "Held.cs");
+		await File.WriteAllTextAsync(held, "namespace Shapes; public class Held;", TestContext.Current.CancellationToken);
+
+		// These have an empty syntax tree too, but nothing is wrong with them.
+		await File.WriteAllBytesAsync(Path.Combine(shapes, "Empty.cs"), [], TestContext.Current.CancellationToken);
+		await File.WriteAllBytesAsync(Path.Combine(shapes, "OnlyMark.cs"), [0xEF, 0xBB, 0xBF], TestContext.Current.CancellationToken);
+
+		using FileStream handle = new(held, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+		using LoadedSolution loaded = await LoadedSolution.LoadAsync(solutionPath, TestContext.Current.CancellationToken);
+		TypeSearchResult types = await SolutionQueries.FindTypesAsync(
+			loaded,
+			"Held",
+			maxResults: 50,
+			TestContext.Current.CancellationToken);
+
+		// Nothing uses the type, so there is no compile error to give it away either.
+		Assert.Equal(0, types.TotalMatches);
+		Assert.Equal(2, types.LoadProblemCount);
+		Assert.All(loaded.Problems, static problem =>
+		{
+			Assert.Equal("MissingSource", problem.Kind);
+			Assert.Contains("lists 1 source file(s)", problem.Message);
+			Assert.Contains("'Shapes/Held.cs'", problem.Message);
+			Assert.Contains("being used by another process", problem.Message);
+		});
+	}
+
+	[Theory]
+	[InlineData(RoslynChange.LostMember, "get_LostMember")]
+	[InlineData(RoslynChange.LostType, "Microsoft.CodeAnalysis.LostType")]
+	[InlineData(RoslynChange.StructType, "ValueTypes are not supported")]
+	public async Task Load_says_when_Roslyn_no_longer_tells_which_files_it_could_not_read(RoslynChange change, string cause)
+	{
+		await FixtureSolutions.RestoreAsync(FixtureSolutions.Warning, TestContext.Current.CancellationToken);
+		using LoadedSolution loaded = await LoadedSolution.LoadAsync(
+			FixtureSolutions.Warning,
+			BrokenRoslyn.Create(change),
+			TestContext.Current.CancellationToken);
+
+		LoadProblem unverified = Assert.Single(loaded.Problems, static problem => problem.Kind == "UnverifiedSource");
+		Assert.Contains("can't check whether every source file was read", unverified.Message);
+		Assert.Contains("2 source file(s) look empty", unverified.Message);
+		Assert.Contains("'LostSource/Missing.cs'", unverified.Message);
+		Assert.Contains("isn't compatible with the version of Roslyn", unverified.Message);
+		Assert.Contains(cause, unverified.Message);
+
+		// Everything that doesn't need the lost part of Roslyn works as before.
+		Assert.Equal(["CompileErrors", "Failure", "UnverifiedSource"], loaded.Problems.Select(static problem => problem.Kind).Order());
+		TypeSearchResult types = await FindWidgetsAsync(loaded);
+		Assert.NotEqual(0, types.TotalMatches);
+		Assert.Equal(3, types.LoadProblemCount);
+	}
+
+	[Fact]
+	public async Task Load_says_that_it_can_not_check_source_files_even_when_none_looks_empty()
+	{
+		using LoadedSolution loaded = await LoadedSolution.LoadAsync(
+			FixtureSolutions.Sample,
+			BrokenRoslyn.Create(RoslynChange.LostMember),
+			TestContext.Current.CancellationToken);
+
+		LoadProblem unverified = Assert.Single(loaded.Problems);
+		Assert.Equal("UnverifiedSource", unverified.Kind);
+		Assert.Contains("No source file looks empty", unverified.Message);
+	}
+
+	[Fact]
 	public async Task Load_throws_when_the_solution_file_does_not_exist()
 	{
 		AnalysisException exception = await Assert.ThrowsAsync<AnalysisException>(static () =>

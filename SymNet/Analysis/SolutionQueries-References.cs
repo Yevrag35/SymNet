@@ -40,8 +40,47 @@ public static partial class SolutionQueries
 	/// Thrown when <paramref name="symbolId"/> doesn't identify exactly one type or member, or
 	/// <paramref name="maxResults"/> is less than one.
 	/// </exception>
-	public static async Task<ReferencesResult> FindReferencesAsync(
+	public static Task<ReferencesResult> FindReferencesAsync(
 		LoadedSolution loaded,
+		SymbolIdentity symbolId,
+		int maxResults,
+		bool includeUnresolved,
+		CancellationToken cancellationToken)
+	{
+		return FindReferencesAsync(
+			loaded,
+			RoslynInternals.Default,
+			symbolId,
+			maxResults,
+			includeUnresolved,
+			cancellationToken);
+	}
+
+	/// <summary>
+	/// Finds the places that refer to a type or to one of its members, with specific access to the internals of Roslyn.
+	/// </summary>
+	/// <remarks>
+	/// Tests use this to search as if Roslyn no longer had one of the internals.
+	/// </remarks>
+	/// <param name="loaded">The solution to search.</param>
+	/// <param name="internals">The access to the internals of Roslyn.</param>
+	/// <param name="symbolId">The identity of the type or the member.</param>
+	/// <param name="maxResults">
+	/// The highest number of references to return. The same limit applies to the unresolved uses.
+	/// </param>
+	/// <param name="includeUnresolved">
+	/// <see langword="true"/> to also look for places that use the name without the compiler knowing what it refers to;
+	/// otherwise, <see langword="false"/>.
+	/// </param>
+	/// <param name="cancellationToken">The token that cancels the search.</param>
+	/// <returns>The references, grouped by project, file, and the member that contains them.</returns>
+	/// <exception cref="AnalysisException">
+	/// Thrown when <paramref name="symbolId"/> doesn't identify exactly one type or member, or
+	/// <paramref name="maxResults"/> is less than one.
+	/// </exception>
+	internal static async Task<ReferencesResult> FindReferencesAsync(
+		LoadedSolution loaded,
+		RoslynInternals internals,
 		SymbolIdentity symbolId,
 		int maxResults,
 		bool includeUnresolved,
@@ -54,10 +93,12 @@ public static partial class SolutionQueries
 
 		(Project project, ISymbol symbol) = await ResolveSymbolAsync(loaded, symbolId, cancellationToken);
 
+		HashSet<string> limitations = [];
+
 		// Types have no hierarchy that Roslyn's public search would follow, so both searches treat the symbol alike.
 		IEnumerable<ReferencedSymbol> groups = symbol is INamedTypeSymbol
 			? await SymbolFinder.FindReferencesAsync(symbol, loaded.Solution, cancellationToken)
-			: await RoslynInternals.FindMemberReferencesAsync(symbol, loaded.Solution, cancellationToken);
+			: await internals.FindMemberReferencesAsync(symbol, loaded.Solution, limitations, cancellationToken);
 
 		// Roslyn treats the target frameworks of a project as one, so the results have to be limited to the right projects.
 		HashSet<ProjectId> scope = await GetReferencingProjectsAsync(loaded, project, cancellationToken);
@@ -79,10 +120,18 @@ public static partial class SolutionQueries
 			? await FindUnresolvedAsync(loaded, project, symbol, cancellationToken)
 			: null;
 
+		IReadOnlyList<ProjectReferences> projects = await GroupAsync(
+			loaded,
+			internals,
+			symbol,
+			references.Take(maxResults),
+			limitations,
+			cancellationToken);
+
 		return new ReferencesResult(
 			new SymbolIdentity(loaded.GetIdentity(project), symbol.GetDocumentationCommentId()!, GetFileLocalSource(loaded, symbol)),
 			references.Length,
-			await GroupAsync(loaded, symbol, references.Take(maxResults), cancellationToken),
+			projects,
 			await GetRelatedMembersAsync(loaded, symbol, cancellationToken),
 			unresolved?.Length,
 			unresolved?.Take(maxResults)
@@ -93,7 +142,8 @@ public static partial class SolutionQueries
 					file.Key.IsSourceGenerated,
 					[.. file.Select(static place => place.Use)]))
 				.ToArray(),
-			loaded.Problems.Count);
+			loaded.Problems.Count,
+			limitations.Count == 0 ? null : [.. limitations]);
 	}
 
 	/// <summary>
@@ -425,14 +475,18 @@ public static partial class SolutionQueries
 	/// Describes references, and groups them by project, file, and the member that contains them.
 	/// </summary>
 	/// <param name="loaded">The solution that contains the references.</param>
+	/// <param name="internals">The access to the internals of Roslyn.</param>
 	/// <param name="symbol">The type or the member that they refer to.</param>
 	/// <param name="references">The references, in the order to return them in.</param>
+	/// <param name="limitations">The set to add a description to if there is no way to know the usage of one.</param>
 	/// <param name="cancellationToken">The token that cancels the lookup of what surrounds each reference.</param>
 	/// <returns>The references, with everything that several of them share only stated once.</returns>
 	private static async Task<IReadOnlyList<ProjectReferences>> GroupAsync(
 		LoadedSolution loaded,
+		RoslynInternals internals,
 		ISymbol symbol,
 		IEnumerable<ReferenceLocation> references,
+		ISet<string> limitations,
 		CancellationToken cancellationToken)
 	{
 		List<(ProjectIdentity Project, SourceLocation Location, ISymbol? Container, ReferenceSummary Reference)> places = [];
@@ -451,7 +505,7 @@ public static partial class SolutionQueries
 				new ReferenceSummary(
 					location.Line,
 					reference.Location.GetLineSpan().StartLinePosition.Character + 1,
-					UsageClassifier.GetUsage(symbol, reference, root, model, cancellationToken),
+					UsageClassifier.GetUsage(internals, symbol, reference, root, model, limitations, cancellationToken),
 					GetLine(await document.GetTextAsync(cancellationToken), reference.Location),
 					reference.IsImplicit,
 					IsUncertain(reference))));

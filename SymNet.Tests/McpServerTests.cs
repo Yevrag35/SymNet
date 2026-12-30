@@ -148,6 +148,7 @@ public sealed class McpServerTests : IClassFixture<McpServerTests.ConnectedClien
 			cancellationToken: TestContext.Current.CancellationToken);
 
 		Assert.Contains("doesn't mean that the solution compiles", _client.ServerInstructions);
+		Assert.Contains("list_projects says why", _client.ServerInstructions);
 		Assert.Contains("can still have compile errors", tools.Single(static tool => tool.Name == "list_projects").Description);
 	}
 

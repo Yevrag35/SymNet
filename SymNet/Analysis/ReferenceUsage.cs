@@ -144,4 +144,10 @@ public enum ReferenceUsage
 	/// A cross-reference in a documentation comment.
 	/// </summary>
 	Documentation,
+
+	/// <summary>
+	/// A use of a field, property, or event that can be a read, a write, or both, because SymNet had no way to find out which.
+	/// <see cref="ReferencesResult.Limitations"/> says why.
+	/// </summary>
+	Unknown,
 }

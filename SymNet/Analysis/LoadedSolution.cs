@@ -39,8 +39,9 @@ public sealed class LoadedSolution : IDisposable
 	/// Gets the reasons that results from this solution can be incomplete.
 	/// </summary>
 	/// <remarks>
-	/// An empty list doesn't mean that the solution compiles. Loading checks that the source files of every project exist
-	/// and that their declarations compile, but it only checks the method bodies of a project that Roslyn warned about.
+	/// An empty list doesn't mean that the solution compiles. Loading checks that the source files of every project could
+	/// be read and that their declarations compile, but it only checks the method bodies of a project that Roslyn warned
+	/// about.
 	/// </remarks>
 	/// <value>The problems detected while loading, or an empty list if there are none.</value>
 	public IReadOnlyList<LoadProblem> Problems { get; }
@@ -107,7 +108,30 @@ public sealed class LoadedSolution : IDisposable
 	/// Thrown when the solution file doesn't exist or can't be read as a solution.
 	/// </exception>
 	/// <exception cref="OperationCanceledException">Thrown when loading is canceled.</exception>
-	public static async Task<LoadedSolution> LoadAsync(string solutionPath, CancellationToken cancellationToken)
+	public static Task<LoadedSolution> LoadAsync(string solutionPath, CancellationToken cancellationToken)
+	{
+		return LoadAsync(solutionPath, RoslynInternals.Default, cancellationToken);
+	}
+
+	/// <summary>
+	/// Loads a solution from disk, with specific access to the internals of Roslyn.
+	/// </summary>
+	/// <remarks>
+	/// Tests use this to load a solution as if Roslyn no longer had one of the internals. The solution still loads then, and
+	/// <see cref="Problems"/> says what couldn't be checked.
+	/// </remarks>
+	/// <param name="solutionPath">The path of the solution file, absolute or relative to the current directory.</param>
+	/// <param name="internals">The access to the internals of Roslyn.</param>
+	/// <param name="cancellationToken">The token that cancels loading.</param>
+	/// <returns>The loaded solution, which the caller must dispose.</returns>
+	/// <exception cref="AnalysisException">
+	/// Thrown when the solution file doesn't exist or can't be read as a solution.
+	/// </exception>
+	/// <exception cref="OperationCanceledException">Thrown when loading is canceled.</exception>
+	internal static async Task<LoadedSolution> LoadAsync(
+		string solutionPath,
+		RoslynInternals internals,
+		CancellationToken cancellationToken)
 	{
 		string fullPath = Path.GetFullPath(solutionPath);
 		if (!File.Exists(fullPath))
@@ -141,7 +165,7 @@ public sealed class LoadedSolution : IDisposable
 				: [.. solution.ProjectIds];
 
 			LoadedSolution loaded = new(workspace, solution, fullPath, loadedAt, problems, warnings);
-			loaded.AddMissingSourceProblems(problems);
+			await loaded.AddMissingSourceProblemsAsync(problems, internals, cancellationToken);
 			await loaded.AddCompileProblemsAsync(problems, suspects, cancellationToken);
 
 			// A project that targets several frameworks gives the same warning once for each.
@@ -263,31 +287,89 @@ public sealed class LoadedSolution : IDisposable
 	}
 
 	/// <summary>
-	/// Adds a problem for each project that lists source files that don't exist.
+	/// Adds a problem for each project that lists source files that Roslyn couldn't read.
 	/// </summary>
 	/// <remarks>
+	/// <para>
 	/// The compiler refuses to build such a project, but Roslyn treats each of the files as an empty one and doesn't report
-	/// anything. Files that the build generates aren't a false alarm, because loading a solution generates them too.
+	/// anything. That is why only the documents with an empty syntax tree are checked. Most projects have none, so this
+	/// costs almost nothing once the project is compiled.
+	/// </para>
+	/// <para>
+	/// The errors are those from when Roslyn read the files, so it makes no difference what happened to a file since then.
+	/// Files that the build generates aren't a false alarm, because loading a solution generates them too.
+	/// </para>
+	/// <para>
+	/// The errors come from a part of Roslyn that isn't public. If a version of Roslyn doesn't have it, this method adds a
+	/// problem that says so instead, whether or not any document is empty, and the solution stays usable.
+	/// </para>
 	/// </remarks>
 	/// <param name="problems">The list to add to.</param>
-	private void AddMissingSourceProblems(List<LoadProblem> problems)
+	/// <param name="internals">The access to the internals of Roslyn.</param>
+	/// <param name="cancellationToken">The token that cancels the check.</param>
+	/// <returns>The task that completes when every project has been checked.</returns>
+	private async Task AddMissingSourceProblemsAsync(
+		List<LoadProblem> problems,
+		RoslynInternals internals,
+		CancellationToken cancellationToken)
 	{
+		List<Document> empty = [];
 		foreach (Project project in _solution.Projects)
 		{
-			string[] missing = [.. project.Documents
-				.Select(static document => document.FilePath)
-				.OfType<string>()
-				.Where(static path => !File.Exists(path))
-				.Select(this.GetRelativePath)];
+			// Compiling makes Roslyn read the files.
+			Compilation? compilation = await project.GetCompilationAsync(cancellationToken);
+			empty.AddRange((compilation?.SyntaxTrees ?? [])
+				.Where(static tree => tree.Length == 0)
+				.Select(project.GetDocument)
+				.OfType<Document>()
+				.Where(static document => document is not SourceGeneratedDocument));
+		}
 
-			if (missing.Length > 0)
+		try
+		{
+			// Asking about any document shows whether Roslyn supports this, even when there is no empty one to ask about.
+			if (_solution.Projects.SelectMany(static project => project.Documents).FirstOrDefault() is Document any)
 			{
-				problems.Add(new LoadProblem(
-					"MissingSource",
-					$"{this.GetIdentity(project)} lists {missing.Length} source file(s) that don't exist, so whatever they should "
-						+ $"declare or use is missing from results. The first is '{missing[0]}'. If a build creates them, build the "
-						+ "solution and then reload it."));
+				_ = await internals.GetReadErrorAsync(any, cancellationToken);
 			}
+
+			foreach (IGrouping<Project, Document> group in empty.GroupBy(static document => document.Project))
+			{
+				int count = 0;
+				string? first = null;
+				foreach (Document document in group)
+				{
+					if (await internals.GetReadErrorAsync(document, cancellationToken) is string error)
+					{
+						count++;
+						first ??= $"'{this.GetRelativePath(document.FilePath ?? document.Name)}': {error}";
+					}
+				}
+
+				if (count > 0)
+				{
+					problems.Add(new LoadProblem(
+						"MissingSource",
+						$"{this.GetIdentity(group.Key)} lists {count} source file(s) that couldn't be read, so whatever they should "
+							+ "declare or use is missing from results. If a build creates them, build the solution. Reload the "
+							+ $"solution once they can be read. The first is {first}"));
+				}
+			}
+		}
+		catch (RoslynIncompatibleException exception)
+		{
+			string[] paths = [.. empty
+				.Select(document => this.GetRelativePath(document.FilePath ?? document.Name))
+				.Distinct()];
+			string affected = paths.Length == 0
+				? "No source file looks empty, so this load probably isn't affected."
+				: $"{paths.Length} source file(s) look empty, but could be missing or unreadable instead. The first is '{paths[0]}'.";
+
+			problems.Add(new LoadProblem(
+				"UnverifiedSource",
+				"SymNet can't check whether every source file was read. The solution can still be analyzed, but a file that couldn't "
+					+ "be read looks empty, and nothing else reports that whatever it should declare or use is missing from results. "
+					+ $"{affected} Reloading doesn't bring the check back, only a new version of SymNet can. {exception.Message}"));
 		}
 	}
 }

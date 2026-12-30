@@ -1,4 +1,7 @@
+using System.Text.Json;
+using Microsoft.CodeAnalysis;
 using SymNet.Analysis;
+using SymNet.Mcp;
 
 namespace SymNet.Tests;
 
@@ -260,14 +263,13 @@ public sealed class ReferenceTests : IClassFixture<ReferenceTests.LoadedReferenc
 	[Fact]
 	public async Task No_load_problems_does_not_mean_that_the_solution_compiles()
 	{
-		Microsoft.CodeAnalysis.Project broken = _loaded.Solution.Projects.Single(static project => project.Name == "Broken");
-		Microsoft.CodeAnalysis.Compilation? compilation =
-			await broken.GetCompilationAsync(TestContext.Current.CancellationToken);
+		Project broken = _loaded.Solution.Projects.Single(static project => project.Name == "Broken");
+		Compilation? compilation = await broken.GetCompilationAsync(TestContext.Current.CancellationToken);
 
 		Assert.Empty(_loaded.Problems);
 		Assert.Contains(
 			compilation!.GetDiagnostics(TestContext.Current.CancellationToken),
-			static diagnostic => diagnostic.Severity == Microsoft.CodeAnalysis.DiagnosticSeverity.Error);
+			static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error);
 	}
 
 	[Fact]
@@ -349,6 +351,79 @@ public sealed class ReferenceTests : IClassFixture<ReferenceTests.LoadedReferenc
 		Assert.All(GetReferences(result), static reference => Assert.NotEmpty(reference.Text));
 	}
 
+	[Fact]
+	public async Task The_public_search_gives_the_same_answers_and_the_result_says_that_it_was_used()
+	{
+		RoslynInternals internals = new()
+		{
+			MemberReferencesAccessor = BrokenRoslyn.Create(RoslynChange.LostMember).MemberReferencesAccessor,
+		};
+
+		int compared = 0;
+		foreach (LoadedSolution loaded in new[] { _loaded, _sample })
+		{
+			foreach (SymbolIdentity member in await GetMembersAsync(loaded))
+			{
+				ReferencesResult expected = await FindAsync(loaded, member);
+				ReferencesResult actual = await FindAsync(loaded, member, internals);
+
+				string limitation = Assert.Single(actual.Limitations!);
+				Assert.Contains("slower search, which finds the same ones", limitation);
+				Assert.Contains("get_LostMember", limitation);
+				Assert.Equal(ToJson(expected), ToJson(actual with { Limitations = null }));
+				compared++;
+			}
+		}
+
+		Assert.True(compared > 80, $"Only {compared} members were compared.");
+
+		static string ToJson(ReferencesResult result)
+		{
+			return JsonSerializer.Serialize(result, SolutionTools.SerializerOptions);
+		}
+	}
+
+	[Theory]
+	[InlineData(RoslynChange.LostMember, "get_LostMember")]
+	[InlineData(RoslynChange.LostType, "Microsoft.CodeAnalysis.LostType")]
+	[InlineData(RoslynChange.StructType, "ValueTypes are not supported")]
+	public async Task Usage_is_unknown_when_Roslyn_does_not_say_whether_code_changes_a_member(RoslynChange change, string cause)
+	{
+		SymbolIdentity count = new(s_app, "F:App.Gadget.Count");
+		ReferencesResult expected = await FindAsync(_loaded, count);
+		ReferencesResult actual = await FindAsync(_loaded, count, BrokenRoslyn.Create(change));
+
+		// What the syntax alone shows is still known. The rest is never presented as something that it might not be.
+		Assert.Equal(
+			GetReferences(expected).Select(static reference =>
+				reference.Usage is ReferenceUsage.Read or ReferenceUsage.Write or ReferenceUsage.ReadWrite
+					? reference with { Usage = ReferenceUsage.Unknown }
+					: reference),
+			GetReferences(actual));
+		Assert.Contains(GetReferences(actual), static reference => reference.Usage == ReferenceUsage.NameOf);
+
+		Assert.Equal(2, actual.Limitations!.Count);
+		Assert.All(actual.Limitations, limitation => Assert.Contains(cause, limitation));
+		Assert.Single(actual.Limitations, static limitation => limitation.Contains("usage of those references is Unknown"));
+	}
+
+	[Theory]
+	[InlineData("M:App.Gadget.Raise")]
+	[InlineData("T:App.Gadget")]
+	public async Task Usage_that_does_not_depend_on_changes_has_no_limitation(string documentationId)
+	{
+		SymbolIdentity id = new(s_app, documentationId);
+		RoslynInternals internals = new()
+		{
+			IsWrittenToAccessor = BrokenRoslyn.Create(RoslynChange.LostMember).IsWrittenToAccessor,
+		};
+
+		ReferencesResult result = await FindAsync(_loaded, id, internals);
+
+		Assert.Null(result.Limitations);
+		Assert.Equal(GetReferences(await FindAsync(_loaded, id)), GetReferences(result));
+	}
+
 	[Theory]
 	[InlineData("M:Library.Bell.Missing")]
 	[InlineData("M:Library.Phone.Ring(System.Int32)")]
@@ -376,16 +451,32 @@ public sealed class ReferenceTests : IClassFixture<ReferenceTests.LoadedReferenc
 			select $"{Path.GetFileName(file.File)}:{reference.Line}{flags} in {container.DocumentationId ?? "nothing"}"];
 	}
 
-	private static Task<ReferencesResult> FindAsync(
+	private static async Task<ReferencesResult> FindAsync(
 		LoadedSolution loaded,
 		SymbolIdentity symbolId,
 		bool includeUnresolved = false)
 	{
-		return SolutionQueries.FindReferencesAsync(
+		ReferencesResult result = await SolutionQueries.FindReferencesAsync(
 			loaded,
 			symbolId,
 			maxResults: 50,
 			includeUnresolved,
+			TestContext.Current.CancellationToken);
+
+		// The other tests are about what SymNet does when it is compatible with Roslyn.
+		Assert.Null(result.Limitations);
+
+		return result;
+	}
+
+	private static Task<ReferencesResult> FindAsync(LoadedSolution loaded, SymbolIdentity symbolId, RoslynInternals internals)
+	{
+		return SolutionQueries.FindReferencesAsync(
+			loaded,
+			internals,
+			symbolId,
+			maxResults: 50,
+			includeUnresolved: false,
 			TestContext.Current.CancellationToken);
 	}
 
@@ -404,6 +495,32 @@ public sealed class ReferenceTests : IClassFixture<ReferenceTests.LoadedReferenc
 			   where related.Project is not null
 			   from documentationId in related.DocumentationIds
 			   select new SymbolIdentity(related.Project!, documentationId, related.SourceFile)];
+	}
+
+	/// <summary>
+	/// Gets the identities of the members of every type in a solution, except for types that are local to a file.
+	/// </summary>
+	private static async Task<SymbolIdentity[]> GetMembersAsync(LoadedSolution loaded)
+	{
+		List<SymbolIdentity> members = [];
+		foreach (Project project in loaded.Solution.Projects)
+		{
+			Compilation? compilation = await project.GetCompilationAsync(TestContext.Current.CancellationToken);
+			foreach (INamedTypeSymbol type in compilation!.GetSymbolsWithName(static _ => true, SymbolFilter.Type)
+				.OfType<INamedTypeSymbol>()
+				.Where(static type => !type.IsFileLocal && type.ContainingType is null))
+			{
+				SymbolIdentity id = new(loaded.GetIdentity(project), type.GetDocumentationCommentId()!);
+				TypeMembersResult result = await SolutionQueries.GetTypeMembersAsync(loaded, id, TestContext.Current.CancellationToken);
+				members.AddRange(result.Members
+					.Select(static member => member.DocumentationId)
+					.OfType<string>()
+					.Where(static memberId => !memberId.StartsWith("T:", StringComparison.Ordinal))
+					.Select(memberId => id with { DocumentationId = memberId }));
+			}
+		}
+
+		return [.. members];
 	}
 
 	private static IEnumerable<ReferenceSummary> GetReferences(ReferencesResult result)

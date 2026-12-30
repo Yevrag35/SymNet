@@ -8,8 +8,8 @@ namespace SymNet.Analysis;
 /// </remarks>
 /// <param name="Kind">
 /// The kind of problem: <c>Failure</c> when the solution or one of its projects didn't load completely,
-/// <c>MissingSource</c> when a project lists source files that don't exist, or <c>CompileErrors</c> when a project loaded
-/// but doesn't compile.
+/// <c>MissingSource</c> when a project lists source files that couldn't be read, <c>UnverifiedSource</c> when SymNet has
+/// no way to check whether the source files were read, or <c>CompileErrors</c> when a project loaded but doesn't compile.
 /// </param>
 /// <param name="Message">The description of the problem.</param>
 public sealed record LoadProblem(string Kind, string Message);
