@@ -261,10 +261,24 @@ public static class SolutionQueries
 	/// </summary>
 	/// <param name="loaded">The solution that contains the symbol.</param>
 	/// <param name="symbol">The symbol.</param>
-	/// <returns>The locations, in the order that the compiler reports them.</returns>
+	/// <returns>
+	/// The locations, in the order that the compiler reports them. For a partial member, the part that declares it comes
+	/// before the part that implements it.
+	/// </returns>
 	private static SourceLocation[] GetLocations(LoadedSolution loaded, ISymbol symbol)
 	{
+		// Roslyn gives each part of a partial member a symbol of its own, and lists only the declaring one as a member. The
+		// parts of a partial type share one symbol.
+		ISymbol? implementation = symbol switch
+		{
+			IMethodSymbol method => method.PartialImplementationPart,
+			IPropertySymbol property => property.PartialImplementationPart,
+			IEventSymbol @event => @event.PartialImplementationPart,
+			_ => null,
+		};
+
 		return [.. symbol.Locations
+			.Concat(implementation?.Locations ?? [])
 			.Where(static location => location.IsInSource)
 			.Select(location =>
 			{

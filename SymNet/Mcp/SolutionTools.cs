@@ -116,7 +116,8 @@ public sealed class SolutionTools
 	[McpServerTool(Name = "get_type_members", ReadOnly = true, OpenWorld = false)]
 	[Description("""
 		Gets the members that a type declares in source, with their signatures and locations. Inherited members and
-		members that the compiler adds aren't included.
+		members that the compiler adds aren't included. A partial member lists the location of its declaration first,
+		and then that of its implementation.
 		""")]
 	public Task<TypeMembersResult> GetTypeMembersAsync(
 		[Description("The type's id object, copied unchanged from a find_types or find_implementations result.")] TypeIdentity typeId,

@@ -73,6 +73,36 @@ public sealed class SolutionQueriesTests
 	}
 
 	[Fact]
+	public async Task Locations_of_a_partial_member_are_its_declaration_and_then_its_implementation()
+	{
+		TypeMembersResult gauge = await this.GetMembersAsync(new TypeIdentity(s_rendering, "T:Rendering.Gauge"));
+		TypeMembersResult parser = await this.GetMembersAsync(new TypeIdentity(s_rendering, "T:Rendering.LabelParser"));
+
+		Assert.Equal(
+			[
+				"Constructor .ctor: Gauge.cs:6, Gauge-Implementation.cs:7",
+				"Event Emptied: Gauge.cs:8, Gauge-Implementation.cs:12",
+				"Field _limit: Gauge-Implementation.cs:5",
+				"Method IsFull: Gauge.cs:12, Gauge-Implementation.cs:28",
+				"Method OnLevelChanged: Gauge.cs:15",
+				"Property Level: Gauge.cs:10, Gauge-Implementation.cs:18",
+			],
+			gauge.Members.Select(static member => Describe(member)).Order(StringComparer.Ordinal));
+		Assert.Equal(
+			[false, true],
+			Assert.Single(parser.Members).Locations.Select(static location => location.IsSourceGenerated));
+
+		static string Describe(MemberSummary member)
+		{
+			// Reads the name from an ID such as M:Rendering.Gauge.#ctor(System.Double).
+			string name = member.DocumentationId!.Split('(')[0].Split('.')[^1].Replace('#', '.');
+
+			return $"{member.Kind} {name}: "
+				+ string.Join(", ", member.Locations.Select(static location => $"{Path.GetFileName(location.File)}:{location.Line}"));
+		}
+	}
+
+	[Fact]
 	public async Task Find_types_reports_how_many_matches_the_limit_left_out()
 	{
 		TypeSearchResult result = await SolutionQueries.FindTypesAsync(
