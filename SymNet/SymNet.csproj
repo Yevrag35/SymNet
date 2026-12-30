@@ -3,6 +3,11 @@
 	<PropertyGroup>
 		<OutputType>Exe</OutputType>
 		<RootNamespace>SymNet</RootNamespace>
+		<!--
+			MCP002: tool descriptions are written for a model and XML documentation for maintainers, so the
+			descriptions aren't generated from the documentation.
+		-->
+		<NoWarn>$(NoWarn);MCP002</NoWarn>
 	</PropertyGroup>
 
 	<!--
