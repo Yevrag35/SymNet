@@ -24,4 +24,9 @@
 		<PackageReference Include="ModelContextProtocol" />
 	</ItemGroup>
 
+	<!-- Lets the tests check the Roslyn internals that this project depends on. -->
+	<ItemGroup>
+		<InternalsVisibleTo Include="SymNet.Tests" />
+	</ItemGroup>
+
 </Project>

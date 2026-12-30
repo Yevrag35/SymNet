@@ -25,6 +25,7 @@ Spokes:
 - Build: `dotnet build`
 - Run all tests: `dotnet test`
 - Run one test class: `dotnet test --filter-class SymNet.Tests.<class name>`
+- Measure reference searches: `dotnet run --project SymNet.Benchmarks -c Release -- stress`. The generated solution is a worst case. For a representative workload, replace `stress` with the path of a real solution that the user has authorized.
 
 ## Build configuration
 

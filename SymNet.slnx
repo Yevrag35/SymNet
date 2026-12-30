@@ -7,6 +7,7 @@
     <File Path="global.json" />
     <File Path="README.md" />
   </Folder>
+  <Project Path="SymNet.Benchmarks/SymNet.Benchmarks.csproj" />
   <Project Path="SymNet.Tests/SymNet.Tests.csproj" />
   <Project Path="SymNet/SymNet.csproj" />
 </Solution>

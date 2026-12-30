@@ -1,0 +1,12 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<!-- Only its method bodies have errors, so loading the solution doesn't report a problem. -->
+	<PropertyGroup>
+		<TargetFramework>net11.0</TargetFramework>
+	</PropertyGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="../Library/Library.csproj" />
+	</ItemGroup>
+
+</Project>

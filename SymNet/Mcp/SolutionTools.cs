@@ -22,8 +22,8 @@ public sealed class SolutionTools
 	/// </summary>
 	public const string ServerInstructions = """
 		SymNet answers questions about one .NET solution from the C# compiler's own view of the code. Prefer it to text
-		search for finding types, members, and interface implementations. Start with find_types, then pass the id of a
-		result to the other tools. Results describe the source as it was when the solution was last loaded, so call
+		search for finding types, members, interface implementations, and references. Start with find_types, then pass the
+		id of a result to the other tools. Results describe the source as it was when the solution was last loaded, so call
 		reload_solution after files change. A location whose isSourceGenerated is true was written by a source generator:
 		its file usually isn't on disk, so don't try to open or edit it. A loadProblemCount of zero means that no problem
 		was detected while loading. It doesn't mean that the solution compiles, so build it to find that out.
@@ -77,6 +77,47 @@ public sealed class SolutionTools
 	{
 		return this.QueryAsync(
 			loaded => SolutionQueries.FindImplementationsAsync(loaded, interfaceId, cancellationToken),
+			cancellationToken);
+	}
+
+	/// <summary>
+	/// Finds the places that refer to a type or a member.
+	/// </summary>
+	/// <param name="typeId">The identity of the type, or of the type that declares the member.</param>
+	/// <param name="memberId">The member's documentation comment ID, or <see langword="null"/> for the type itself.</param>
+	/// <param name="maxResults">The highest number of entries to return in each list.</param>
+	/// <param name="includeUnresolved">
+	/// <see langword="true"/> to also look for uses of the name that the compiler can't resolve; otherwise,
+	/// <see langword="false"/>.
+	/// </param>
+	/// <param name="cancellationToken">The token that cancels the call.</param>
+	/// <returns>The references, and the members that are related to the member through inheritance.</returns>
+	/// <exception cref="McpException">
+	/// Thrown when the solution can't be loaded, an identity isn't that of a type or member in it, or an argument isn't
+	/// valid.
+	/// </exception>
+	[McpServerTool(Name = "find_references", ReadOnly = true, OpenWorld = false)]
+	[Description("""
+		Finds the places in the solution that refer to a type, or to one of its members when memberId is given. Each one
+		has the line of source and the member that contains it. isImplicit marks a use that the source doesn't name, such
+		as Dispose in a using statement. isCandidate marks code with an error that might refer to something else.
+		Only references to exactly this symbol are included. For a member, relatedMembers lists what it implements or
+		overrides, and what implements or overrides it. A call to a member that it implements or overrides can also run
+		this one, so call this again with the ids of those members to find such calls. The search covers one target
+		framework of the symbol's project and the projects that reference it.
+		Code that doesn't compile can hide references. Set includeUnresolved to true to also list the places that use the
+		same name without the compiler knowing what it refers to. Text in strings, and uses through reflection, are never
+		found.
+		""")]
+	public Task<ReferencesResult> FindReferencesAsync(
+		[Description("The id object of the type, or of the type that declares the member, copied unchanged from another result.")] TypeIdentity typeId,
+		CancellationToken cancellationToken,
+		[Description("The documentationId of a member from get_type_members, or the memberId from another result. Leave it out to find references to the type itself.")] string? memberId = null,
+		[Description("The highest number of entries to return in each list. Compare the totals to see whether any were left out.")] int maxResults = 50,
+		[Description("Whether to also look for uses of the name that the compiler can't resolve. This takes longer.")] bool includeUnresolved = false)
+	{
+		return this.QueryAsync(
+			loaded => SolutionQueries.FindReferencesAsync(loaded, typeId, memberId, maxResults, includeUnresolved, cancellationToken),
 			cancellationToken);
 	}
 

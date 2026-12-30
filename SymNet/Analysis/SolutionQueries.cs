@@ -15,7 +15,7 @@ namespace SymNet.Analysis;
 /// make them differ.
 /// </para>
 /// </remarks>
-public static class SolutionQueries
+public static partial class SolutionQueries
 {
 	private static readonly SymbolDisplayFormat s_typeFormat = new(
 		typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameAndContainingTypesAndNamespaces,
@@ -206,24 +206,10 @@ public static class SolutionQueries
 	{
 		(Project project, INamedTypeSymbol type) = await ResolveTypeAsync(loaded, typeId, cancellationToken);
 
-		List<MemberSummary> members = [];
-		foreach (ISymbol member in type.GetMembers())
-		{
-			// Roslyn models an extension block as a nested type. Its members belong in the list, not the block itself.
-			if (member is INamedTypeSymbol { TypeKind: TypeKind.Extension } block)
-			{
-				string blockText = block.ToDisplayString(s_memberFormat);
-				members.AddRange(block.GetMembers()
-					.Where(IsWrittenInSource)
-					.Select(blockMember => Summarize(loaded, blockMember, blockText)));
-			}
-			else if (IsWrittenInSource(member))
-			{
-				members.Add(Summarize(loaded, member, extensionBlock: null));
-			}
-		}
-
-		return new TypeMembersResult(Summarize(loaded, project, type), members, loaded.Problems.Count);
+		return new TypeMembersResult(
+			Summarize(loaded, project, type),
+			[.. GetWrittenMembers(type).Select(member => Summarize(loaded, member))],
+			loaded.Problems.Count);
 	}
 
 	/// <summary>
@@ -280,17 +266,22 @@ public static class SolutionQueries
 		return [.. symbol.Locations
 			.Concat(implementation?.Locations ?? [])
 			.Where(static location => location.IsInSource)
-			.Select(location =>
-			{
-				FileLinePositionSpan span = location.GetLineSpan();
+			.Select(location => Summarize(loaded, location))];
+	}
 
-				// The path doesn't show whether the file exists. Roslyn puts source-generated files in the obj folder, where
-				// MSBuild also writes real ones.
-				return new SourceLocation(
-					loaded.GetRelativePath(span.Path),
-					span.StartLinePosition.Line + 1,
-					loaded.Solution.GetDocument(location.SourceTree) is SourceGeneratedDocument);
-			})];
+	/// <summary>
+	/// Gets the members that a type declares in source, including those in its extension blocks.
+	/// </summary>
+	/// <param name="type">The type.</param>
+	/// <returns>The members, in the order that the compiler reports them.</returns>
+	private static IEnumerable<ISymbol> GetWrittenMembers(INamedTypeSymbol type)
+	{
+		// Roslyn models an extension block as a nested type. Its members belong in the list, not the block itself.
+		return type.GetMembers()
+			.SelectMany(static member => member is INamedTypeSymbol { TypeKind: TypeKind.Extension } block
+				? block.GetMembers()
+				: [member])
+			.Where(IsWrittenInSource);
 	}
 
 	/// <summary>
@@ -359,11 +350,8 @@ public static class SolutionQueries
 	/// </summary>
 	/// <param name="loaded">The solution that contains the member.</param>
 	/// <param name="member">The member.</param>
-	/// <param name="extensionBlock">
-	/// The text of the extension block that declares the member, or <see langword="null"/> if it isn't in one.
-	/// </param>
 	/// <returns>The summary.</returns>
-	private static MemberSummary Summarize(LoadedSolution loaded, ISymbol member, string? extensionBlock)
+	private static MemberSummary Summarize(LoadedSolution loaded, ISymbol member)
 	{
 		string kind = member switch
 		{
@@ -377,8 +365,26 @@ public static class SolutionQueries
 			kind,
 			member.ToDisplayString(s_memberFormat),
 			member.GetDocumentationCommentId(),
-			extensionBlock,
+			member.ContainingType is { TypeKind: TypeKind.Extension } block ? block.ToDisplayString(s_memberFormat) : null,
 			GetLocations(loaded, member));
+	}
+
+	/// <summary>
+	/// Creates the summary of a place in source.
+	/// </summary>
+	/// <param name="loaded">The solution that contains the source.</param>
+	/// <param name="location">The place, which must be in source.</param>
+	/// <returns>The summary.</returns>
+	private static SourceLocation Summarize(LoadedSolution loaded, Location location)
+	{
+		FileLinePositionSpan span = location.GetLineSpan();
+
+		// The path doesn't show whether the file exists. Roslyn puts source-generated files in the obj folder, where MSBuild
+		// also writes real ones.
+		return new SourceLocation(
+			loaded.GetRelativePath(span.Path),
+			span.StartLinePosition.Line + 1,
+			loaded.Solution.GetDocument(location.SourceTree) is SourceGeneratedDocument);
 	}
 
 	/// <summary>

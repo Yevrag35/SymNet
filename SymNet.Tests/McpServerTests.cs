@@ -88,6 +88,32 @@ public sealed class McpServerTests : IClassFixture<McpServerTests.ConnectedClien
 	}
 
 	[Fact]
+	public async Task Client_can_find_references_with_the_ids_from_other_results()
+	{
+		using JsonDocument types = await this.CallAsync("find_types", new() { ["name"] = "Gauge" });
+		JsonElement typeId = Assert.Single(types.RootElement.GetProperty("types").EnumerateArray()).GetProperty("id");
+		using JsonDocument members = await this.CallAsync("get_type_members", new() { ["typeId"] = typeId });
+		JsonElement memberId = members.RootElement.GetProperty("members").EnumerateArray()
+			.Select(static member => member.GetProperty("documentationId"))
+			.Single(static id => id.GetString() == "P:Rendering.Gauge.Level");
+
+		using JsonDocument simple = await this.CallAsync(
+			"find_references",
+			new() { ["typeId"] = typeId, ["memberId"] = memberId });
+		using JsonDocument complete = await this.CallAsync(
+			"find_references",
+			new() { ["typeId"] = typeId, ["memberId"] = memberId, ["includeUnresolved"] = true });
+
+		JsonElement reference = Assert.Single(simple.RootElement.GetProperty("references").EnumerateArray());
+		Assert.Equal("public partial bool IsFull() => this.Level >= _limit;", reference.GetProperty("text").GetString());
+		Assert.Equal("M:Rendering.Gauge.IsFull", reference.GetProperty("container").GetProperty("memberId").GetString());
+
+		// A missing list says that nothing looked for these. An empty one says that there are none.
+		Assert.False(simple.RootElement.TryGetProperty("unresolved", out _));
+		Assert.Equal(0, complete.RootElement.GetProperty("unresolved").GetArrayLength());
+	}
+
+	[Fact]
 	public async Task Client_is_told_that_no_load_problems_does_not_mean_that_the_solution_compiles()
 	{
 		IList<McpClientTool> tools = await _client.ListToolsAsync(
@@ -123,6 +149,7 @@ public sealed class McpServerTests : IClassFixture<McpServerTests.ConnectedClien
 		Assert.Equal(
 			[
 				("find_implementations", true),
+				("find_references", true),
 				("find_types", true),
 				("get_type_members", true),
 				("list_projects", true),
