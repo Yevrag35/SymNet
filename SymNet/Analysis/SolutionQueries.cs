@@ -266,8 +266,17 @@ public static class SolutionQueries
 	{
 		return [.. symbol.Locations
 			.Where(static location => location.IsInSource)
-			.Select(static location => location.GetLineSpan())
-			.Select(span => new SourceLocation(loaded.GetRelativePath(span.Path), span.StartLinePosition.Line + 1))];
+			.Select(location =>
+			{
+				FileLinePositionSpan span = location.GetLineSpan();
+
+				// The path doesn't show whether the file exists. Roslyn puts source-generated files in the obj folder, where
+				// MSBuild also writes real ones.
+				return new SourceLocation(
+					loaded.GetRelativePath(span.Path),
+					span.StartLinePosition.Line + 1,
+					loaded.Solution.GetDocument(location.SourceTree) is SourceGeneratedDocument);
+			})];
 	}
 
 	/// <summary>

@@ -24,7 +24,8 @@ public sealed class SolutionTools
 		SymNet answers questions about one .NET solution from the C# compiler's own view of the code. Prefer it to text
 		search for finding types, members, and interface implementations. Start with find_types, then pass the id of a
 		result to the other tools. Results describe the source as it was when the solution was last loaded, so call
-		reload_solution after files change.
+		reload_solution after files change. A location whose isSourceGenerated is true was written by a source generator:
+		its file usually isn't on disk, so don't try to open or edit it.
 		""";
 
 	private readonly SolutionHost _host;

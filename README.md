@@ -35,6 +35,7 @@ To update SymNet, close the Claude Code sessions that use it, publish again, and
 - **The first question is the slowest.** The server starts immediately and loads the solution when a tool first needs it.
 - **Results don't follow your edits.** They describe the source as it was when the solution was last loaded. The `reload_solution` tool loads it again.
 - **A multi-targeted project appears once for each target framework.** Conditional compilation can give each one different types and members, so SymNet never merges them.
+- **Source-generated code usually has no file.** Its locations have a path, but the file usually isn't on disk. They are marked with `isSourceGenerated`.
 - **SymNet never changes source files.** Loading a solution can still update generated files in its `obj` folders, because MSBuild writes them.
 
 ## Troubleshooting

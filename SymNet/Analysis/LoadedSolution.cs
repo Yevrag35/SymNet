@@ -190,8 +190,8 @@ public sealed class LoadedSolution : IDisposable
 	/// </summary>
 	/// <param name="path">The path to convert.</param>
 	/// <returns>
-	/// The path relative to the solution's folder, with forward slashes. A path that isn't absolute, such as that of a
-	/// source-generated file, is only given forward slashes.
+	/// The path relative to the solution's folder, with forward slashes. A path that isn't absolute is only given forward
+	/// slashes.
 	/// </returns>
 	public string GetRelativePath(string path)
 	{

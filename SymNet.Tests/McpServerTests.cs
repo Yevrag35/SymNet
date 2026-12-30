@@ -74,6 +74,20 @@ public sealed class McpServerTests : IClassFixture<McpServerTests.ConnectedClien
 	}
 
 	[Fact]
+	public async Task Client_sees_which_locations_are_source_generated()
+	{
+		using JsonDocument types = await this.CallAsync("find_types", new() { ["name"] = "LabelParser" });
+		JsonElement type = Assert.Single(types.RootElement.GetProperty("types").EnumerateArray());
+
+		Assert.Equal(
+			[false, true],
+			type.GetProperty("locations").EnumerateArray()
+				.Select(static location => location.GetProperty("isSourceGenerated").GetBoolean())
+				.Order());
+		Assert.Contains("isSourceGenerated", _client.ServerInstructions);
+	}
+
+	[Fact]
 	public async Task Client_sees_why_a_call_failed()
 	{
 		CallToolResult result = await _client.CallToolAsync(

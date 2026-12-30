@@ -54,6 +54,25 @@ public sealed class SolutionQueriesTests
 	}
 
 	[Fact]
+	public async Task Locations_in_source_generated_files_are_marked()
+	{
+		TypeSummary parser = Assert.Single((await this.FindTypesAsync("LabelParser")).Types);
+		TypeSummary generated = Assert.Single((await this.FindTypesAsync("UpperCase")).Types);
+
+		SourceLocation written = Assert.Single(parser.Locations, static location => !location.IsSourceGenerated);
+		Assert.Equal("Rendering/LabelParser.cs", written.File);
+
+		SourceLocation otherPart = Assert.Single(parser.Locations, static location => location.IsSourceGenerated);
+		Assert.EndsWith("/RegexGenerator.g.cs", otherPart.File);
+		Assert.False(File.Exists(Path.Combine(Path.GetDirectoryName(FixtureSolutions.Sample)!, otherPart.File)));
+
+		Assert.True(Assert.Single(generated.Locations).IsSourceGenerated);
+		Assert.All(
+			(await this.GetMembersAsync(generated.Id)).Members.SelectMany(static member => member.Locations),
+			static location => Assert.True(location.IsSourceGenerated));
+	}
+
+	[Fact]
 	public async Task Find_types_reports_how_many_matches_the_limit_left_out()
 	{
 		TypeSearchResult result = await SolutionQueries.FindTypesAsync(
@@ -69,7 +88,7 @@ public sealed class SolutionQueriesTests
 	[Fact]
 	public async Task Every_type_found_resolves_back_to_itself()
 	{
-		foreach (string name in new[] { "Circle", "Shape", "Square", "Canvas", "Layer", "Helper", "Size", "Render" })
+		foreach (string name in new[] { "Circle", "Shape", "Square", "Canvas", "Layer", "Helper", "Size", "Render", "UpperCase" })
 		{
 			foreach (TypeSummary type in (await this.FindTypesAsync(name)).Types)
 			{
