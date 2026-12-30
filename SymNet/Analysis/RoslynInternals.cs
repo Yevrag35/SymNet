@@ -43,6 +43,24 @@ internal static class RoslynInternals
 	}
 
 	/// <summary>
+	/// Determines whether the code at a reference changes the field, property, or event that it refers to.
+	/// </summary>
+	/// <remarks>
+	/// Roslyn works this out for every reference that it finds, but only makes it available to its own features. It
+	/// understands deconstruction and <see langword="ref"/> variables, among others. It keeps more about the usage, but in an
+	/// internal struct, which <see cref="UnsafeAccessorTypeAttribute"/> doesn't support.
+	/// </remarks>
+	/// <param name="reference">The reference that Roslyn found.</param>
+	/// <returns>
+	/// <see langword="true"/> if the code can change it, whether or not it also reads it; otherwise,
+	/// <see langword="false"/>.
+	/// </returns>
+	public static bool IsWrittenTo(ReferenceLocation reference)
+	{
+		return GetIsWrittenTo(ref reference);
+	}
+
+	/// <summary>
 	/// Calls the private method of <see cref="SymbolFinder"/> with the same name.
 	/// </summary>
 	/// <param name="finder">
@@ -61,4 +79,12 @@ internal static class RoslynInternals
 		ISymbol symbol,
 		IImmutableSet<Document>? documents,
 		CancellationToken cancellationToken);
+
+	/// <summary>
+	/// Gets the internal <c>IsWrittenTo</c> property of a reference.
+	/// </summary>
+	/// <param name="reference">The reference.</param>
+	/// <returns>The value of the property.</returns>
+	[UnsafeAccessor(UnsafeAccessorKind.Method, Name = "get_IsWrittenTo")]
+	private static extern bool GetIsWrittenTo(ref ReferenceLocation reference);
 }

@@ -80,6 +80,23 @@ public sealed class RoslynInternalsTests
 		}
 	}
 
+	[Fact]
+	public async Task Written_references_are_told_apart_from_the_rest()
+	{
+		Compilation rendering = await this.GetCompilationAsync("Rendering");
+		ISymbol limit = rendering.GetTypeByMetadataName("Rendering.Gauge")!.GetMembers("_limit").Single();
+
+		ImmutableArray<ReferencedSymbol> groups =
+			await RoslynInternals.FindMemberReferencesAsync(limit, _solution, CancellationToken);
+
+		// The constructor sets the field, and a method below it reads the field.
+		Assert.Equal(
+			[true, false],
+			groups.SelectMany(static group => group.Locations)
+				.OrderBy(static reference => reference.Location.SourceSpan.Start)
+				.Select(static reference => RoslynInternals.IsWrittenTo(reference)));
+	}
+
 	private async Task<Compilation> GetCompilationAsync(string projectName)
 	{
 		return (await _solution.Projects.Single(project => project.Name == projectName).GetCompilationAsync(CancellationToken))!;

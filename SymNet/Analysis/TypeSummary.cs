@@ -9,7 +9,7 @@ namespace SymNet.Analysis;
 /// <param name="Accessibility">The type's declared accessibility.</param>
 /// <param name="Locations">The places that declare the type, with one entry for each part of a partial type.</param>
 public sealed record TypeSummary(
-	TypeIdentity Id,
+	SymbolIdentity Id,
 	string Name,
 	string Kind,
 	string Accessibility,

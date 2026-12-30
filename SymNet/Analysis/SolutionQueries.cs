@@ -118,7 +118,7 @@ public static partial class SolutionQueries
 	/// </exception>
 	public static async Task<ImplementationsResult> FindImplementationsAsync(
 		LoadedSolution loaded,
-		TypeIdentity interfaceId,
+		SymbolIdentity interfaceId,
 		CancellationToken cancellationToken)
 	{
 		(Project project, INamedTypeSymbol type) = await ResolveTypeAsync(loaded, interfaceId, cancellationToken);
@@ -201,7 +201,7 @@ public static partial class SolutionQueries
 	/// </exception>
 	public static async Task<TypeMembersResult> GetTypeMembersAsync(
 		LoadedSolution loaded,
-		TypeIdentity typeId,
+		SymbolIdentity typeId,
 		CancellationToken cancellationToken)
 	{
 		(Project project, INamedTypeSymbol type) = await ResolveTypeAsync(loaded, typeId, cancellationToken);
@@ -210,6 +210,43 @@ public static partial class SolutionQueries
 			Summarize(loaded, project, type),
 			[.. GetWrittenMembers(type).Select(member => Summarize(loaded, member))],
 			loaded.Problems.Count);
+	}
+
+	/// <summary>
+	/// Finds the types or members that a project declares with a documentation ID.
+	/// </summary>
+	/// <param name="compilation">The project's compilation.</param>
+	/// <param name="documentationId">The documentation comment ID.</param>
+	/// <returns>
+	/// The types or members. In code that compiles, more than one can only have the same ID if they are in types with
+	/// <see langword="file"/> accessibility.
+	/// </returns>
+	private static ISymbol[] FindDeclaredSymbols(Compilation compilation, string documentationId)
+	{
+		if (documentationId.StartsWith("T:", StringComparison.Ordinal))
+		{
+			// The lookup also searches referenced assemblies, where an unrelated type can have the same ID.
+			return [.. DocumentationCommentId.GetSymbolsForDeclarationId(documentationId, compilation)
+				.OfType<INamedTypeSymbol>()
+				.Where(type => SymbolEqualityComparer.Default.Equals(type.ContainingAssembly, compilation.Assembly))];
+		}
+
+		// Roslyn can't find every member by the ID that it gives it, such as a property named Item. The ID starts with the
+		// type that declares the member, but doesn't show where the name of that type ends.
+		string name = documentationId.Split('(')[0];
+		for (int end = name.LastIndexOf('.'); end > 2; end = name.LastIndexOf('.', end - 1))
+		{
+			ISymbol[] members = [.. FindDeclaredSymbols(compilation, $"T:{name.AsSpan(2, end - 2)}")
+				.Cast<INamedTypeSymbol>()
+				.SelectMany(GetWrittenMembers)
+				.Where(member => member.GetDocumentationCommentId() == documentationId)];
+			if (members.Length > 0)
+			{
+				return members;
+			}
+		}
+
+		return [];
 	}
 
 	/// <summary>
@@ -223,17 +260,17 @@ public static partial class SolutionQueries
 	}
 
 	/// <summary>
-	/// Gets the source file that a type's identity needs.
+	/// Gets the source file that the identity of a type or a member needs.
 	/// </summary>
-	/// <param name="loaded">The solution that contains the type.</param>
-	/// <param name="type">The type.</param>
+	/// <param name="loaded">The solution that contains the symbol.</param>
+	/// <param name="symbol">The type or the member.</param>
 	/// <returns>
-	/// The relative path of the source file if the type or a type that contains it has <see langword="file"/>
+	/// The relative path of the source file if the symbol is, or is declared in, a type with <see langword="file"/>
 	/// accessibility; otherwise, <see langword="null"/>.
 	/// </returns>
-	private static string? GetFileLocalSource(LoadedSolution loaded, INamedTypeSymbol type)
+	private static string? GetFileLocalSource(LoadedSolution loaded, ISymbol symbol)
 	{
-		INamedTypeSymbol outermost = type;
+		INamedTypeSymbol outermost = symbol as INamedTypeSymbol ?? symbol.ContainingType;
 		while (outermost.ContainingType is not null)
 		{
 			outermost = outermost.ContainingType;
@@ -298,6 +335,77 @@ public static partial class SolutionQueries
 	}
 
 	/// <summary>
+	/// Finds the project that an identity refers to.
+	/// </summary>
+	/// <param name="loaded">The solution to look in.</param>
+	/// <param name="id">The project's identity.</param>
+	/// <returns>The project.</returns>
+	/// <exception cref="AnalysisException">Thrown when the solution has no such project.</exception>
+	private static Project ResolveProject(LoadedSolution loaded, ProjectIdentity id)
+	{
+		if (loaded.Solution.Projects.SingleOrDefault(project => loaded.GetIdentity(project) == id) is Project match)
+		{
+			return match;
+		}
+
+		string[] frameworks = [.. loaded.Solution.Projects
+			.Select(loaded.GetIdentity)
+			.Where(candidate => candidate.Path == id.Path)
+			.Select(static candidate => candidate.TargetFramework ?? "none")];
+
+		throw new AnalysisException(frameworks.Length == 0
+			? $"The solution has no project '{id.Path}'."
+			: $"The solution has no project '{id}'. The target frameworks of that project are: {string.Join(", ", frameworks)}.");
+	}
+
+	/// <summary>
+	/// Finds the type or the member that an identity refers to.
+	/// </summary>
+	/// <param name="loaded">The solution to look in.</param>
+	/// <param name="id">The symbol's identity.</param>
+	/// <param name="cancellationToken">The token that cancels the lookup.</param>
+	/// <returns>The symbol, and the project that declares it.</returns>
+	/// <exception cref="AnalysisException">
+	/// Thrown when <paramref name="id"/> doesn't identify exactly one type or member that its project declares.
+	/// </exception>
+	private static async Task<(Project Project, ISymbol Symbol)> ResolveSymbolAsync(
+		LoadedSolution loaded,
+		SymbolIdentity id,
+		CancellationToken cancellationToken)
+	{
+		Project project = ResolveProject(loaded, id.Project);
+		Compilation? compilation = await project.GetCompilationAsync(cancellationToken);
+		ISymbol[] matches = compilation is null
+			? []
+			: [.. FindDeclaredSymbols(compilation, id.DocumentationId)
+				.Where(symbol => id.SourceFile is null || GetFileLocalSource(loaded, symbol) == id.SourceFile)];
+		if (matches is [ISymbol match])
+		{
+			return (project, match);
+		}
+
+		string kind = id.DocumentationId switch
+		{
+			['T', ':', ..] => "type",
+			[_, ':', ..] => "member",
+			_ => "type or member",
+		};
+		if (matches.Length == 0)
+		{
+			throw new AnalysisException($"The project '{id.Project}' doesn't declare a {kind} with the ID '{id.DocumentationId}'."
+				+ (kind == "member" ? " A member that a type inherits belongs to the type that declares it." : ""));
+		}
+
+		string[] files = [.. matches.Select(symbol => GetFileLocalSource(loaded, symbol)).OfType<string>().Distinct()];
+
+		throw new AnalysisException(files.Length > 1
+			? $"The project '{id.Project}' declares {matches.Length} file-local {kind}s with the ID '{id.DocumentationId}'. "
+				+ $"Specify the source file, which is one of: {string.Join(", ", files)}."
+			: $"The project '{id.Project}' declares {matches.Length} {kind}s with the ID '{id.DocumentationId}', so its source has a "
+				+ "compile error.");
+	}
+
+	/// <summary>
 	/// Finds the type that an identity refers to.
 	/// </summary>
 	/// <param name="loaded">The solution to look in.</param>
@@ -309,40 +417,14 @@ public static partial class SolutionQueries
 	/// </exception>
 	private static async Task<(Project Project, INamedTypeSymbol Type)> ResolveTypeAsync(
 		LoadedSolution loaded,
-		TypeIdentity id,
+		SymbolIdentity id,
 		CancellationToken cancellationToken)
 	{
-		Project? project = loaded.Solution.Projects.SingleOrDefault(project => loaded.GetIdentity(project) == id.Project);
-		if (project is null)
-		{
-			string[] frameworks = [.. loaded.Solution.Projects
-				.Select(loaded.GetIdentity)
-				.Where(candidate => candidate.Path == id.Project.Path)
-				.Select(static candidate => candidate.TargetFramework ?? "none")];
+		(Project project, ISymbol symbol) = await ResolveSymbolAsync(loaded, id, cancellationToken);
 
-			throw new AnalysisException(frameworks.Length == 0
-				? $"The solution has no project '{id.Project.Path}'."
-				: $"The solution has no project '{id.Project}'. The target frameworks of that project are: {string.Join(", ", frameworks)}.");
-		}
-
-		Compilation? compilation = await project.GetCompilationAsync(cancellationToken);
-
-		// The lookup also searches referenced assemblies, where an unrelated type can have the same ID.
-		INamedTypeSymbol[] matches = compilation is null
-			? []
-			: [.. DocumentationCommentId.GetSymbolsForDeclarationId(id.DocumentationId, compilation)
-				.OfType<INamedTypeSymbol>()
-				.Where(type => SymbolEqualityComparer.Default.Equals(type.ContainingAssembly, compilation.Assembly))
-				.Where(type => id.SourceFile is null || GetFileLocalSource(loaded, type) == id.SourceFile)];
-
-		return matches.Length switch
-		{
-			1 => (project, matches[0]),
-			0 => throw new AnalysisException($"The project '{id.Project}' doesn't declare a type with the ID '{id.DocumentationId}'."),
-			_ => throw new AnalysisException(
-				$"The project '{id.Project}' declares {matches.Length} file-local types with the ID '{id.DocumentationId}'. "
-					+ $"Specify the source file, which is one of: {string.Join(", ", matches.Select(type => GetFileLocalSource(loaded, type)))}."),
-		};
+		return symbol is INamedTypeSymbol type
+			? (project, type)
+			: throw new AnalysisException($"The ID '{id.DocumentationId}' is that of a member. This needs the ID of a type.");
 	}
 
 	/// <summary>
@@ -397,7 +479,7 @@ public static partial class SolutionQueries
 	private static TypeSummary Summarize(LoadedSolution loaded, Project project, INamedTypeSymbol type)
 	{
 		// The ID is only null for symbols that source can't declare, such as an array type.
-		TypeIdentity id = new(
+		SymbolIdentity id = new(
 			loaded.GetIdentity(project),
 			type.GetDocumentationCommentId()!,
 			GetFileLocalSource(loaded, type));

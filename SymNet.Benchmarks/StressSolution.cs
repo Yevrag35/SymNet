@@ -16,14 +16,14 @@ internal static class StressSolution
 	/// <summary>
 	/// The IDs to search for, in order. The first one also pays for whatever a search only does once.
 	/// </summary>
-	public static readonly (string TypeId, string MemberId)[] Searches =
+	public static readonly string[] Searches =
 	[
-		("T:Library.Item", "M:Library.Item.Rare"),
-		("T:Library.Item", "M:Library.Item.Reset"),
-		("T:Library.Other7", "M:Library.Other7.Reset"),
-		("T:Library.Item", "M:Library.Item.ToString"),
-		("T:Library.Tool", "M:Library.Tool.Common"),
-		.. Enumerable.Range(0, 10).Select(static i => ("T:Library.Tool", $"M:Library.Tool.Popular{i}")),
+		"M:Library.Item.Rare",
+		"M:Library.Item.Reset",
+		"M:Library.Other7.Reset",
+		"M:Library.Item.ToString",
+		"M:Library.Tool.Common",
+		.. Enumerable.Range(0, 10).Select(static i => $"M:Library.Tool.Popular{i}"),
 	];
 
 	/// <summary>

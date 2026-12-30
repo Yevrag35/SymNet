@@ -96,21 +96,49 @@ public sealed class McpServerTests : IClassFixture<McpServerTests.ConnectedClien
 		JsonElement memberId = members.RootElement.GetProperty("members").EnumerateArray()
 			.Select(static member => member.GetProperty("documentationId"))
 			.Single(static id => id.GetString() == "P:Rendering.Gauge.Level");
+		object symbolId = new { project = typeId.GetProperty("project"), documentationId = memberId };
 
-		using JsonDocument simple = await this.CallAsync(
-			"find_references",
-			new() { ["typeId"] = typeId, ["memberId"] = memberId });
+		using JsonDocument simple = await this.CallAsync("find_references", new() { ["symbolId"] = symbolId });
 		using JsonDocument complete = await this.CallAsync(
 			"find_references",
-			new() { ["typeId"] = typeId, ["memberId"] = memberId, ["includeUnresolved"] = true });
+			new() { ["symbolId"] = symbolId, ["includeUnresolved"] = true });
 
-		JsonElement reference = Assert.Single(simple.RootElement.GetProperty("references").EnumerateArray());
+		JsonElement project = Assert.Single(simple.RootElement.GetProperty("projects").EnumerateArray());
+		JsonElement file = Assert.Single(project.GetProperty("files").EnumerateArray());
+		JsonElement container = Assert.Single(file.GetProperty("containers").EnumerateArray());
+		JsonElement reference = Assert.Single(container.GetProperty("references").EnumerateArray());
+		Assert.Equal("M:Rendering.Gauge.IsFull", container.GetProperty("documentationId").GetString());
 		Assert.Equal("public partial bool IsFull() => this.Level >= _limit;", reference.GetProperty("text").GetString());
-		Assert.Equal("M:Rendering.Gauge.IsFull", reference.GetProperty("container").GetProperty("memberId").GetString());
+		Assert.Equal("Read", reference.GetProperty("usage").GetString());
 
 		// A missing list says that nothing looked for these. An empty one says that there are none.
 		Assert.False(simple.RootElement.TryGetProperty("unresolved", out _));
 		Assert.Equal(0, complete.RootElement.GetProperty("unresolved").GetArrayLength());
+	}
+
+	[Fact]
+	public async Task References_say_everything_once_and_leave_out_what_does_not_apply()
+	{
+		using JsonDocument types = await this.CallAsync("find_types", new() { ["name"] = "Gauge" });
+		JsonElement typeId = Assert.Single(types.RootElement.GetProperty("types").EnumerateArray()).GetProperty("id");
+		object fieldId = new { project = typeId.GetProperty("project"), documentationId = "F:Rendering.Gauge._limit" };
+
+		using JsonDocument result = await this.CallAsync("find_references", new() { ["symbolId"] = fieldId });
+
+		// An agent pays for every character, so this fails when an answer gets longer without a decision to do that.
+		Assert.Equal(
+			"""
+			{"symbol":{"project":{"path":"Rendering/Rendering.csproj","targetFramework":"net11.0"},
+			"documentationId":"F:Rendering.Gauge._limit"},"totalReferences":2,
+			"projects":[{"project":{"path":"Rendering/Rendering.csproj","targetFramework":"net11.0"},
+			"files":[{"file":"Rendering/Gauge-Implementation.cs","containers":[
+			{"documentationId":"M:Rendering.Gauge.#ctor(System.Double)",
+			"references":[{"line":9,"column":3,"usage":"Write","text":"_limit = limit;"}]},
+			{"documentationId":"M:Rendering.Gauge.IsFull",
+			"references":[{"line":28,"column":48,"usage":"Read","text":"public partial bool IsFull() => this.Level >= _limit;"}]}
+			]}]}],"loadProblemCount":0}
+			""".ReplaceLineEndings(""),
+			result.RootElement.GetRawText());
 	}
 
 	[Fact]
@@ -130,7 +158,7 @@ public sealed class McpServerTests : IClassFixture<McpServerTests.ConnectedClien
 			"get_type_members",
 			new Dictionary<string, object?>
 			{
-				["typeId"] = new TypeIdentity(new ProjectIdentity("Shapes/Shapes.csproj", "net10.0"), "T:Shapes.Hexagon"),
+				["typeId"] = new SymbolIdentity(new ProjectIdentity("Shapes/Shapes.csproj", "net10.0"), "T:Shapes.Hexagon"),
 			},
 			cancellationToken: TestContext.Current.CancellationToken);
 
