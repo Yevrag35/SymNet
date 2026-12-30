@@ -21,7 +21,7 @@ public sealed class ImplementationInheritanceTests
 
 		ImplementationsResult result = await SolutionQueries.FindImplementationsAsync(
 			loaded,
-			new TypeIdentity(s_contracts, "T:Contracts.IEntity"),
+			new SymbolIdentity(s_contracts, "T:Contracts.IEntity"),
 			CancellationToken);
 
 		Assert.Equal(
@@ -40,8 +40,8 @@ public sealed class ImplementationInheritanceTests
 
 		// The identities have to be ones that the other tools accept.
 		TypeSummary[] sources = [.. result.Implementations.SelectMany(static implementation => implementation.InheritedFrom)];
-		Assert.Contains(sources, static source => source.Id == new TypeIdentity(s_contracts, "T:Contracts.IAuditedEntity"));
-		Assert.Contains(sources, static source => source.Id == new TypeIdentity(s_models, "T:Models.Repository`1"));
+		Assert.Contains(sources, static source => source.Id == new SymbolIdentity(s_contracts, "T:Contracts.IAuditedEntity"));
+		Assert.Contains(sources, static source => source.Id == new SymbolIdentity(s_models, "T:Models.Repository`1"));
 		foreach (TypeSummary source in sources)
 		{
 			TypeMembersResult members = await SolutionQueries.GetTypeMembersAsync(loaded, source.Id, CancellationToken);

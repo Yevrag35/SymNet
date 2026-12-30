@@ -72,7 +72,7 @@ public sealed class SolutionTools
 		target framework, call this again with that framework's id.
 		""")]
 	public Task<ImplementationsResult> FindImplementationsAsync(
-		[Description("The interface's id object, copied unchanged from a find_types result.")] TypeIdentity interfaceId,
+		[Description("The interface's id object, copied unchanged from a find_types result.")] SymbolIdentity interfaceId,
 		CancellationToken cancellationToken)
 	{
 		return this.QueryAsync(
@@ -83,9 +83,8 @@ public sealed class SolutionTools
 	/// <summary>
 	/// Finds the places that refer to a type or a member.
 	/// </summary>
-	/// <param name="typeId">The identity of the type, or of the type that declares the member.</param>
-	/// <param name="memberId">The member's documentation comment ID, or <see langword="null"/> for the type itself.</param>
-	/// <param name="maxResults">The highest number of entries to return in each list.</param>
+	/// <param name="symbolId">The identity of the type or the member.</param>
+	/// <param name="maxResults">The highest number of references, and of unresolved uses, to return.</param>
 	/// <param name="includeUnresolved">
 	/// <see langword="true"/> to also look for uses of the name that the compiler can't resolve; otherwise,
 	/// <see langword="false"/>.
@@ -93,31 +92,34 @@ public sealed class SolutionTools
 	/// <param name="cancellationToken">The token that cancels the call.</param>
 	/// <returns>The references, and the members that are related to the member through inheritance.</returns>
 	/// <exception cref="McpException">
-	/// Thrown when the solution can't be loaded, an identity isn't that of a type or member in it, or an argument isn't
+	/// Thrown when the solution can't be loaded, the identity isn't that of a type or member in it, or an argument isn't
 	/// valid.
 	/// </exception>
 	[McpServerTool(Name = "find_references", ReadOnly = true, OpenWorld = false)]
 	[Description("""
-		Finds the places in the solution that refer to a type, or to one of its members when memberId is given. Each one
-		has the line of source and the member that contains it. isImplicit marks a use that the source doesn't name, such
-		as Dispose in a using statement. isCandidate marks code with an error that might refer to something else.
+		Finds the places in the solution that refer to a type or a member, grouped by project, file, and container, which
+		is the member or type around them. To ask about a container or a related member, combine its project and
+		documentationId, and its sourceFile if it has one, into an id object. Each reference has the line of source and
+		its usage, such as Call, Read, Write, ReadWrite, Create, BaseType, or ParameterType. These appear only when they
+		are true: isImplicit marks a use that the source doesn't name, such as Dispose in a using statement, and
+		isCandidate marks code with an error that might refer to something else.
 		Only references to exactly this symbol are included. For a member, relatedMembers lists what it implements or
-		overrides, and what implements or overrides it. A call to a member that it implements or overrides can also run
-		this one, so call this again with the ids of those members to find such calls. The search covers one target
-		framework of the symbol's project and the projects that reference it.
+		overrides, and what implements or overrides it. Those without a project are declared outside the solution. A call
+		to a member that it implements or overrides can also run this one, so call this again with the ids of those members
+		to find such calls. The search covers one target framework of the symbol's project and the projects that reference
+		it.
 		Code that doesn't compile can hide references. Set includeUnresolved to true to also list the places that use the
 		same name without the compiler knowing what it refers to. Text in strings, and uses through reflection, are never
 		found.
 		""")]
 	public Task<ReferencesResult> FindReferencesAsync(
-		[Description("The id object of the type, or of the type that declares the member, copied unchanged from another result.")] TypeIdentity typeId,
+		[Description("The id object of a type, copied unchanged from another result. For a member, replace the documentationId in the id object of its type with that of the member.")] SymbolIdentity symbolId,
 		CancellationToken cancellationToken,
-		[Description("The documentationId of a member from get_type_members, or the memberId from another result. Leave it out to find references to the type itself.")] string? memberId = null,
-		[Description("The highest number of entries to return in each list. Compare the totals to see whether any were left out.")] int maxResults = 50,
+		[Description("The highest number of references, and of unresolved uses, to return. Compare the totals to see whether any were left out.")] int maxResults = 50,
 		[Description("Whether to also look for uses of the name that the compiler can't resolve. This takes longer.")] bool includeUnresolved = false)
 	{
 		return this.QueryAsync(
-			loaded => SolutionQueries.FindReferencesAsync(loaded, typeId, memberId, maxResults, includeUnresolved, cancellationToken),
+			loaded => SolutionQueries.FindReferencesAsync(loaded, symbolId, maxResults, includeUnresolved, cancellationToken),
 			cancellationToken);
 	}
 
@@ -162,7 +164,7 @@ public sealed class SolutionTools
 		and then that of its implementation.
 		""")]
 	public Task<TypeMembersResult> GetTypeMembersAsync(
-		[Description("The type's id object, copied unchanged from a find_types or find_implementations result.")] TypeIdentity typeId,
+		[Description("The type's id object, copied unchanged from a find_types or find_implementations result.")] SymbolIdentity typeId,
 		CancellationToken cancellationToken)
 	{
 		return this.QueryAsync(

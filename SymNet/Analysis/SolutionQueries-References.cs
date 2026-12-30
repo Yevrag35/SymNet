@@ -26,25 +26,23 @@ public static partial class SolutionQueries
 	/// </para>
 	/// </remarks>
 	/// <param name="loaded">The solution to search.</param>
-	/// <param name="typeId">The identity of the type, or of the type that declares the member.</param>
-	/// <param name="memberId">
-	/// The member's documentation comment ID, or <see langword="null"/> to find the references to the type itself.
+	/// <param name="symbolId">The identity of the type or the member.</param>
+	/// <param name="maxResults">
+	/// The highest number of references to return. The same limit applies to the unresolved uses.
 	/// </param>
-	/// <param name="maxResults">The highest number of entries to return in each list of the result.</param>
 	/// <param name="includeUnresolved">
 	/// <see langword="true"/> to also look for places that use the name without the compiler knowing what it refers to;
 	/// otherwise, <see langword="false"/>. It takes extra time, most of all for a name that is used a lot.
 	/// </param>
 	/// <param name="cancellationToken">The token that cancels the search.</param>
-	/// <returns>The references, ordered by project, file, and position.</returns>
+	/// <returns>The references, grouped by project, file, and the member that contains them.</returns>
 	/// <exception cref="AnalysisException">
-	/// Thrown when <paramref name="typeId"/> doesn't identify exactly one type, the type doesn't declare the member, or
+	/// Thrown when <paramref name="symbolId"/> doesn't identify exactly one type or member, or
 	/// <paramref name="maxResults"/> is less than one.
 	/// </exception>
 	public static async Task<ReferencesResult> FindReferencesAsync(
 		LoadedSolution loaded,
-		TypeIdentity typeId,
-		string? memberId,
+		SymbolIdentity symbolId,
 		int maxResults,
 		bool includeUnresolved,
 		CancellationToken cancellationToken)
@@ -54,8 +52,7 @@ public static partial class SolutionQueries
 			throw new AnalysisException("The maximum number of results must be at least one.");
 		}
 
-		(Project project, INamedTypeSymbol type) = await ResolveTypeAsync(loaded, typeId, cancellationToken);
-		ISymbol symbol = memberId is null ? type : ResolveMember(type, memberId);
+		(Project project, ISymbol symbol) = await ResolveSymbolAsync(loaded, symbolId, cancellationToken);
 
 		// Types have no hierarchy that Roslyn's public search would follow, so both searches treat the symbol alike.
 		IEnumerable<ReferencedSymbol> groups = symbol is INamedTypeSymbol
@@ -78,23 +75,24 @@ public static partial class SolutionQueries
 			.ThenBy(static reference => reference.Location.SourceTree!.FilePath, StringComparer.Ordinal)
 			.ThenBy(static reference => reference.Location.SourceSpan.Start)];
 
-		List<ReferenceSummary> summaries = [];
-		foreach (ReferenceLocation reference in references.Take(maxResults))
-		{
-			summaries.Add(await SummarizeAsync(loaded, reference, cancellationToken));
-		}
-
-		UnresolvedReference[]? unresolved = includeUnresolved
+		(ProjectIdentity Project, SourceLocation Location, UnresolvedReference Use)[]? unresolved = includeUnresolved
 			? await FindUnresolvedAsync(loaded, project, symbol, cancellationToken)
 			: null;
 
 		return new ReferencesResult(
-			Mention(loaded, symbol, cancellationToken),
+			new SymbolIdentity(loaded.GetIdentity(project), symbol.GetDocumentationCommentId()!, GetFileLocalSource(loaded, symbol)),
 			references.Length,
-			summaries,
+			await GroupAsync(loaded, symbol, references.Take(maxResults), cancellationToken),
 			await GetRelatedMembersAsync(loaded, symbol, cancellationToken),
 			unresolved?.Length,
-			unresolved?.Take(maxResults).ToArray(),
+			unresolved?.Take(maxResults)
+				.GroupBy(static place => (place.Project, place.Location.File, place.Location.IsSourceGenerated))
+				.Select(static file => new UnresolvedFile(
+					file.Key.Project,
+					file.Key.File,
+					file.Key.IsSourceGenerated,
+					[.. file.Select(static place => place.Use)]))
+				.ToArray(),
 			loaded.Problems.Count);
 	}
 
@@ -113,7 +111,7 @@ public static partial class SolutionQueries
 	/// <returns>
 	/// The places, ordered by project, file, and position, or <see langword="null"/> if code uses the symbol without a name.
 	/// </returns>
-	private static async Task<UnresolvedReference[]?> FindUnresolvedAsync(
+	private static async Task<(ProjectIdentity Project, SourceLocation Location, UnresolvedReference Use)[]?> FindUnresolvedAsync(
 		LoadedSolution loaded,
 		Project owner,
 		ISymbol symbol,
@@ -125,7 +123,7 @@ public static partial class SolutionQueries
 			return null;
 		}
 
-		ConcurrentBag<UnresolvedReference> found = [];
+		ConcurrentBag<(ProjectIdentity Project, SourceLocation Location, UnresolvedReference Use)> found = [];
 		foreach (Project project in loaded.Solution.Projects)
 		{
 			if (project.Language != LanguageNames.CSharp || (project.Id != owner.Id && project.FilePath == owner.FilePath))
@@ -156,12 +154,12 @@ public static partial class SolutionQueries
 					if (GetUnresolvedReason(model, name, token) is string reason)
 					{
 						Location location = name.Identifier.GetLocation();
-						found.Add(new UnresolvedReference(
+						SourceLocation summary = Summarize(loaded, location);
+						int column = location.GetLineSpan().StartLinePosition.Character + 1;
+						found.Add((
 							identity,
-							Summarize(loaded, location),
-							location.GetLineSpan().StartLinePosition.Character + 1,
-							GetLine(text, location),
-							reason));
+							summary,
+							new UnresolvedReference(summary.Line, column, reason, GetLine(text, location))));
 					}
 				}
 			});
@@ -170,8 +168,8 @@ public static partial class SolutionQueries
 		return [.. found
 			.OrderBy(static place => place.Project.ToString(), StringComparer.Ordinal)
 			.ThenBy(static place => place.Location.File, StringComparer.Ordinal)
-			.ThenBy(static place => place.Location.Line)
-			.ThenBy(static place => place.Column)];
+			.ThenBy(static place => place.Use.Line)
+			.ThenBy(static place => place.Use.Column)];
 	}
 
 	/// <summary>
@@ -201,6 +199,10 @@ public static partial class SolutionQueries
 
 			switch (declared)
 			{
+				// Tuples and anonymous objects declare members too, but they are part of the code in the member around them.
+				case { ContainingType.IsTupleType: true } or { ContainingType.IsAnonymousType: true }:
+				case INamedTypeSymbol { IsTupleType: true } or INamedTypeSymbol { IsAnonymousType: true }:
+					break;
 				case IMethodSymbol { AssociatedSymbol: ISymbol associated }:
 					return associated;
 				case IMethodSymbol { MethodKind: MethodKind.LocalFunction or MethodKind.AnonymousFunction }:
@@ -298,17 +300,20 @@ public static partial class SolutionQueries
 	/// Gets the members that are connected to a member through inheritance.
 	/// </summary>
 	/// <param name="loaded">The solution that contains the member.</param>
-	/// <param name="symbol">The member. A type or a field has no related members.</param>
+	/// <param name="symbol">The member.</param>
 	/// <param name="cancellationToken">The token that cancels the lookup.</param>
-	/// <returns>The members that this one implements or overrides, followed by those that implement or override it.</returns>
-	private static async Task<IReadOnlyList<RelatedMember>> GetRelatedMembersAsync(
+	/// <returns>
+	/// The members that this one implements or overrides, followed by those that implement or override it, or
+	/// <see langword="null"/> for a type or a field.
+	/// </returns>
+	private static async Task<IReadOnlyList<RelatedMembers>?> GetRelatedMembersAsync(
 		LoadedSolution loaded,
 		ISymbol symbol,
 		CancellationToken cancellationToken)
 	{
 		if (symbol is not (IMethodSymbol or IPropertySymbol or IEventSymbol))
 		{
-			return [];
+			return null;
 		}
 
 		Solution solution = loaded.Solution;
@@ -346,8 +351,20 @@ public static partial class SolutionQueries
 		related.AddRange(InOrder("OverriddenBy", overrides));
 
 		return [.. related
-			.Select(entry => new RelatedMember(entry.Relation, Mention(loaded, entry.Member, cancellationToken)))
-			.Distinct()];
+			.Select(entry => (
+				entry.Relation,
+				Project: solution.GetProject(entry.Member.ContainingAssembly, cancellationToken) is Project declaring
+					? loaded.GetIdentity(declaring)
+					: null,
+				SourceFile: GetFileLocalSource(loaded, entry.Member),
+				DocumentationId: entry.Member.OriginalDefinition.GetDocumentationCommentId()!))
+			.Distinct()
+			.GroupBy(static member => (member.Relation, member.Project, member.SourceFile))
+			.Select(static group => new RelatedMembers(
+				group.Key.Relation,
+				group.Key.Project,
+				group.Key.SourceFile,
+				[.. group.Select(static member => member.DocumentationId)]))];
 
 		static IEnumerable<(string Relation, ISymbol Member)> InOrder(string relation, IEnumerable<ISymbol> members)
 		{
@@ -405,6 +422,54 @@ public static partial class SolutionQueries
 	}
 
 	/// <summary>
+	/// Describes references, and groups them by project, file, and the member that contains them.
+	/// </summary>
+	/// <param name="loaded">The solution that contains the references.</param>
+	/// <param name="symbol">The type or the member that they refer to.</param>
+	/// <param name="references">The references, in the order to return them in.</param>
+	/// <param name="cancellationToken">The token that cancels the lookup of what surrounds each reference.</param>
+	/// <returns>The references, with everything that several of them share only stated once.</returns>
+	private static async Task<IReadOnlyList<ProjectReferences>> GroupAsync(
+		LoadedSolution loaded,
+		ISymbol symbol,
+		IEnumerable<ReferenceLocation> references,
+		CancellationToken cancellationToken)
+	{
+		List<(ProjectIdentity Project, SourceLocation Location, ISymbol? Container, ReferenceSummary Reference)> places = [];
+		foreach (ReferenceLocation reference in references)
+		{
+			// Roslyn can only find a reference in a document that has both of these.
+			Document document = reference.Document;
+			SyntaxNode root = (await document.GetSyntaxRootAsync(cancellationToken))!;
+			SemanticModel model = (await document.GetSemanticModelAsync(cancellationToken))!;
+
+			SourceLocation location = Summarize(loaded, reference.Location);
+			places.Add((
+				loaded.GetIdentity(document.Project),
+				location,
+				GetContainer(model, root, reference.Location.SourceSpan.Start, cancellationToken),
+				new ReferenceSummary(
+					location.Line,
+					reference.Location.GetLineSpan().StartLinePosition.Character + 1,
+					UsageClassifier.GetUsage(symbol, reference, root, model, cancellationToken),
+					GetLine(await document.GetTextAsync(cancellationToken), reference.Location),
+					reference.IsImplicit,
+					IsUncertain(reference))));
+		}
+
+		return [.. places
+			.GroupBy(static place => place.Project)
+			.Select(project => new ProjectReferences(project.Key, [.. project
+				.GroupBy(static place => (place.Location.File, place.Location.IsSourceGenerated))
+				.Select(file => new FileReferences(file.Key.File, file.Key.IsSourceGenerated, [.. file
+					.GroupBy(static place => place.Container, SymbolEqualityComparer.Default)
+					.Select(container => new ContainerReferences(
+						container.Key?.GetDocumentationCommentId(),
+						container.Key is null ? null : GetFileLocalSource(loaded, container.Key),
+						[.. container.Select(static place => place.Reference)]))]))]))];
+	}
+
+	/// <summary>
 	/// Determines whether a reference to one symbol counts as a reference to another.
 	/// </summary>
 	/// <param name="definition">The symbol that Roslyn found references to.</param>
@@ -440,87 +505,5 @@ public static partial class SolutionQueries
 	{
 		// The compiler doesn't choose in nameof(Run) either, but that code is correct: it refers to every overload.
 		return reference.IsCandidateLocation && reference.CandidateReason != CandidateReason.MemberGroup;
-	}
-
-	/// <summary>
-	/// Creates the short description of a symbol that another result mentions.
-	/// </summary>
-	/// <param name="loaded">The solution that mentions the symbol.</param>
-	/// <param name="symbol">The type or the member.</param>
-	/// <param name="cancellationToken">The token that cancels finding the project that declares the symbol.</param>
-	/// <returns>The description.</returns>
-	private static SymbolSummary Mention(LoadedSolution loaded, ISymbol symbol, CancellationToken cancellationToken)
-	{
-		symbol = symbol.OriginalDefinition;
-		if (symbol is INamedTypeSymbol type)
-		{
-			return new SymbolSummary(
-				type.ToDisplayString(s_typeFormat),
-				TrySummarize(loaded, type, cancellationToken)?.Id,
-				MemberId: null);
-		}
-
-		// The other tools know a member of an extension block by the class around the block.
-		INamedTypeSymbol owner = symbol.ContainingType is { TypeKind: TypeKind.Extension } block
-			? block.ContainingType
-			: symbol.ContainingType;
-		TypeIdentity? ownerId = TrySummarize(loaded, owner, cancellationToken)?.Id;
-
-		return new SymbolSummary(
-			symbol.ToDisplayString(SymbolDisplayFormat.CSharpErrorMessageFormat),
-			ownerId,
-			ownerId is null ? null : symbol.GetDocumentationCommentId());
-	}
-
-	/// <summary>
-	/// Finds the member that an ID refers to.
-	/// </summary>
-	/// <param name="type">The type that declares the member.</param>
-	/// <param name="memberId">The member's documentation comment ID.</param>
-	/// <returns>The member.</returns>
-	/// <exception cref="AnalysisException">Thrown when the type doesn't declare exactly one member with the ID.</exception>
-	private static ISymbol ResolveMember(INamedTypeSymbol type, string memberId)
-	{
-		ISymbol[] matches = [.. GetWrittenMembers(type).Where(member => member.GetDocumentationCommentId() == memberId)];
-
-		return matches.Length switch
-		{
-			1 => matches[0],
-			0 => throw new AnalysisException(
-				$"'{type.ToDisplayString(s_typeFormat)}' doesn't declare a member with the ID '{memberId}'. A member that it "
-					+ "inherits belongs to the type that declares it."),
-			_ => throw new AnalysisException(
-				$"'{type.ToDisplayString(s_typeFormat)}' declares {matches.Length} members with the ID '{memberId}', so its source "
-					+ "has a compile error."),
-		};
-	}
-
-	/// <summary>
-	/// Creates the summary of a reference.
-	/// </summary>
-	/// <param name="loaded">The solution that contains the reference.</param>
-	/// <param name="reference">The reference.</param>
-	/// <param name="cancellationToken">The token that cancels the lookup of what surrounds the reference.</param>
-	/// <returns>The summary.</returns>
-	private static async Task<ReferenceSummary> SummarizeAsync(
-		LoadedSolution loaded,
-		ReferenceLocation reference,
-		CancellationToken cancellationToken)
-	{
-		Document document = reference.Document;
-		SyntaxNode? root = await document.GetSyntaxRootAsync(cancellationToken);
-		SemanticModel? model = await document.GetSemanticModelAsync(cancellationToken);
-		ISymbol? container = root is null || model is null
-			? null
-			: GetContainer(model, root, reference.Location.SourceSpan.Start, cancellationToken);
-
-		return new ReferenceSummary(
-			loaded.GetIdentity(document.Project),
-			Summarize(loaded, reference.Location),
-			reference.Location.GetLineSpan().StartLinePosition.Character + 1,
-			GetLine(await document.GetTextAsync(cancellationToken), reference.Location),
-			container is null ? null : Mention(loaded, container, cancellationToken),
-			reference.IsImplicit,
-			IsUncertain(reference));
 	}
 }

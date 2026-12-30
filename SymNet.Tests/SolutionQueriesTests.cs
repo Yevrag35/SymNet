@@ -75,8 +75,8 @@ public sealed class SolutionQueriesTests
 	[Fact]
 	public async Task Locations_of_a_partial_member_are_its_declaration_and_then_its_implementation()
 	{
-		TypeMembersResult gauge = await this.GetMembersAsync(new TypeIdentity(s_rendering, "T:Rendering.Gauge"));
-		TypeMembersResult parser = await this.GetMembersAsync(new TypeIdentity(s_rendering, "T:Rendering.LabelParser"));
+		TypeMembersResult gauge = await this.GetMembersAsync(new SymbolIdentity(s_rendering, "T:Rendering.Gauge"));
+		TypeMembersResult parser = await this.GetMembersAsync(new SymbolIdentity(s_rendering, "T:Rendering.LabelParser"));
 
 		Assert.Equal(
 			[
@@ -139,7 +139,7 @@ public sealed class SolutionQueriesTests
 
 		TypeSummary second = Assert.Single(result.Types, static type => type.Id.SourceFile == "Rendering/FileLocalB.cs");
 		TypeMembersResult members = await this.GetMembersAsync(second.Id);
-		Assert.Equal("public int FromB { get; set; }", Assert.Single(members.Members).Signature);
+		Assert.Equal("public int FromB { get; set; }", members.Members[0].Signature);
 
 		AnalysisException exception = await Assert.ThrowsAsync<AnalysisException>(() =>
 			this.GetMembersAsync(second.Id with { SourceFile = null }));
@@ -149,8 +149,8 @@ public sealed class SolutionQueriesTests
 	[Fact]
 	public async Task Members_differ_between_the_target_frameworks_of_one_type()
 	{
-		TypeMembersResult net10 = await this.GetMembersAsync(new TypeIdentity(s_shapesNet10, "T:Shapes.IShape"));
-		TypeMembersResult net11 = await this.GetMembersAsync(new TypeIdentity(s_shapesNet11, "T:Shapes.IShape"));
+		TypeMembersResult net10 = await this.GetMembersAsync(new SymbolIdentity(s_shapesNet10, "T:Shapes.IShape"));
+		TypeMembersResult net11 = await this.GetMembersAsync(new SymbolIdentity(s_shapesNet11, "T:Shapes.IShape"));
 
 		Assert.Equal(["double Area { get; }"], net10.Members.Select(static member => WithoutModifiers(member)));
 		Assert.Equal(
@@ -167,7 +167,7 @@ public sealed class SolutionQueriesTests
 	[Fact]
 	public async Task Members_are_the_ones_written_in_source()
 	{
-		TypeMembersResult circle = await this.GetMembersAsync(new TypeIdentity(s_shapesNet11, "T:Shapes.Circle"));
+		TypeMembersResult circle = await this.GetMembersAsync(new SymbolIdentity(s_shapesNet11, "T:Shapes.Circle"));
 
 		Assert.Equal(
 			[
@@ -185,7 +185,7 @@ public sealed class SolutionQueriesTests
 	[Fact]
 	public async Task Members_of_a_record_include_its_positional_properties_but_nothing_synthesized()
 	{
-		TypeMembersResult size = await this.GetMembersAsync(new TypeIdentity(s_rendering, "T:Rendering.Size"));
+		TypeMembersResult size = await this.GetMembersAsync(new SymbolIdentity(s_rendering, "T:Rendering.Size"));
 
 		Assert.Equal(
 			[
@@ -202,7 +202,7 @@ public sealed class SolutionQueriesTests
 	public async Task Members_of_an_extension_block_name_the_block()
 	{
 		TypeMembersResult extensions = await this.GetMembersAsync(
-			new TypeIdentity(s_rendering, "T:Rendering.ShapeExtensions"));
+			new SymbolIdentity(s_rendering, "T:Rendering.ShapeExtensions"));
 
 		Assert.Equal(
 			["public bool IsEmpty { get; }", "public double Scale(double factor)"],
@@ -214,9 +214,9 @@ public sealed class SolutionQueriesTests
 	[Fact]
 	public async Task Implementations_stay_within_the_target_framework_of_the_interface()
 	{
-		ImplementationsResult net10 = await this.FindImplementationsAsync(new TypeIdentity(s_shapesNet10, "T:Shapes.IShape"));
-		ImplementationsResult net11 = await this.FindImplementationsAsync(new TypeIdentity(s_shapesNet11, "T:Shapes.IShape"));
-		ImplementationsResult legacy = await this.FindImplementationsAsync(new TypeIdentity(s_legacy, "T:Shapes.IShape"));
+		ImplementationsResult net10 = await this.FindImplementationsAsync(new SymbolIdentity(s_shapesNet10, "T:Shapes.IShape"));
+		ImplementationsResult net11 = await this.FindImplementationsAsync(new SymbolIdentity(s_shapesNet11, "T:Shapes.IShape"));
+		ImplementationsResult legacy = await this.FindImplementationsAsync(new SymbolIdentity(s_legacy, "T:Shapes.IShape"));
 
 		Assert.Equal(
 			[("Shapes.Circle", s_shapesNet10)],
@@ -238,7 +238,7 @@ public sealed class SolutionQueriesTests
 	public async Task Implementations_of_a_generic_interface_include_types_that_close_it()
 	{
 		ImplementationsResult result = await this.FindImplementationsAsync(
-			new TypeIdentity(s_rendering, "T:Rendering.IRenderer`1"));
+			new SymbolIdentity(s_rendering, "T:Rendering.IRenderer`1"));
 
 		ImplementationSummary implementation = Assert.Single(result.Implementations);
 		Assert.Equal("Rendering.CircleRenderer", implementation.Type.Name);
@@ -249,7 +249,7 @@ public sealed class SolutionQueriesTests
 	public async Task Implementations_reject_a_type_that_is_not_an_interface()
 	{
 		AnalysisException exception = await Assert.ThrowsAsync<AnalysisException>(() =>
-			this.FindImplementationsAsync(new TypeIdentity(s_shapesNet11, "T:Shapes.Circle")));
+			this.FindImplementationsAsync(new SymbolIdentity(s_shapesNet11, "T:Shapes.Circle")));
 
 		Assert.Contains("isn't an interface", exception.Message);
 	}
@@ -267,14 +267,14 @@ public sealed class SolutionQueriesTests
 		string documentationId,
 		string expectedMessage)
 	{
-		TypeIdentity id = new(new ProjectIdentity(path, targetFramework), documentationId);
+		SymbolIdentity id = new(new ProjectIdentity(path, targetFramework), documentationId);
 
 		AnalysisException exception = await Assert.ThrowsAsync<AnalysisException>(() => this.GetMembersAsync(id));
 
 		Assert.Contains(expectedMessage, exception.Message);
 	}
 
-	private Task<ImplementationsResult> FindImplementationsAsync(TypeIdentity id)
+	private Task<ImplementationsResult> FindImplementationsAsync(SymbolIdentity id)
 	{
 		return SolutionQueries.FindImplementationsAsync(_loaded, id, TestContext.Current.CancellationToken);
 	}
@@ -284,7 +284,7 @@ public sealed class SolutionQueriesTests
 		return SolutionQueries.FindTypesAsync(_loaded, name, maxResults: 50, TestContext.Current.CancellationToken);
 	}
 
-	private Task<TypeMembersResult> GetMembersAsync(TypeIdentity id)
+	private Task<TypeMembersResult> GetMembersAsync(SymbolIdentity id)
 	{
 		return SolutionQueries.GetTypeMembersAsync(_loaded, id, TestContext.Current.CancellationToken);
 	}

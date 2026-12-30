@@ -1,10 +1,12 @@
+using System.Text.Json;
 using Microsoft.CodeAnalysis;
 using SymNet.Analysis;
+using SymNet.Mcp;
 
 namespace SymNet.Benchmarks;
 
 /// <summary>
-/// Measures how long reference searches take, and how much memory they hold on to.
+/// Measures how long reference searches take, how much memory they hold on to, and how long the answers are.
 /// </summary>
 /// <remarks>
 /// Every run is a process of its own, because a search is faster when an earlier one already looked at the same code.
@@ -61,9 +63,9 @@ internal static class Program
 	/// </summary>
 	/// <param name="loaded">The solution.</param>
 	/// <returns>The IDs, which are the same every time as long as the solution doesn't change.</returns>
-	private static async Task<(TypeIdentity TypeId, string? MemberId)[]> ChooseSymbolsAsync(LoadedSolution loaded)
+	private static async Task<SymbolIdentity[]> ChooseSymbolsAsync(LoadedSolution loaded)
 	{
-		List<(TypeIdentity TypeId, string? MemberId)> all = [];
+		List<SymbolIdentity> all = [];
 		foreach (Project project in loaded.Solution.Projects)
 		{
 			Compilation? compilation = await project.GetCompilationAsync();
@@ -71,17 +73,20 @@ internal static class Program
 				.OfType<INamedTypeSymbol>()
 				.Where(static type => type.GetDocumentationCommentId() is not null && !IsFileLocal(type)))
 			{
-				TypeIdentity id = new(loaded.GetIdentity(project), type.GetDocumentationCommentId()!);
+				SymbolIdentity id = new(loaded.GetIdentity(project), type.GetDocumentationCommentId()!);
 				TypeMembersResult members = await SolutionQueries.GetTypeMembersAsync(loaded, id, CancellationToken.None);
-				all.Add((id, null));
-				all.AddRange(members.Members.Select(member => (id, member.DocumentationId)));
+				all.Add(id);
+				all.AddRange(members.Members
+					.Select(static member => member.DocumentationId)
+					.OfType<string>()
+					.Select(memberId => id with { DocumentationId = memberId }));
 			}
 		}
 
 		Random random = new(Seed: 4242);
 
 		return [.. all
-			.OrderBy(static symbol => $"{symbol.TypeId} {symbol.MemberId}", StringComparer.Ordinal)
+			.OrderBy(static symbol => symbol.ToString(), StringComparer.Ordinal)
 			.OrderBy(_ => random.Next())
 			.Take(SEARCHES)];
 	}
@@ -96,6 +101,20 @@ internal static class Program
 		GC.WaitForPendingFinalizers();
 
 		return $"Memory: {GC.GetTotalMemory(forceFullCollection: true) >> 20} MB.";
+	}
+
+	/// <summary>
+	/// Describes how long answers are when the server sends them to a client.
+	/// </summary>
+	/// <param name="results">The answers.</param>
+	/// <returns>The description.</returns>
+	private static string GetSizes(IEnumerable<ReferencesResult> results)
+	{
+		int[] sizes = [.. results
+			.Select(static result => JsonSerializer.Serialize(result, SolutionTools.SerializerOptions).Length)
+			.Order()];
+
+		return $"median {sizes[sizes.Length / 2]}, 95% {sizes[(int)(sizes.Length * 0.95)]}, longest {sizes[^1]}";
 	}
 
 	/// <summary>
@@ -119,11 +138,10 @@ internal static class Program
 	/// <returns>The task that completes when the results have been written.</returns>
 	private static async Task RunSessionAsync(LoadedSolution loaded, bool includeUnresolved)
 	{
-		(TypeIdentity TypeId, string? MemberId)[] symbols = await ChooseSymbolsAsync(loaded);
 		List<(double Milliseconds, ReferencesResult Result)> searches = [];
-		foreach ((TypeIdentity typeId, string? memberId) in symbols)
+		foreach (SymbolIdentity symbolId in await ChooseSymbolsAsync(loaded))
 		{
-			searches.Add(await SearchAsync(loaded, typeId, memberId, includeUnresolved));
+			searches.Add(await SearchAsync(loaded, symbolId, includeUnresolved));
 		}
 
 		double[] later = [.. searches.Skip(1).Select(static search => search.Milliseconds).Order()];
@@ -133,13 +151,15 @@ internal static class Program
 		Console.WriteLine($"  95%       {later[(int)(later.Length * 0.95)],7:F0} ms");
 		Console.WriteLine($"  Slowest   {later[^1],7:F0} ms");
 		Console.WriteLine($"  Total     {searches.Sum(static search => search.Milliseconds),7:F0} ms");
-		Console.WriteLine($"  Most related members: {searches.Max(static search => search.Result.RelatedMembers.Count)}");
+		Console.WriteLine($"  Characters in an answer: {GetSizes(searches.Select(static search => search.Result))}");
+		Console.WriteLine($"  Most related members: {searches.Max(static search =>
+			search.Result.RelatedMembers?.Sum(static group => group.DocumentationIds.Count) ?? 0)}");
 		Console.WriteLine($"  Unresolved uses: {searches.Sum(static search => search.Result.TotalUnresolved ?? 0)}");
 		Console.WriteLine(GetMemory());
 		Console.WriteLine("Slowest searches:");
 		foreach ((double milliseconds, ReferencesResult result) in searches.OrderByDescending(static search => search.Milliseconds).Take(8))
 		{
-			Console.WriteLine($"  {milliseconds,7:F0} ms {result.TotalReferences,6} references  {result.Symbol.Name}");
+			Console.WriteLine($"  {milliseconds,7:F0} ms {result.TotalReferences,6} references  {result.Symbol.DocumentationId}");
 		}
 	}
 
@@ -152,13 +172,13 @@ internal static class Program
 	private static async Task RunStressAsync(LoadedSolution loaded, bool includeUnresolved)
 	{
 		ProjectIdentity library = new("Library/Library.csproj", "net11.0");
-		foreach ((string typeId, string memberId) in StressSolution.Searches)
+		foreach (string memberId in StressSolution.Searches)
 		{
-			TypeIdentity id = new(library, typeId);
-			(double first, ReferencesResult result) = await SearchAsync(loaded, id, memberId, includeUnresolved);
-			(double again, _) = await SearchAsync(loaded, id, memberId, includeUnresolved);
+			SymbolIdentity id = new(library, memberId);
+			(double first, ReferencesResult result) = await SearchAsync(loaded, id, includeUnresolved);
+			(double again, _) = await SearchAsync(loaded, id, includeUnresolved);
 			Console.WriteLine(
-				$"  {first,7:F0} ms, again {again,6:F0} ms, {result.TotalReferences,6} references  {result.Symbol.Name,-26} {GetMemory()}");
+				$"  {first,7:F0} ms, again {again,6:F0} ms, {result.TotalReferences,6} references  {memberId,-26} {GetMemory()}");
 		}
 	}
 
@@ -166,21 +186,18 @@ internal static class Program
 	/// Runs and times one search.
 	/// </summary>
 	/// <param name="loaded">The solution to search.</param>
-	/// <param name="typeId">The identity of the type.</param>
-	/// <param name="memberId">The ID of the member, or <see langword="null"/> for the type itself.</param>
+	/// <param name="symbolId">The identity of the type or the member.</param>
 	/// <param name="includeUnresolved">Whether to include unresolved uses.</param>
 	/// <returns>The time that the search took, and its result.</returns>
 	private static async Task<(double Milliseconds, ReferencesResult Result)> SearchAsync(
 		LoadedSolution loaded,
-		TypeIdentity typeId,
-		string? memberId,
+		SymbolIdentity symbolId,
 		bool includeUnresolved)
 	{
 		Stopwatch clock = Stopwatch.StartNew();
 		ReferencesResult result = await SolutionQueries.FindReferencesAsync(
 			loaded,
-			typeId,
-			memberId,
+			symbolId,
 			maxResults: 50,
 			includeUnresolved,
 			CancellationToken.None);

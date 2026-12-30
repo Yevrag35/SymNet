@@ -4,6 +4,7 @@ namespace SymNet.Tests;
 
 public sealed class ReferenceTests : IClassFixture<ReferenceTests.LoadedReferences>
 {
+	private static readonly ProjectIdentity s_app = new("App/App.csproj", "net11.0");
 	private static readonly ProjectIdentity s_library = new("Library/Library.csproj", "net11.0");
 
 	private readonly LoadedSolution _loaded;
@@ -18,24 +19,26 @@ public sealed class ReferenceTests : IClassFixture<ReferenceTests.LoadedReferenc
 	[Fact]
 	public async Task References_to_a_member_leave_out_related_and_unrelated_members_with_the_same_name()
 	{
-		ReferencesResult result = await this.FindAsync("T:Library.Bell", "M:Library.Bell.Ring");
+		ReferencesResult result = await this.FindAsync("M:Library.Bell.Ring");
 
-		Assert.Equal("Library.Bell.Ring()", result.Symbol.Name);
+		Assert.Equal(new SymbolIdentity(s_library, "M:Library.Bell.Ring"), result.Symbol);
 		Assert.Equal(
 			[
-				"Uses.cs:12 in App.Uses.Name",
-				"Uses.cs:17 in App.Uses.RingAll(Library.IAlarm, Library.Bell, Library.Siren, Library.Phone)",
-				"Uses.cs:20 in App.Uses.RingAll(Library.IAlarm, Library.Bell, Library.Siren, Library.Phone)",
-				"Uses.cs:21 in App.Uses.RingAll(Library.IAlarm, Library.Bell, Library.Siren, Library.Phone)",
-				"Gaps.cs:12 (candidate) in Broken.Gaps.Check(Library.Bell)",
-				"Alarms.cs:37 in Library.Siren.Ring()",
-				"Alarms.cs:63 in Library.BellExtensions.extension(Library.Bell).RingTwice()",
-				"Alarms.cs:64 in Library.BellExtensions.extension(Library.Bell).RingTwice()",
+				"Uses.cs:12 in P:App.Uses.Name",
+				"Uses.cs:17 in M:App.Uses.RingAll(Library.IAlarm,Library.Bell,Library.Siren,Library.Phone)",
+				"Uses.cs:20 in M:App.Uses.RingAll(Library.IAlarm,Library.Bell,Library.Siren,Library.Phone)",
+				"Uses.cs:21 in M:App.Uses.RingAll(Library.IAlarm,Library.Bell,Library.Siren,Library.Phone)",
+				"Gaps.cs:12 (candidate) in M:Broken.Gaps.Check(Library.Bell)",
+				"Alarms.cs:37 in M:Library.Siren.Ring",
+				$"Alarms.cs:63 in {await this.GetExtensionMemberIdAsync()}",
+				$"Alarms.cs:64 in {await this.GetExtensionMemberIdAsync()}",
 			],
-			result.References.Select(static reference => Describe(reference)));
+			Describe(result));
 		Assert.Equal(8, result.TotalReferences);
-		Assert.Equal("public string Name => nameof(Bell.Ring);", result.References[0].Text);
-		Assert.Equal(36, result.References[0].Column);
+
+		ReferenceSummary first = result.Projects[0].Files[0].Containers[0].References[0];
+		Assert.Equal("public string Name => nameof(Bell.Ring);", first.Text);
+		Assert.Equal(36, first.Column);
 	}
 
 	[Fact]
@@ -46,123 +49,212 @@ public sealed class ReferenceTests : IClassFixture<ReferenceTests.LoadedReferenc
 		Assert.Equal(
 			[
 				"Uses.cs:2 in nothing",
-				"Uses.cs:6 in App.Uses",
-				"Uses.cs:10 in App.Uses._bell",
-				"Uses.cs:10 (implicit) in App.Uses._bell",
-				"Uses.cs:12 in App.Uses.Name",
-				"Uses.cs:14 in App.Uses.RingAll(Library.IAlarm, Library.Bell, Library.Siren, Library.Phone)",
-				"Uses.cs:21 in App.Uses.RingAll(Library.IAlarm, Library.Bell, Library.Siren, Library.Phone)",
-				"Uses.cs:24 in App.Uses.Extend(Library.Bell)",
-				"Uses.cs:30 in App.Uses.Hide(Library.Bell, object)",
-				"Uses.cs:32 in App.Uses.Hide(Library.Bell, object)",
-				"Uses.cs:32 in App.Uses.Hide(Library.Bell, object)",
-				"Gaps.cs:8 in Broken.Gaps.Check(Library.Bell)",
-				"Alarms.cs:15 in Library.Bell.Bell(int)",
-				"Alarms.cs:32 in Library.Bell.operator +(Library.Bell, Library.Bell)",
-				"Alarms.cs:32 in Library.Bell.operator +(Library.Bell, Library.Bell)",
-				"Alarms.cs:32 in Library.Bell.operator +(Library.Bell, Library.Bell)",
-				"Alarms.cs:35 in Library.Siren",
-				"Alarms.cs:59 in Library.BellExtensions",
+				"Uses.cs:6 in T:App.Uses",
+				"Uses.cs:10 in F:App.Uses._bell",
+				"Uses.cs:10 (implicit) in F:App.Uses._bell",
+				"Uses.cs:12 in P:App.Uses.Name",
+				"Uses.cs:14 in M:App.Uses.RingAll(Library.IAlarm,Library.Bell,Library.Siren,Library.Phone)",
+				"Uses.cs:21 in M:App.Uses.RingAll(Library.IAlarm,Library.Bell,Library.Siren,Library.Phone)",
+				"Uses.cs:24 in M:App.Uses.Extend(Library.Bell)",
+				"Uses.cs:30 in M:App.Uses.Hide(Library.Bell,System.Object)",
+				"Uses.cs:32 in M:App.Uses.Hide(Library.Bell,System.Object)",
+				"Uses.cs:32 in M:App.Uses.Hide(Library.Bell,System.Object)",
+				"Gaps.cs:8 in M:Broken.Gaps.Check(Library.Bell)",
+				"Alarms.cs:15 in M:Library.Bell.#ctor(System.Int32)",
+				"Alarms.cs:32 in M:Library.Bell.op_Addition(Library.Bell,Library.Bell)",
+				"Alarms.cs:32 in M:Library.Bell.op_Addition(Library.Bell,Library.Bell)",
+				"Alarms.cs:32 in M:Library.Bell.op_Addition(Library.Bell,Library.Bell)",
+				"Alarms.cs:35 in T:Library.Siren",
+				"Alarms.cs:59 in T:Library.BellExtensions",
 			],
-			result.References.Select(static reference => Describe(reference)));
-		Assert.Empty(result.RelatedMembers);
+			Describe(result));
+		Assert.Null(result.RelatedMembers);
 	}
 
 	[Theory]
-	[InlineData("T:Library.Bell", "M:Library.Bell.#ctor", "Uses.cs:10 (implicit)", "Alarms.cs:15")]
-	[InlineData("T:Library.Bell", "M:Library.Bell.#ctor(System.Int32)", "Uses.cs:32")]
-	[InlineData("T:Library.Bell", "M:Library.Bell.Dispose", "Uses.cs:32 (implicit)")]
-	[InlineData("T:Library.Bell", "M:Library.Bell.op_Addition(Library.Bell,Library.Bell)", "Uses.cs:34")]
-	[InlineData("T:Library.Bell", "M:Library.Bell.ToString", "Uses.cs:38")]
-	[InlineData("T:Library.Bell", "P:Library.Bell.Volume", "Alarms.cs:17")]
-	[InlineData("T:Library.IAlarm", "M:Library.IAlarm.Ring", "Uses.cs:16")]
-	[InlineData("T:Library.Siren", "M:Library.Siren.Ring", "Uses.cs:18")]
-	[InlineData("T:Library.Siren", "M:Library.Siren.ToString")]
-	[InlineData("T:Library.Gong", "M:Library.Gong.Library#IAlarm#Ring")]
-	[InlineData("T:Library.LoudAttribute", null, "Uses.cs:7")]
-	public async Task References_are_found_however_the_source_makes_them(
-		string typeId,
-		string? memberId,
-		params string[] expected)
+	[InlineData("M:Library.Bell.#ctor", "Uses.cs:10 (implicit)", "Alarms.cs:15")]
+	[InlineData("M:Library.Bell.#ctor(System.Int32)", "Uses.cs:32")]
+	[InlineData("M:Library.Bell.Dispose", "Uses.cs:32 (implicit)")]
+	[InlineData("M:Library.Bell.op_Addition(Library.Bell,Library.Bell)", "Uses.cs:34")]
+	[InlineData("M:Library.Bell.ToString", "Uses.cs:38")]
+	[InlineData("P:Library.Bell.Volume", "Alarms.cs:17")]
+	[InlineData("M:Library.IAlarm.Ring", "Uses.cs:16")]
+	[InlineData("M:Library.Siren.Ring", "Uses.cs:18")]
+	[InlineData("M:Library.Siren.ToString")]
+	[InlineData("M:Library.Gong.Library#IAlarm#Ring")]
+	[InlineData("T:Library.LoudAttribute", "Uses.cs:7")]
+	public async Task References_are_found_however_the_source_makes_them(string documentationId, params string[] expected)
 	{
-		ReferencesResult result = await this.FindAsync(typeId, memberId);
+		ReferencesResult result = await this.FindAsync(documentationId);
 
-		Assert.Equal(expected, result.References.Select(static reference => Describe(reference).Split(" in ")[0]));
+		Assert.Equal(expected, Describe(result).Select(static reference => reference.Split(" in ")[0]));
+	}
+
+	[Theory]
+	[InlineData(
+		"T:App.Gadget",
+		"Using: using Tool = App.Gadget;",
+		"BaseType: public class SpecialGadget : Gadget",
+		"Documentation: /// <summary>Uses a <see cref=\"Gadget\"/> for something different on each line.</summary>",
+		"Constraint: where T : Gadget",
+		"MemberType: private readonly Gadget? _first;",
+		"MemberType: public Gadget[] All { get; } = new Gadget[2];",
+		"CreateArray: public Gadget[] All { get; } = new Gadget[2];",
+		"TypeArgument: public List<Gadget> Listed => [];",
+		"ReturnType: public (Gadget Made, int Number) Make(int number) => (new Gadget(), number);",
+		"Create: public (Gadget Made, int Number) Make(int number) => (new Gadget(), number);",
+		"ParameterType: public object? Convert(object any, Tool tool)",
+		"VariableType: App.Gadget cast = (Gadget)any;",
+		"Cast: App.Gadget cast = (Gadget)any;",
+		"VariableType: Gadget created = new();",
+		"Create: Gadget created = new();",
+		"VariableType: foreach (Gadget each in this.All)",
+		"MemberAccess: Gadget.Run();",
+		"TypeCheck: _ = any is Gadget;",
+		"TypeCheck: _ = any is not Gadget { Size: 1 };",
+		"Catch: catch (Gadget)",
+		"MemberAccess: _ = new App.Gadget.Part();",
+		"TypeOf: Console.WriteLine(typeof(Gadget));",
+		"NameOf: Console.WriteLine(nameof(Gadget.Size));",
+		"Other: Console.WriteLine(default(Gadget));",
+		"Cast: return any as Gadget;",
+		"Documentation: /// <summary>Uses <see cref=\"Gadget.Count\"/> and other members for something different on each line.</summary>",
+		"ParameterType: public void Change(Gadget gadget, Gadget? other)",
+		"ParameterType: public void Change(Gadget gadget, Gadget? other)",
+		"Create: _ = new Gadget { Count = 7 };")]
+	[InlineData(
+		"F:App.Gadget.Count",
+		"Documentation: /// <summary>Uses <see cref=\"Gadget.Count\"/> and other members for something different on each line.</summary>",
+		"Write: gadget.Count = gadget.Count + 1;",
+		"Read: gadget.Count = gadget.Count + 1;",
+		"ReadWrite: gadget.Count += 2;",
+		"ReadWrite: gadget.Count++;",
+		"Write: (gadget.Count, _) = (3, 4);",
+		"Write: _ = int.TryParse(\"5\", out gadget.Count);",
+		"ReadWrite: _ = Interlocked.Increment(ref gadget.Count);",
+		"ReadWrite: ref int count = ref gadget.Count;",
+		"Write: other?.Count = 6;",
+		"Write: _ = new Gadget { Count = 7 };",
+		"Read: _ = gadget is { Count: 8 };",
+		"NameOf: _ = nameof(gadget.Count);",
+		"Read: _ = new { gadget.Count };")]
+	[InlineData(
+		"P:App.Gadget.Item(System.Int32)",
+		"Write: gadget[0] = gadget[1];",
+		"Read: gadget[0] = gadget[1];",
+		"ReadWrite: gadget[2]++;")]
+	[InlineData(
+		"E:App.Gadget.Changed",
+		"Read: public void Raise() => Changed?.Invoke();",
+		"Subscribe: gadget.Changed += gadget.Raise;",
+		"Unsubscribe: gadget.Changed -= gadget.Raise;")]
+	[InlineData(
+		"M:App.Gadget.Raise",
+		"MethodGroup: gadget.Changed += gadget.Raise;",
+		"MethodGroup: gadget.Changed -= gadget.Raise;",
+		"Call: gadget.Raise();",
+		"Call: other?.Raise();")]
+	public async Task Usage_says_what_the_code_does(string documentationId, params string[] expected)
+	{
+		ReferencesResult result = await this.FindAsync(documentationId);
+
+		Assert.Equal(expected, GetReferences(result).Select(static reference => $"{reference.Usage}: {reference.Text}"));
+	}
+
+	[Theory]
+	[InlineData("M:Library.Bell.#ctor", "Create", "Call")]
+	[InlineData("M:Library.Bell.Dispose", "Call")]
+	[InlineData("M:Library.Bell.op_Addition(Library.Bell,Library.Bell)", "Call")]
+	[InlineData("T:Library.IAlarm", "ParameterType", "BaseType", "BaseType", "ExplicitImplementation")]
+	[InlineData("T:Library.LoudAttribute", "Attribute")]
+	public async Task Usage_is_known_for_references_without_an_ordinary_name(string documentationId, params string[] expected)
+	{
+		ReferencesResult result = await this.FindAsync(documentationId);
+
+		Assert.Equal(expected, GetReferences(result).Select(static reference => reference.Usage.ToString()));
 	}
 
 	[Fact]
 	public async Task References_to_an_extension_member_include_calls_to_its_static_form()
 	{
-		TypeIdentity extensions = new(s_library, "T:Library.BellExtensions");
-		TypeMembersResult members = await SolutionQueries.GetTypeMembersAsync(
-			_loaded,
-			extensions,
-			TestContext.Current.CancellationToken);
-
-		ReferencesResult result = await this.FindAsync(
-			extensions.DocumentationId,
-			Assert.Single(members.Members).DocumentationId);
+		ReferencesResult result = await this.FindAsync(await this.GetExtensionMemberIdAsync());
 
 		Assert.Equal(
-			["Uses.cs:26 in App.Uses.Extend(Library.Bell)", "Uses.cs:27 in App.Uses.Extend(Library.Bell)"],
-			result.References.Select(static reference => Describe(reference)));
+			["Uses.cs:26 in M:App.Uses.Extend(Library.Bell)", "Uses.cs:27 in M:App.Uses.Extend(Library.Bell)"],
+			Describe(result));
 	}
 
 	[Theory]
+	[InlineData("M:Library.Bell.Ring", "Implements M:Library.IAlarm.Ring", "OverriddenBy M:Library.Siren.Ring")]
 	[InlineData(
-		"T:Library.Bell",
-		"M:Library.Bell.Ring",
-		"Implements Library.IAlarm.Ring()",
-		"OverriddenBy Library.Siren.Ring()")]
-	[InlineData(
-		"T:Library.IAlarm",
 		"M:Library.IAlarm.Ring",
-		"ImplementedBy Library.Bell.Ring()",
-		"ImplementedBy Library.Gong.Library.IAlarm.Ring()",
-		"OverriddenBy Library.Siren.Ring()")]
+		"ImplementedBy M:Library.Bell.Ring",
+		"ImplementedBy M:Library.Gong.Library#IAlarm#Ring",
+		"OverriddenBy M:Library.Siren.Ring")]
+	[InlineData("M:Library.Siren.Ring", "Overrides M:Library.Bell.Ring", "Implements M:Library.IAlarm.Ring")]
+	[InlineData("M:Library.Gong.Library#IAlarm#Ring", "Implements M:Library.IAlarm.Ring")]
 	[InlineData(
-		"T:Library.Siren",
-		"M:Library.Siren.Ring",
-		"Overrides Library.Bell.Ring()",
-		"Implements Library.IAlarm.Ring()")]
-	[InlineData("T:Library.Gong", "M:Library.Gong.Library#IAlarm#Ring", "Implements Library.IAlarm.Ring()")]
-	[InlineData(
-		"T:Library.Siren",
 		"M:Library.Siren.ToString",
-		"Overrides Library.Bell.ToString()",
-		"Overrides object.ToString() (outside the solution)")]
+		"Overrides M:Library.Bell.ToString",
+		"Overrides M:System.Object.ToString (outside the solution)")]
 	[InlineData(
-		"T:Library.Tape",
 		"M:Library.Tape.DisposeAsync",
-		"Overrides System.IO.Stream.DisposeAsync() (outside the solution)",
-		"Implements System.IAsyncDisposable.DisposeAsync() (outside the solution)")]
-	[InlineData("T:Library.Phone", "M:Library.Phone.Ring")]
-	public async Task Related_members_are_listed_with_ids_that_can_be_asked_about(
-		string typeId,
-		string memberId,
-		params string[] expected)
+		"Overrides M:System.IO.Stream.DisposeAsync (outside the solution)",
+		"Implements M:System.IAsyncDisposable.DisposeAsync (outside the solution)")]
+	[InlineData("M:Library.Phone.Ring")]
+	public async Task Related_members_are_listed(string documentationId, params string[] expected)
 	{
-		ReferencesResult result = await this.FindAsync(typeId, memberId);
+		ReferencesResult result = await this.FindAsync(documentationId);
 
 		Assert.Equal(
 			expected,
-			result.RelatedMembers.Select(static related =>
-				$"{related.Relation} {related.Member.Name}{(related.Member.TypeId is null ? " (outside the solution)" : "")}"));
-		foreach (SymbolSummary member in result.RelatedMembers
-			.Select(static related => related.Member)
-			.Concat(result.References.Select(static reference => reference.Container).OfType<SymbolSummary>())
-			.Where(static member => member.TypeId is not null))
-		{
-			ReferencesResult next = await SolutionQueries.FindReferencesAsync(
-				_loaded,
-				member.TypeId!,
-				member.MemberId,
-				maxResults: 1,
-				includeUnresolved: false,
-				TestContext.Current.CancellationToken);
+			result.RelatedMembers!.SelectMany(static group => group.DocumentationIds.Select(id =>
+				$"{group.Relation} {id}{(group.Project is null ? " (outside the solution)" : "")}")));
+	}
 
-			Assert.Equal(member, next.Symbol);
+	[Theory]
+	[InlineData("T:Library.Bell")]
+	[InlineData("M:Library.Bell.Ring")]
+	[InlineData("M:Library.IAlarm.Ring")]
+	[InlineData("M:Library.Siren.ToString")]
+	[InlineData("T:App.Gadget")]
+	[InlineData("F:App.Gadget.Count")]
+	public async Task Every_id_in_a_result_can_be_asked_about(string documentationId)
+	{
+		ReferencesResult result = await this.FindAsync(documentationId);
+
+		Assert.NotEmpty(GetIdentities(result));
+		foreach (SymbolIdentity id in GetIdentities(result))
+		{
+			Assert.Equal(id, (await FindAsync(_loaded, id)).Symbol);
 		}
+	}
+
+	[Theory]
+	[InlineData("P:Library.Crate`1.Item")]
+	[InlineData("M:Library.Crate`1.System#Collections#IEnumerable#GetEnumerator")]
+	[InlineData("M:Library.Crate`1.System#IComparable{Library#Crate{T}}#CompareTo(Library.Crate{`0})")]
+	public async Task A_member_that_Roslyn_cannot_find_by_its_id_can_be_asked_about(string documentationId)
+	{
+		ReferencesResult result = await this.FindAsync(documentationId);
+
+		Assert.Equal(documentationId, result.Symbol.DocumentationId);
+	}
+
+	[Fact]
+	public async Task A_member_of_a_file_local_type_needs_its_source_file()
+	{
+		ProjectIdentity rendering = new("Rendering/Rendering.csproj", "net11.0");
+		SymbolIdentity ambiguous = new(rendering, "P:Rendering.Helper.Name");
+
+		AnalysisException exception = await Assert.ThrowsAsync<AnalysisException>(() => FindAsync(_sample, ambiguous));
+		ReferencesResult result = await FindAsync(_sample, ambiguous with { SourceFile = "Rendering/FileLocalB.cs" });
+
+		Assert.Contains("Rendering/FileLocalA.cs, Rendering/FileLocalB.cs", exception.Message);
+		Assert.Equal("Rendering/FileLocalB.cs", result.Symbol.SourceFile);
+		Assert.Equal(
+			ambiguous with { DocumentationId = "M:Rendering.Helper.ToString", SourceFile = "Rendering/FileLocalB.cs" },
+			Assert.Single(GetIdentities(result)));
 	}
 
 	[Fact]
@@ -181,19 +273,19 @@ public sealed class ReferenceTests : IClassFixture<ReferenceTests.LoadedReferenc
 	[Fact]
 	public async Task Unresolved_uses_are_only_looked_for_on_request()
 	{
-		ReferencesResult without = await this.FindAsync("T:Library.Bell", "M:Library.Bell.Ring");
-		ReferencesResult with = await this.FindAsync("T:Library.Bell", "M:Library.Bell.Ring", includeUnresolved: true);
+		ReferencesResult without = await this.FindAsync("M:Library.Bell.Ring");
+		ReferencesResult with = await this.FindAsync("M:Library.Bell.Ring", includeUnresolved: true);
 
 		Assert.Null(without.Unresolved);
 		Assert.Null(without.TotalUnresolved);
-		Assert.Equivalent(without.References, with.References, strict: true);
+		Assert.Equivalent(without.Projects, with.Projects, strict: true);
 
 		// Loading doesn't report a problem, because the only errors are in method bodies.
 		Assert.Equal(0, with.LoadProblemCount);
 		Assert.Equal(
 			["Gaps.cs:11 NotFound: found.Ring();", "Gaps.cs:15 Dynamic: late.Ring();"],
-			with.Unresolved!.Select(static place =>
-				$"{Path.GetFileName(place.Location.File)}:{place.Location.Line} {place.Reason}: {place.Text}"));
+			with.Unresolved!.SelectMany(static file => file.Uses.Select(use =>
+				$"{Path.GetFileName(file.File)}:{use.Line} {use.Reason}: {use.Text}")));
 		Assert.Equal(2, with.TotalUnresolved);
 	}
 
@@ -201,7 +293,6 @@ public sealed class ReferenceTests : IClassFixture<ReferenceTests.LoadedReferenc
 	public async Task Unresolved_uses_are_unknown_for_a_member_that_code_uses_without_a_name()
 	{
 		ReferencesResult result = await this.FindAsync(
-			"T:Library.Bell",
 			"M:Library.Bell.op_Addition(Library.Bell,Library.Bell)",
 			includeUnresolved: true);
 
@@ -209,19 +300,18 @@ public sealed class ReferenceTests : IClassFixture<ReferenceTests.LoadedReferenc
 	}
 
 	[Fact]
-	public async Task The_limit_applies_to_each_list_but_not_to_the_totals()
+	public async Task The_limit_applies_to_references_and_unresolved_uses_but_not_to_the_totals()
 	{
 		ReferencesResult result = await SolutionQueries.FindReferencesAsync(
 			_loaded,
-			new TypeIdentity(s_library, "T:Library.Bell"),
-			"M:Library.Bell.Ring",
+			new SymbolIdentity(s_library, "M:Library.Bell.Ring"),
 			maxResults: 1,
 			includeUnresolved: true,
 			TestContext.Current.CancellationToken);
 
-		Assert.Single(result.References);
+		Assert.Single(GetReferences(result));
 		Assert.Equal(8, result.TotalReferences);
-		Assert.Single(result.Unresolved!);
+		Assert.Single(Assert.Single(result.Unresolved!).Uses);
 		Assert.Equal(2, result.TotalUnresolved);
 	}
 
@@ -231,16 +321,16 @@ public sealed class ReferenceTests : IClassFixture<ReferenceTests.LoadedReferenc
 		ProjectIdentity net10 = new("Shapes/Shapes.csproj", "net10.0");
 		ProjectIdentity net11 = new("Shapes/Shapes.csproj", "net11.0");
 
-		ReferencesResult area10 = await FindAsync(_sample, new TypeIdentity(net10, "T:Shapes.IShape"), "P:Shapes.IShape.Area");
-		ReferencesResult area11 = await FindAsync(_sample, new TypeIdentity(net11, "T:Shapes.IShape"), "P:Shapes.IShape.Area");
-		ReferencesResult shape10 = await FindAsync(_sample, new TypeIdentity(net10, "T:Shapes.IShape"), memberId: null);
+		ReferencesResult area10 = await FindAsync(_sample, new SymbolIdentity(net10, "P:Shapes.IShape.Area"));
+		ReferencesResult area11 = await FindAsync(_sample, new SymbolIdentity(net11, "P:Shapes.IShape.Area"));
+		ReferencesResult shape10 = await FindAsync(_sample, new SymbolIdentity(net10, "T:Shapes.IShape"));
 
 		// Only the net11.0 build of the project is referenced by another project, which is the only one to use the property.
-		Assert.Empty(area10.References);
+		Assert.Empty(area10.Projects);
 		Assert.Equal(3, area11.TotalReferences);
-		Assert.All(area11.References, static reference => Assert.Equal("Rendering/Rendering.csproj", reference.Project.Path));
-		Assert.Equal(net10, Assert.Single(shape10.References).Project);
-		Assert.All(area10.RelatedMembers, related => Assert.Equal(net10, related.Member.TypeId!.Project));
+		Assert.Equal("Rendering/Rendering.csproj", Assert.Single(area11.Projects).Project.Path);
+		Assert.Equal(net10, Assert.Single(shape10.Projects).Project);
+		Assert.Equal(net10, Assert.Single(area10.RelatedMembers!).Project);
 	}
 
 	[Fact]
@@ -252,49 +342,96 @@ public sealed class ReferenceTests : IClassFixture<ReferenceTests.LoadedReferenc
 			maxResults: 1,
 			TestContext.Current.CancellationToken);
 
-		ReferencesResult result = await FindAsync(_sample, Assert.Single(types.Types).Id, memberId: null);
+		ReferencesResult result = await FindAsync(_sample, Assert.Single(types.Types).Id);
 
-		Assert.NotEmpty(result.References);
-		Assert.All(result.References, static reference => Assert.True(reference.Location.IsSourceGenerated));
-		Assert.All(result.References, static reference => Assert.NotEmpty(reference.Text));
+		Assert.NotEmpty(result.Projects);
+		Assert.All(result.Projects.SelectMany(static project => project.Files), static file => Assert.True(file.IsSourceGenerated));
+		Assert.All(GetReferences(result), static reference => Assert.NotEmpty(reference.Text));
 	}
 
 	[Theory]
 	[InlineData("M:Library.Bell.Missing")]
-	[InlineData("M:Library.IAlarm.Ring")]
-	public async Task A_member_that_the_type_does_not_declare_is_an_error(string memberId)
+	[InlineData("M:Library.Phone.Ring(System.Int32)")]
+	[InlineData("M:Library.Siren.Dispose")]
+	[InlineData("M:System.Object.ToString")]
+	[InlineData("Ring")]
+	[InlineData("(")]
+	[InlineData("")]
+	public async Task An_id_that_the_project_does_not_declare_is_an_error(string documentationId)
 	{
-		AnalysisException exception = await Assert.ThrowsAsync<AnalysisException>(() =>
-			this.FindAsync("T:Library.Bell", memberId));
+		AnalysisException exception = await Assert.ThrowsAsync<AnalysisException>(() => this.FindAsync(documentationId));
 
-		Assert.Contains($"doesn't declare a member with the ID '{memberId}'", exception.Message);
+		Assert.Contains("doesn't declare a", exception.Message);
+		Assert.Contains($"member with the ID '{documentationId}'", exception.Message);
 	}
 
-	private static string Describe(ReferenceSummary reference)
+	private static string[] Describe(ReferencesResult result)
 	{
-		string flags = (reference.IsImplicit ? " (implicit)" : "") + (reference.IsCandidate ? " (candidate)" : "");
-
-		return $"{Path.GetFileName(reference.Location.File)}:{reference.Location.Line}{flags} in {reference.Container?.Name ?? "nothing"}";
+		return [..
+			from project in result.Projects
+			from file in project.Files
+			from container in file.Containers
+			from reference in container.References
+			let flags = (reference.IsImplicit ? " (implicit)" : "") + (reference.IsCandidate ? " (candidate)" : "")
+			select $"{Path.GetFileName(file.File)}:{reference.Line}{flags} in {container.DocumentationId ?? "nothing"}"];
 	}
 
 	private static Task<ReferencesResult> FindAsync(
 		LoadedSolution loaded,
-		TypeIdentity typeId,
-		string? memberId,
+		SymbolIdentity symbolId,
 		bool includeUnresolved = false)
 	{
 		return SolutionQueries.FindReferencesAsync(
 			loaded,
-			typeId,
-			memberId,
+			symbolId,
 			maxResults: 50,
 			includeUnresolved,
 			TestContext.Current.CancellationToken);
 	}
 
-	private Task<ReferencesResult> FindAsync(string typeId, string? memberId = null, bool includeUnresolved = false)
+	/// <summary>
+	/// Builds the identities of everything in the solution that a result mentions, the way a client has to.
+	/// </summary>
+	private static SymbolIdentity[] GetIdentities(ReferencesResult result)
 	{
-		return FindAsync(_loaded, new TypeIdentity(s_library, typeId), memberId, includeUnresolved);
+		return [
+			.. from project in result.Projects
+			   from file in project.Files
+			   from container in file.Containers
+			   where container.DocumentationId is not null
+			   select new SymbolIdentity(project.Project, container.DocumentationId!, container.SourceFile),
+			.. from related in result.RelatedMembers ?? []
+			   where related.Project is not null
+			   from documentationId in related.DocumentationIds
+			   select new SymbolIdentity(related.Project!, documentationId, related.SourceFile)];
+	}
+
+	private static IEnumerable<ReferenceSummary> GetReferences(ReferencesResult result)
+	{
+		return result.Projects
+			.SelectMany(static project => project.Files)
+			.SelectMany(static file => file.Containers)
+			.SelectMany(static container => container.References);
+	}
+
+	private Task<ReferencesResult> FindAsync(string documentationId, bool includeUnresolved = false)
+	{
+		ProjectIdentity project = documentationId.Contains(":App.") ? s_app : s_library;
+
+		return FindAsync(_loaded, new SymbolIdentity(project, documentationId), includeUnresolved);
+	}
+
+	/// <summary>
+	/// Gets the ID of an extension member, which contains text that the compiler makes up.
+	/// </summary>
+	private async Task<string> GetExtensionMemberIdAsync()
+	{
+		TypeMembersResult members = await SolutionQueries.GetTypeMembersAsync(
+			_loaded,
+			new SymbolIdentity(s_library, "T:Library.BellExtensions"),
+			TestContext.Current.CancellationToken);
+
+		return Assert.Single(members.Members).DocumentationId!;
 	}
 
 	/// <summary>
