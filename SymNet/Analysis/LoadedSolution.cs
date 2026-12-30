@@ -38,11 +38,16 @@ public sealed class LoadedSolution : IDisposable
 	/// <summary>
 	/// Gets the reasons that results from this solution can be incomplete.
 	/// </summary>
-	/// <value>The problems found while loading, or an empty list if there are none.</value>
+	/// <remarks>
+	/// An empty list doesn't mean that the solution compiles. Loading checks the declarations of every project, but it
+	/// only checks the method bodies of a project that Roslyn warned about.
+	/// </remarks>
+	/// <value>The problems detected while loading, or an empty list if there are none.</value>
 	public IReadOnlyList<LoadProblem> Problems { get; }
 
 	/// <summary>
-	/// Gets the warnings that MSBuild gave while loading, which don't make results from this solution incomplete.
+	/// Gets the warnings that MSBuild and Roslyn gave while loading, which by themselves don't make results from this
+	/// solution incomplete.
 	/// </summary>
 	/// <value>The warnings, without repetitions, or an empty list if there are none.</value>
 	public IReadOnlyList<LoadWarning> Warnings { get; }
@@ -70,7 +75,7 @@ public sealed class LoadedSolution : IDisposable
 	/// <param name="fullPath">The full path of the solution file.</param>
 	/// <param name="loadedAt">The time that loading started.</param>
 	/// <param name="problems">The problems found while loading.</param>
-	/// <param name="warnings">The warnings that MSBuild gave while loading.</param>
+	/// <param name="warnings">The warnings that MSBuild and Roslyn gave while loading.</param>
 	private LoadedSolution(
 		MSBuildWorkspace workspace,
 		Solution solution,
@@ -121,15 +126,22 @@ public sealed class LoadedSolution : IDisposable
 				cancellationToken: cancellationToken);
 			log.Read(cancellationToken);
 
-			// The kind that Roslyn gives a diagnostic says little. An MSBuild warning is a Failure, while a reference that
-			// Roslyn had to remove from a project is a Warning. Everything that isn't known to be harmless is a problem.
+			// Roslyn calls every MSBuild warning a Failure, so the log has to tell those apart.
 			List<LoadProblem> problems = [.. workspace.Diagnostics
-				.Where(diagnostic => !log.IsWarning(diagnostic))
+				.Where(diagnostic => diagnostic.Kind == WorkspaceDiagnosticKind.Failure && !log.IsWarning(diagnostic))
 				.Select(static diagnostic => new LoadProblem("Failure", diagnostic.Message))];
 			List<LoadWarning> warnings = [];
 
+			// Roslyn's own warnings look alike whether they are harmless, such as a file that is listed twice, or not, such
+			// as a reference that it had to remove. Only compiling the project shows whether anything is missing.
+			WorkspaceDiagnostic[] notices = [.. workspace.Diagnostics
+				.Where(static diagnostic => diagnostic.Kind == WorkspaceDiagnosticKind.Warning)];
+			HashSet<ProjectId> suspects = notices.All(static notice => notice is ProjectDiagnostic)
+				? [.. notices.OfType<ProjectDiagnostic>().Select(static notice => notice.ProjectId)]
+				: [.. solution.ProjectIds];
+
 			LoadedSolution loaded = new(workspace, solution, fullPath, loadedAt, problems, warnings);
-			await loaded.AddCompileProblemsAsync(problems, cancellationToken);
+			await loaded.AddCompileProblemsAsync(problems, suspects, cancellationToken);
 
 			// A project that targets several frameworks gives the same warning once for each.
 			warnings.AddRange(log.Warnings
@@ -137,6 +149,12 @@ public sealed class LoadedSolution : IDisposable
 					warning.Code,
 					warning.ProjectFile is null ? null : loaded.GetRelativePath(warning.ProjectFile),
 					warning.Message ?? string.Empty))
+				.Concat(notices.Select(notice => new LoadWarning(
+					Code: null,
+					notice is ProjectDiagnostic { ProjectId: ProjectId id } && solution.GetProject(id)?.FilePath is string path
+						? loaded.GetRelativePath(path)
+						: null,
+					notice.Message)))
 				.Distinct());
 
 			return loaded;
@@ -201,17 +219,22 @@ public sealed class LoadedSolution : IDisposable
 	}
 
 	/// <summary>
-	/// Adds a problem for each project whose declarations have compile errors.
+	/// Adds a problem for each project that has compile errors.
 	/// </summary>
 	/// <remarks>
 	/// Roslyn doesn't report a missing NuGet package as a load problem. The project loads without the reference, and
 	/// each type that depends on it quietly becomes an error type. Declaration diagnostics expose that, and they cost
-	/// much less than a full set of diagnostics because the compiler doesn't bind any method bodies to find them.
+	/// much less than a full set of diagnostics because the compiler doesn't bind any method bodies to find them. Only
+	/// the suspects get the full set, so an error that is in a method body of another project isn't found.
 	/// </remarks>
 	/// <param name="problems">The list to add to.</param>
+	/// <param name="suspects">The projects to check completely, because something was unusual about loading them.</param>
 	/// <param name="cancellationToken">The token that cancels the check.</param>
 	/// <returns>The task that completes when every project has been checked.</returns>
-	private async Task AddCompileProblemsAsync(List<LoadProblem> problems, CancellationToken cancellationToken)
+	private async Task AddCompileProblemsAsync(
+		List<LoadProblem> problems,
+		HashSet<ProjectId> suspects,
+		CancellationToken cancellationToken)
 	{
 		foreach (Project project in _solution.Projects)
 		{
@@ -221,15 +244,18 @@ public sealed class LoadedSolution : IDisposable
 				continue;
 			}
 
-			Diagnostic[] errors = [.. compilation.GetDeclarationDiagnostics(cancellationToken)
+			bool isSuspect = suspects.Contains(project.Id);
+			Diagnostic[] errors = [.. (isSuspect
+				? compilation.GetDiagnostics(cancellationToken)
+				: compilation.GetDeclarationDiagnostics(cancellationToken))
 				.Where(static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error && !diagnostic.IsWarningAsError)];
 
 			if (errors.Length > 0)
 			{
 				problems.Add(new LoadProblem(
 					"CompileErrors",
-					$"{this.GetIdentity(project)} has {errors.Length} compile error(s) in its declarations, so results "
-						+ $"that involve it can be incomplete. The first is {errors[0].Id}: {errors[0].GetMessage()} "
+					$"{this.GetIdentity(project)} has {errors.Length} compile error(s){(isSuspect ? "" : " in its declarations")}, "
+						+ $"so results that involve it can be incomplete. The first is {errors[0].Id}: {errors[0].GetMessage()} "
 						+ "If packages are missing, restore the solution and then reload it."));
 			}
 		}

@@ -9,7 +9,8 @@ namespace SymNet.Analysis;
 /// a base class or another interface. Each entry says which.
 /// </param>
 /// <param name="LoadProblemCount">
-/// The number of problems found while loading the solution. When it isn't zero, implementations can be missing.
+/// The number of problems detected while loading the solution. When it isn't zero, implementations can be missing. Zero doesn't
+/// mean that the solution compiles.
 /// </param>
 public sealed record ImplementationsResult(
 	TypeSummary Interface,

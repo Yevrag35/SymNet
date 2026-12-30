@@ -25,7 +25,8 @@ public sealed class SolutionTools
 		search for finding types, members, and interface implementations. Start with find_types, then pass the id of a
 		result to the other tools. Results describe the source as it was when the solution was last loaded, so call
 		reload_solution after files change. A location whose isSourceGenerated is true was written by a source generator:
-		its file usually isn't on disk, so don't try to open or edit it.
+		its file usually isn't on disk, so don't try to open or edit it. A loadProblemCount of zero means that no problem
+		was detected while loading. It doesn't mean that the solution compiles, so build it to find that out.
 		""";
 
 	private readonly SolutionHost _host;
@@ -138,8 +139,9 @@ public sealed class SolutionTools
 	[Description("""
 		Lists the projects of the loaded .NET solution, with their assemblies and project references. A project that
 		targets several frameworks appears once for each, because conditional compilation can make them differ.
-		Also reports loadProblems: when there are any, results from every tool can be incomplete. The loadWarnings are
-		harmless: MSBuild gave them while loading, but they don't make results incomplete.
+		Also reports loadProblems: when there are any, results from every tool can be incomplete. When there are none, no
+		problem was detected, but the solution can still have compile errors, mostly inside method bodies. The
+		loadWarnings came up while loading but don't make results incomplete by themselves.
 		""")]
 	public Task<SolutionOverview> ListProjectsAsync(CancellationToken cancellationToken)
 	{

@@ -88,6 +88,16 @@ public sealed class McpServerTests : IClassFixture<McpServerTests.ConnectedClien
 	}
 
 	[Fact]
+	public async Task Client_is_told_that_no_load_problems_does_not_mean_that_the_solution_compiles()
+	{
+		IList<McpClientTool> tools = await _client.ListToolsAsync(
+			cancellationToken: TestContext.Current.CancellationToken);
+
+		Assert.Contains("doesn't mean that the solution compiles", _client.ServerInstructions);
+		Assert.Contains("can still have compile errors", tools.Single(static tool => tool.Name == "list_projects").Description);
+	}
+
+	[Fact]
 	public async Task Client_sees_why_a_call_failed()
 	{
 		CallToolResult result = await _client.CallToolAsync(

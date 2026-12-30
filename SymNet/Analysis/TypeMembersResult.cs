@@ -9,7 +9,7 @@ namespace SymNet.Analysis;
 /// compiler adds, such as a default constructor.
 /// </param>
 /// <param name="LoadProblemCount">
-/// The number of problems found while loading the solution. When it isn't zero, some signatures can contain unresolved
-/// types.
+/// The number of problems detected while loading the solution. When it isn't zero, some signatures can contain unresolved
+/// types. Zero doesn't mean that the solution compiles.
 /// </param>
 public sealed record TypeMembersResult(TypeSummary Type, IReadOnlyList<MemberSummary> Members, int LoadProblemCount);

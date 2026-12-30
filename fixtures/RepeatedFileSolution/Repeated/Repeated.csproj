@@ -1,0 +1,16 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<TargetFramework>net11.0</TargetFramework>
+	</PropertyGroup>
+
+	<!--
+		Lists a file twice, as happens when a project adds a file that a package already adds for it. Roslyn warns about
+		it, but the file isn't source code, so the project compiles as it should.
+	-->
+	<ItemGroup>
+		<AdditionalFiles Include="Notes.txt" />
+		<AdditionalFiles Include="Notes.txt" />
+	</ItemGroup>
+
+</Project>
