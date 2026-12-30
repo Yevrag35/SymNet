@@ -111,10 +111,10 @@ internal sealed class RoslynInternals
 				"These references were found with a slower search, which finds the same ones. It can take much longer for a member "
 					+ $"that overrides or implements one from .NET, such as ToString. {Describe(exception)}");
 
-			return [.. await SymbolFinder.FindReferencesAsync(member, solution, cancellationToken)];
+			return [.. await SymbolFinder.FindReferencesAsync(member, solution, cancellationToken).ConfigureAwait(false)];
 		}
 
-		return await search;
+		return await search.ConfigureAwait(false);
 	}
 
 	/// <summary>
@@ -150,7 +150,7 @@ internal sealed class RoslynInternals
 			throw new RoslynIncompatibleException(Describe(exception), exception);
 		}
 
-		return await error;
+		return await error.ConfigureAwait(false);
 	}
 
 	/// <summary>

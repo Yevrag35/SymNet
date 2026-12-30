@@ -147,7 +147,7 @@ public sealed class LoadedSolution : IDisposable
 			Solution solution = await workspace.OpenSolutionAsync(
 				fullPath,
 				log.Logger,
-				cancellationToken: cancellationToken);
+				cancellationToken: cancellationToken).ConfigureAwait(false);
 			log.Read(cancellationToken);
 
 			// Roslyn calls every MSBuild warning a Failure, so the log has to tell those apart.
@@ -165,8 +165,8 @@ public sealed class LoadedSolution : IDisposable
 				: [.. solution.ProjectIds];
 
 			LoadedSolution loaded = new(workspace, solution, fullPath, loadedAt, problems, warnings);
-			await loaded.AddMissingSourceProblemsAsync(problems, internals, cancellationToken);
-			await loaded.AddCompileProblemsAsync(problems, suspects, cancellationToken);
+			await loaded.AddMissingSourceProblemsAsync(problems, internals, cancellationToken).ConfigureAwait(false);
+			await loaded.AddCompileProblemsAsync(problems, suspects, cancellationToken).ConfigureAwait(false);
 
 			// A project that targets several frameworks gives the same warning once for each.
 			warnings.AddRange(log.Warnings
@@ -263,7 +263,7 @@ public sealed class LoadedSolution : IDisposable
 	{
 		foreach (Project project in _solution.Projects)
 		{
-			Compilation? compilation = await project.GetCompilationAsync(cancellationToken);
+			Compilation? compilation = await project.GetCompilationAsync(cancellationToken).ConfigureAwait(false);
 			if (compilation is null)
 			{
 				continue;
@@ -317,7 +317,7 @@ public sealed class LoadedSolution : IDisposable
 		foreach (Project project in _solution.Projects)
 		{
 			// Compiling makes Roslyn read the files.
-			Compilation? compilation = await project.GetCompilationAsync(cancellationToken);
+			Compilation? compilation = await project.GetCompilationAsync(cancellationToken).ConfigureAwait(false);
 			empty.AddRange((compilation?.SyntaxTrees ?? [])
 				.Where(static tree => tree.Length == 0)
 				.Select(project.GetDocument)
@@ -330,7 +330,7 @@ public sealed class LoadedSolution : IDisposable
 			// Asking about any document shows whether Roslyn supports this, even when there is no empty one to ask about.
 			if (_solution.Projects.SelectMany(static project => project.Documents).FirstOrDefault() is Document any)
 			{
-				_ = await internals.GetReadErrorAsync(any, cancellationToken);
+				_ = await internals.GetReadErrorAsync(any, cancellationToken).ConfigureAwait(false);
 			}
 
 			foreach (IGrouping<Project, Document> group in empty.GroupBy(static document => document.Project))
@@ -339,7 +339,7 @@ public sealed class LoadedSolution : IDisposable
 				string? first = null;
 				foreach (Document document in group)
 				{
-					if (await internals.GetReadErrorAsync(document, cancellationToken) is string error)
+					if (await internals.GetReadErrorAsync(document, cancellationToken).ConfigureAwait(false) is string error)
 					{
 						count++;
 						first ??= $"'{this.GetRelativePath(document.FilePath ?? document.Name)}': {error}";

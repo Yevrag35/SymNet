@@ -76,7 +76,7 @@ public static partial class SolutionQueries
 		List<(Project Project, INamedTypeSymbol Type)> matches = [];
 		foreach (Project project in loaded.Solution.Projects)
 		{
-			Compilation? compilation = await project.GetCompilationAsync(cancellationToken);
+			Compilation? compilation = await project.GetCompilationAsync(cancellationToken).ConfigureAwait(false);
 			if (compilation is null)
 			{
 				continue;
@@ -121,7 +121,7 @@ public static partial class SolutionQueries
 		SymbolIdentity interfaceId,
 		CancellationToken cancellationToken)
 	{
-		(Project project, INamedTypeSymbol type) = await ResolveTypeAsync(loaded, interfaceId, cancellationToken);
+		(Project project, INamedTypeSymbol type) = await ResolveTypeAsync(loaded, interfaceId, cancellationToken).ConfigureAwait(false);
 		if (type.TypeKind != TypeKind.Interface)
 		{
 			throw new AnalysisException(
@@ -132,7 +132,7 @@ public static partial class SolutionQueries
 			type,
 			loaded.Solution,
 			transitive: true,
-			cancellationToken: cancellationToken);
+			cancellationToken: cancellationToken).ConfigureAwait(false);
 
 		TypeSummary interfaceSummary = Summarize(loaded, project, type);
 		List<ImplementationSummary> summaries = [];
@@ -204,7 +204,7 @@ public static partial class SolutionQueries
 		SymbolIdentity typeId,
 		CancellationToken cancellationToken)
 	{
-		(Project project, INamedTypeSymbol type) = await ResolveTypeAsync(loaded, typeId, cancellationToken);
+		(Project project, INamedTypeSymbol type) = await ResolveTypeAsync(loaded, typeId, cancellationToken).ConfigureAwait(false);
 
 		return new TypeMembersResult(
 			Summarize(loaded, project, type),
@@ -374,7 +374,7 @@ public static partial class SolutionQueries
 		CancellationToken cancellationToken)
 	{
 		Project project = ResolveProject(loaded, id.Project);
-		Compilation? compilation = await project.GetCompilationAsync(cancellationToken);
+		Compilation? compilation = await project.GetCompilationAsync(cancellationToken).ConfigureAwait(false);
 		ISymbol[] matches = compilation is null
 			? []
 			: [.. FindDeclaredSymbols(compilation, id.DocumentationId)
@@ -420,7 +420,7 @@ public static partial class SolutionQueries
 		SymbolIdentity id,
 		CancellationToken cancellationToken)
 	{
-		(Project project, ISymbol symbol) = await ResolveSymbolAsync(loaded, id, cancellationToken);
+		(Project project, ISymbol symbol) = await ResolveSymbolAsync(loaded, id, cancellationToken).ConfigureAwait(false);
 
 		return symbol is INamedTypeSymbol type
 			? (project, type)

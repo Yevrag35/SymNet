@@ -208,11 +208,11 @@ public sealed class SolutionTools
 	{
 		return TranslateFailuresAsync(async () =>
 		{
-			await _host.ReloadAsync(cancellationToken);
+			await _host.ReloadAsync(cancellationToken).ConfigureAwait(false);
 
 			return await _host.QueryAsync(
 				static loaded => Task.FromResult(SolutionQueries.GetOverview(loaded)),
-				cancellationToken);
+				cancellationToken).ConfigureAwait(false);
 		});
 	}
 
@@ -246,7 +246,7 @@ public sealed class SolutionTools
 	{
 		try
 		{
-			return await operation();
+			return await operation().ConfigureAwait(false);
 		}
 		catch (AnalysisException exception)
 		{

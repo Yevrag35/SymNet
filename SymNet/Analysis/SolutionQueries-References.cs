@@ -91,17 +91,17 @@ public static partial class SolutionQueries
 			throw new AnalysisException("The maximum number of results must be at least one.");
 		}
 
-		(Project project, ISymbol symbol) = await ResolveSymbolAsync(loaded, symbolId, cancellationToken);
+		(Project project, ISymbol symbol) = await ResolveSymbolAsync(loaded, symbolId, cancellationToken).ConfigureAwait(false);
 
 		HashSet<string> limitations = [];
 
 		// Types have no hierarchy that Roslyn's public search would follow, so both searches treat the symbol alike.
 		IEnumerable<ReferencedSymbol> groups = symbol is INamedTypeSymbol
-			? await SymbolFinder.FindReferencesAsync(symbol, loaded.Solution, cancellationToken)
-			: await internals.FindMemberReferencesAsync(symbol, loaded.Solution, limitations, cancellationToken);
+			? await SymbolFinder.FindReferencesAsync(symbol, loaded.Solution, cancellationToken).ConfigureAwait(false)
+			: await internals.FindMemberReferencesAsync(symbol, loaded.Solution, limitations, cancellationToken).ConfigureAwait(false);
 
 		// Roslyn treats the target frameworks of a project as one, so the results have to be limited to the right projects.
-		HashSet<ProjectId> scope = await GetReferencingProjectsAsync(loaded, project, cancellationToken);
+		HashSet<ProjectId> scope = await GetReferencingProjectsAsync(loaded, project, cancellationToken).ConfigureAwait(false);
 		ReferenceLocation[] references = [.. groups
 			.Where(group => IsPartOf(group.Definition, symbol))
 			.SelectMany(static group => group.Locations)
@@ -117,7 +117,7 @@ public static partial class SolutionQueries
 			.ThenBy(static reference => reference.Location.SourceSpan.Start)];
 
 		(ProjectIdentity Project, SourceLocation Location, UnresolvedReference Use)[]? unresolved = includeUnresolved
-			? await FindUnresolvedAsync(loaded, project, symbol, cancellationToken)
+			? await FindUnresolvedAsync(loaded, project, symbol, cancellationToken).ConfigureAwait(false)
 			: null;
 
 		IReadOnlyList<ProjectReferences> projects = await GroupAsync(
@@ -126,13 +126,13 @@ public static partial class SolutionQueries
 			symbol,
 			references.Take(maxResults),
 			limitations,
-			cancellationToken);
+			cancellationToken).ConfigureAwait(false);
 
 		return new ReferencesResult(
 			new SymbolIdentity(loaded.GetIdentity(project), symbol.GetDocumentationCommentId()!, GetFileLocalSource(loaded, symbol)),
 			references.Length,
 			projects,
-			await GetRelatedMembersAsync(loaded, symbol, cancellationToken),
+			await GetRelatedMembersAsync(loaded, symbol, cancellationToken).ConfigureAwait(false),
 			unresolved?.Length,
 			unresolved?.Take(maxResults)
 				.GroupBy(static place => (place.Project, place.Location.File, place.Location.IsSourceGenerated))
@@ -183,15 +183,15 @@ public static partial class SolutionQueries
 
 			ProjectIdentity identity = loaded.GetIdentity(project);
 			IEnumerable<Document> documents = project.Documents
-				.Concat(await project.GetSourceGeneratedDocumentsAsync(cancellationToken));
+				.Concat(await project.GetSourceGeneratedDocumentsAsync(cancellationToken).ConfigureAwait(false));
 
 			await Parallel.ForEachAsync(documents, cancellationToken, async (document, token) =>
 			{
-				SourceText text = await document.GetTextAsync(token);
+				SourceText text = await document.GetTextAsync(token).ConfigureAwait(false);
 				string content = text.ToString();
 				if (!names.Any(name => content.Contains(name, StringComparison.Ordinal))
-					|| await document.GetSyntaxRootAsync(token) is not SyntaxNode root
-					|| await document.GetSemanticModelAsync(token) is not SemanticModel model)
+					|| await document.GetSyntaxRootAsync(token).ConfigureAwait(false) is not SyntaxNode root
+					|| await document.GetSemanticModelAsync(token).ConfigureAwait(false) is not SemanticModel model)
 				{
 					return;
 				}
@@ -212,7 +212,7 @@ public static partial class SolutionQueries
 							new UnresolvedReference(summary.Line, column, reason, GetLine(text, location))));
 					}
 				}
-			});
+			}).ConfigureAwait(false);
 		}
 
 		return [.. found
@@ -335,7 +335,7 @@ public static partial class SolutionQueries
 		HashSet<ProjectId> projects = [owner.Id];
 		foreach (Project project in loaded.Solution.Projects)
 		{
-			Compilation? compilation = await project.GetCompilationAsync(cancellationToken);
+			Compilation? compilation = await project.GetCompilationAsync(cancellationToken).ConfigureAwait(false);
 			if (compilation?.SourceModule.ReferencedAssemblySymbols
 				.Any(assembly => loaded.Solution.GetProject(assembly, cancellationToken)?.Id == owner.Id) is true)
 			{
@@ -378,7 +378,10 @@ public static partial class SolutionQueries
 			// Roslyn also finds an interface that only a derived type names. For a member from outside the solution, it would
 			// go through every type in .NET to do that.
 			IEnumerable<ISymbol> interfaceMembers = current.Locations.Any(static location => location.IsInSource)
-				? await SymbolFinder.FindImplementedInterfaceMembersAsync(current, solution, cancellationToken: cancellationToken)
+				? await SymbolFinder.FindImplementedInterfaceMembersAsync(
+					current,
+					solution,
+					cancellationToken: cancellationToken).ConfigureAwait(false)
 				: GetImplementedInterfaceMembers(current);
 			related.AddRange(interfaceMembers.Select(static member => ("Implements", member)));
 		}
@@ -386,14 +389,14 @@ public static partial class SolutionQueries
 		ISymbol[] implementations = [.. await SymbolFinder.FindImplementationsAsync(
 			symbol,
 			solution,
-			cancellationToken: cancellationToken)];
+			cancellationToken: cancellationToken).ConfigureAwait(false)];
 		List<ISymbol> overrides = [];
 		foreach (ISymbol overridable in implementations.Prepend(symbol))
 		{
 			overrides.AddRange(await SymbolFinder.FindOverridesAsync(
 				overridable,
 				solution,
-				cancellationToken: cancellationToken));
+				cancellationToken: cancellationToken).ConfigureAwait(false));
 		}
 
 		// The nearest members come first above the member. There is no such order below it, where many can be equally near.
@@ -494,8 +497,8 @@ public static partial class SolutionQueries
 		{
 			// Roslyn can only find a reference in a document that has both of these.
 			Document document = reference.Document;
-			SyntaxNode root = (await document.GetSyntaxRootAsync(cancellationToken))!;
-			SemanticModel model = (await document.GetSemanticModelAsync(cancellationToken))!;
+			SyntaxNode root = (await document.GetSyntaxRootAsync(cancellationToken).ConfigureAwait(false))!;
+			SemanticModel model = (await document.GetSemanticModelAsync(cancellationToken).ConfigureAwait(false))!;
 
 			SourceLocation location = Summarize(loaded, reference.Location);
 			places.Add((
@@ -506,7 +509,7 @@ public static partial class SolutionQueries
 					location.Line,
 					reference.Location.GetLineSpan().StartLinePosition.Character + 1,
 					UsageClassifier.GetUsage(internals, symbol, reference, root, model, limitations, cancellationToken),
-					GetLine(await document.GetTextAsync(cancellationToken), reference.Location),
+					GetLine(await document.GetTextAsync(cancellationToken).ConfigureAwait(false), reference.Location),
 					reference.IsImplicit,
 					IsUncertain(reference))));
 		}

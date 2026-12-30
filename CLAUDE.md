@@ -50,6 +50,7 @@ The MSBuild files are the authoritative source for build settings and dependency
 - Standard output carries only MCP protocol messages. Logs and everything else go to standard error.
 - Tools never change the source of the solution they analyze.
 - Prefer a direct implementation to a new abstraction or project.
+- Treat SymNet.Analysis as host-independent library code. Use ConfigureAwait(false) on awaitable operations throughout the analysis layer unless continuation on a captured context is explicitly required. Analysis must not assume the presence or absence of a SynchronizationContext.
 
 Databases, persistent indexes, file watchers, web interfaces, plugin systems, LLM integrations, and generated wikis are out of scope for now. Don't add them, or infrastructure that anticipates them, without the user's approval.
 

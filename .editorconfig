@@ -255,3 +255,9 @@ dotnet_naming_rule.non_private_constants_should_be_pascal.symbols  = non_private
 dotnet_naming_rule.non_private_constants_should_be_pascal.style    = pascal_case_for_constants
 dotnet_naming_rule.non_private_constants_should_be_pascal.severity = suggestion
 dotnet_naming_rule.non_private_constants_should_be_pascal.priority = 80
+
+# CA2007: Consider calling ConfigureAwait on the awaited task. Only for the code that another application could host,
+# which can't know whether its caller has a synchronization context. The entry point, benchmarks, and tests are
+# applications themselves.
+[SymNet/{Analysis,Mcp}/**.cs]
+dotnet_diagnostic.CA2007.severity = warning

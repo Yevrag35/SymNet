@@ -45,12 +45,12 @@ public sealed class SolutionHost : IDisposable
 		Func<LoadedSolution, Task<TResult>> query,
 		CancellationToken cancellationToken)
 	{
-		await _gate.WaitAsync(cancellationToken);
+		await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
 		try
 		{
-			_current ??= await LoadedSolution.LoadAsync(_solutionPath, cancellationToken);
+			_current ??= await LoadedSolution.LoadAsync(_solutionPath, cancellationToken).ConfigureAwait(false);
 
-			return await query(_current);
+			return await query(_current).ConfigureAwait(false);
 		}
 		finally
 		{
@@ -71,13 +71,13 @@ public sealed class SolutionHost : IDisposable
 	/// <exception cref="OperationCanceledException">Thrown when the operation is canceled.</exception>
 	public async Task ReloadAsync(CancellationToken cancellationToken)
 	{
-		await _gate.WaitAsync(cancellationToken);
+		await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
 		try
 		{
 			// Disposing first also means that two copies of the solution are never in memory together.
 			_current?.Dispose();
 			_current = null;
-			_current = await LoadedSolution.LoadAsync(_solutionPath, cancellationToken);
+			_current = await LoadedSolution.LoadAsync(_solutionPath, cancellationToken).ConfigureAwait(false);
 		}
 		finally
 		{
