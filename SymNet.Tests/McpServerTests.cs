@@ -120,6 +120,81 @@ public sealed class McpServerTests : IClassFixture<McpServerTests.ConnectedClien
 	}
 
 	[Fact]
+	public async Task Client_gets_partial_matches_of_a_type_unless_it_asks_for_exact_ones()
+	{
+		using JsonDocument all = await this.CallAsync("find_types", new() { ["name"] = "Circle" });
+		using JsonDocument exact = await this.CallAsync("find_types", new() { ["name"] = "circle", ["exactOnly"] = true });
+		JsonElement[] types = [.. exact.RootElement.GetProperty("types").EnumerateArray()];
+
+		Assert.Equal(5, all.RootElement.GetProperty("totalMatches").GetInt32());
+		Assert.Equal(3, all.RootElement.GetProperty("totalExactMatches").GetInt32());
+		Assert.Equal(5, all.RootElement.GetProperty("types").GetArrayLength());
+		Assert.Equal(3, exact.RootElement.GetProperty("totalMatches").GetInt32());
+		Assert.Equal(3, exact.RootElement.GetProperty("totalExactMatches").GetInt32());
+		Assert.Equal(
+			all.RootElement.GetProperty("types").EnumerateArray().Take(3).Select(static type => type.GetRawText()),
+			types.Select(static type => type.GetRawText()));
+
+		// Each of them has the same name, so only its own ID leads back to it.
+		foreach (JsonElement type in types)
+		{
+			using JsonDocument members = await this.CallAsync("get_type_members", new() { ["typeId"] = type.GetProperty("id") });
+			Assert.Equal(type.GetRawText(), members.RootElement.GetProperty("type").GetRawText());
+		}
+	}
+
+	[Fact]
+	public async Task Client_sees_how_many_types_the_limit_left_out()
+	{
+		using JsonDocument all = await this.CallAsync("find_types", new() { ["name"] = "Circle", ["maxResults"] = 1 });
+		using JsonDocument exact = await this.CallAsync(
+			"find_types",
+			new() { ["name"] = "Circle", ["exactOnly"] = true, ["maxResults"] = 1 });
+
+		Assert.Equal((5, 3, 1), Count(all));
+		Assert.Equal((3, 3, 1), Count(exact));
+
+		static (int Matches, int ExactMatches, int Returned) Count(JsonDocument result)
+		{
+			return (
+				result.RootElement.GetProperty("totalMatches").GetInt32(),
+				result.RootElement.GetProperty("totalExactMatches").GetInt32(),
+				result.RootElement.GetProperty("types").GetArrayLength());
+		}
+	}
+
+	[Fact]
+	public async Task Client_sees_that_a_search_for_types_only_needs_a_name()
+	{
+		IList<McpClientTool> tools = await _client.ListToolsAsync(
+			cancellationToken: TestContext.Current.CancellationToken);
+		McpClientTool tool = tools.Single(static tool => tool.Name == "find_types");
+		JsonElement properties = tool.JsonSchema.GetProperty("properties");
+
+		Assert.Equal(["name"], tool.JsonSchema.GetProperty("required").EnumerateArray().Select(static name => name.GetString()));
+		Assert.Equal("boolean", properties.GetProperty("exactOnly").GetProperty("type").GetString());
+		Assert.False(properties.GetProperty("exactOnly").GetProperty("default").GetBoolean());
+		Assert.Equal(50, properties.GetProperty("maxResults").GetProperty("default").GetInt32());
+		Assert.Contains("totalExactMatches", tool.Description);
+	}
+
+	[Fact]
+	public async Task Types_leave_out_what_does_not_apply()
+	{
+		using JsonDocument result = await this.CallAsync("find_types", new() { ["name"] = "Layer" });
+
+		// An agent pays for every character, so this fails when an answer gets longer without a decision to do that.
+		Assert.Equal(
+			"""
+			{"totalMatches":1,"totalExactMatches":1,"types":[{"id":{"project":{"path":"Rendering/Rendering.csproj",
+			"targetFramework":"net11.0"},"documentationId":"T:Rendering.Canvas.Layer`1"},
+			"name":"Rendering.Canvas.Layer<TShape>","kind":"Class","accessibility":"Public",
+			"locations":[{"file":"Rendering/Canvas.cs","line":11}]}],"loadProblemCount":0}
+			""".ReplaceLineEndings(""),
+			result.RootElement.GetRawText());
+	}
+
+	[Fact]
 	public async Task Client_can_find_a_member_by_name_and_pass_its_id_on_unchanged()
 	{
 		using JsonDocument members = await this.CallAsync("find_members", new() { ["name"] = "Level", ["kind"] = "Property" });

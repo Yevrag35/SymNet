@@ -60,6 +60,7 @@ public sealed class ReferenceTests : IClassFixture<ReferenceTests.LoadedReferenc
 				TypeSearchResult found = await SolutionQueries.FindTypesAsync(
 					loaded,
 					letter,
+					exactOnly: false,
 					int.MaxValue,
 					TestContext.Current.CancellationToken);
 				types.UnionWith(found.Types.Select(static type => type.Id));
@@ -646,6 +647,7 @@ public sealed class ReferenceTests : IClassFixture<ReferenceTests.LoadedReferenc
 		TypeSearchResult types = await SolutionQueries.FindTypesAsync(
 			_sample,
 			"UpperCase",
+			exactOnly: false,
 			maxResults: 1,
 			TestContext.Current.CancellationToken);
 

@@ -275,7 +275,7 @@ public sealed class MemberSearchTests : IClassFixture<MemberSearchTests.LoadedMe
 			foreach (char letter in "abcdefghijklmnopqrstuvwxyz_")
 			{
 				found.UnionWith((await FindAsync(loaded, letter.ToString())).Members.Select(static member => member.Id));
-				types.UnionWith((await SolutionQueries.FindTypesAsync(loaded, letter.ToString(), int.MaxValue, CancellationToken))
+				types.UnionWith((await SolutionQueries.FindTypesAsync(loaded, letter.ToString(), exactOnly: false, int.MaxValue, CancellationToken))
 					.Types
 					.Select(static type => type.Id));
 			}

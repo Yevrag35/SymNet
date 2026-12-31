@@ -155,24 +155,29 @@ public sealed class SolutionTools
 	/// Finds types by name.
 	/// </summary>
 	/// <param name="name">The text that the type's name must contain.</param>
+	/// <param name="exactOnly">
+	/// <see langword="true"/> to find only the types whose whole name is the text; otherwise, <see langword="false"/>.
+	/// </param>
 	/// <param name="maxResults">The highest number of types to return.</param>
 	/// <param name="cancellationToken">The token that cancels the call.</param>
 	/// <returns>The matching types.</returns>
 	/// <exception cref="McpException">Thrown when the solution can't be loaded or an argument isn't valid.</exception>
 	[McpServerTool(Name = "find_types", ReadOnly = true, OpenWorld = false)]
 	[Description("""
-		Finds the types declared in the solution whose name contains the given text, ignoring case. Each result has an
-		id that the other tools accept. A type in a project that targets several frameworks appears once for each,
-		because conditional compilation can give each one different members. Types from NuGet packages and the .NET
-		libraries aren't included.
+		Finds the types declared in the solution whose name contains the given text, ignoring case. Exact matches come
+		first, and totalExactMatches says how many there are. If you know the whole name, set exactOnly to true to leave
+		out the longer names that contain it. Each result has an id that the other tools accept. A type in a project that
+		targets several frameworks appears once for each, because conditional compilation can give each one different
+		members. Types from NuGet packages and the .NET libraries aren't included.
 		""")]
 	public Task<TypeSearchResult> FindTypesAsync(
 		[Description("All or part of the type's simple name, without its namespace or type parameters.")] string name,
 		CancellationToken cancellationToken,
+		[Description("Whether to find only the types whose whole simple name is the given text, still ignoring case. The totals then count only those.")] bool exactOnly = false,
 		[Description("The highest number of types to return. Compare totalMatches to see whether any were left out.")] int maxResults = 50)
 	{
 		return this.QueryAsync(
-			loaded => SolutionQueries.FindTypesAsync(loaded, name, maxResults, cancellationToken),
+			loaded => SolutionQueries.FindTypesAsync(loaded, name, exactOnly, maxResults, cancellationToken),
 			cancellationToken);
 	}
 

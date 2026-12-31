@@ -58,11 +58,19 @@ public static partial class SolutionQueries
 	});
 
 	/// <summary>
-	/// Finds the types and nested types whose name contains the specified text.
+	/// Finds the types and nested types whose name contains the specified text, or is exactly that text.
 	/// </summary>
+	/// <remarks>
+	/// Exact matches come first. A search for only those returns the same types in the same order as the start of a search for
+	/// every match, and both of its totals are the number of exact matches.
+	/// </remarks>
 	/// <param name="loaded">The solution to search.</param>
 	/// <param name="name">
 	/// The text to look for in each type's simple name, ignoring case. Namespaces and type parameters aren't searched.
+	/// </param>
+	/// <param name="exactOnly">
+	/// <see langword="true"/> to find only the types whose whole simple name is the text, still ignoring case; otherwise,
+	/// <see langword="false"/>.
 	/// </param>
 	/// <param name="maxResults">The highest number of types to return.</param>
 	/// <param name="cancellationToken">The token that cancels the search.</param>
@@ -73,6 +81,7 @@ public static partial class SolutionQueries
 	public static async Task<TypeSearchResult> FindTypesAsync(
 		LoadedSolution loaded,
 		string name,
+		bool exactOnly,
 		int maxResults,
 		CancellationToken cancellationToken)
 	{
@@ -91,8 +100,11 @@ public static partial class SolutionQueries
 		List<FoundType> first = [];
 		int last = maxResults - 1;
 		int total = 0;
+		int totalExact = 0;
 		bool isFull = false;
-		Func<string, bool> isMatch = candidate => candidate.Contains(name, StringComparison.OrdinalIgnoreCase);
+		Func<string, bool> isMatch = exactOnly
+			? candidate => candidate.Equals(name, StringComparison.OrdinalIgnoreCase)
+			: candidate => candidate.Contains(name, StringComparison.OrdinalIgnoreCase);
 		foreach (Project project in loaded.Solution.Projects)
 		{
 			Compilation? compilation = await project.GetCompilationAsync(cancellationToken).ConfigureAwait(false);
@@ -111,6 +123,7 @@ public static partial class SolutionQueries
 
 				total++;
 				bool isExact = type.Name.Equals(name, StringComparison.OrdinalIgnoreCase);
+				totalExact += isExact ? 1 : 0;
 				if (isFull && !isExact && first[last].IsExact)
 				{
 					continue;
@@ -142,7 +155,7 @@ public static partial class SolutionQueries
 			types[i] = Summarize(loaded, found.Project.Identity, found.Type, found.Name);
 		}
 
-		return new TypeSearchResult(total, types, loaded.Problems.Count);
+		return new TypeSearchResult(total, totalExact, types, loaded.Problems.Count);
 	}
 
 	/// <summary>

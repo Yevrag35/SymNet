@@ -128,6 +128,7 @@ public sealed class LoadedSolutionTests
 		TypeSearchResult types = await SolutionQueries.FindTypesAsync(
 			loaded,
 			"Held",
+			exactOnly: false,
 			maxResults: 50,
 			TestContext.Current.CancellationToken);
 
@@ -232,6 +233,6 @@ public sealed class LoadedSolutionTests
 
 	private static Task<TypeSearchResult> FindWidgetsAsync(LoadedSolution loaded)
 	{
-		return SolutionQueries.FindTypesAsync(loaded, "Widget", maxResults: 50, TestContext.Current.CancellationToken);
+		return SolutionQueries.FindTypesAsync(loaded, "Widget", exactOnly: false, maxResults: 50, TestContext.Current.CancellationToken);
 	}
 }
