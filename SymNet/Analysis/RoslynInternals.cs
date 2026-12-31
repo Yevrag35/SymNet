@@ -22,6 +22,12 @@ namespace SymNet.Analysis;
 /// internals that do real work are asynchronous, so their own errors are in the task that they return, which is always
 /// awaited where nothing catches them.
 /// </para>
+/// <para>
+/// The accessors are marked <see langword="safe"/> because a caller has nothing to guarantee. The runtime only binds one
+/// to a member with exactly the declared signature, and it checks the type of an argument that
+/// <see cref="UnsafeAccessorTypeAttribute"/> only names. A mismatch throws an exception, and never reads or writes the
+/// wrong memory.
+/// </para>
 /// </remarks>
 internal sealed class RoslynInternals
 {
@@ -207,7 +213,7 @@ internal sealed class RoslynInternals
 	/// <param name="cancellationToken">The token that cancels the search.</param>
 	/// <returns>The references, grouped by the member that they refer to.</returns>
 	[UnsafeAccessor(UnsafeAccessorKind.StaticMethod)]
-	private static extern Task<ImmutableArray<ReferencedSymbol>> FindCallReferencesAsync(
+	private static extern safe Task<ImmutableArray<ReferencedSymbol>> FindCallReferencesAsync(
 		[UnsafeAccessorType("Microsoft.CodeAnalysis.FindSymbols.SymbolFinder, Microsoft.CodeAnalysis.Workspaces")] object? finder,
 		Solution solution,
 		ISymbol symbol,
@@ -221,7 +227,7 @@ internal sealed class RoslynInternals
 	/// <param name="cancellationToken">The token that cancels reading the file.</param>
 	/// <returns>The message of the error, or <see langword="null"/> if there wasn't one.</returns>
 	[UnsafeAccessor(UnsafeAccessorKind.Method)]
-	private static extern Task<string?> GetFailedToLoadExceptionMessageAsync(
+	private static extern safe Task<string?> GetFailedToLoadExceptionMessageAsync(
 		[UnsafeAccessorType("Microsoft.CodeAnalysis.TextDocumentState, Microsoft.CodeAnalysis.Workspaces")] object state,
 		CancellationToken cancellationToken);
 
@@ -231,7 +237,7 @@ internal sealed class RoslynInternals
 	/// <param name="reference">The reference.</param>
 	/// <returns>The value of the property.</returns>
 	[UnsafeAccessor(UnsafeAccessorKind.Method, Name = "get_IsWrittenTo")]
-	private static extern bool GetIsWrittenTo(ref ReferenceLocation reference);
+	private static extern safe bool GetIsWrittenTo(ref ReferenceLocation reference);
 
 	/// <summary>
 	/// Gets the internal <c>State</c> property of a document.
@@ -240,7 +246,7 @@ internal sealed class RoslynInternals
 	/// <returns>The value of the property, whose type is internal too.</returns>
 	[UnsafeAccessor(UnsafeAccessorKind.Method, Name = "get_State")]
 	[return: UnsafeAccessorType("Microsoft.CodeAnalysis.TextDocumentState, Microsoft.CodeAnalysis.Workspaces")]
-	private static extern object GetState(TextDocument document);
+	private static extern safe object GetState(TextDocument document);
 
 	/// <summary>
 	/// Determines whether the runtime threw an exception because it couldn't find what an accessor refers to.

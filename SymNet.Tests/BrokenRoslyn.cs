@@ -30,6 +30,7 @@ public enum RoslynChange
 /// </summary>
 /// <remarks>
 /// The accessors are real, but Roslyn doesn't have what they refer to. The runtime decides which exception that causes.
+/// They are marked <see langword="safe"/> because it throws that exception before anything reads or writes memory.
 /// </remarks>
 internal static class BrokenRoslyn
 {
@@ -71,13 +72,13 @@ internal static class BrokenRoslyn
 	}
 
 	[UnsafeAccessor(UnsafeAccessorKind.Method, Name = "get_LostMember")]
-	private static extern object GetLostMember(ref ReferenceLocation reference);
+	private static extern safe object GetLostMember(ref ReferenceLocation reference);
 
 	[UnsafeAccessor(UnsafeAccessorKind.Method, Name = "get_SymbolUsageInfo")]
 	[return: UnsafeAccessorType("Microsoft.CodeAnalysis.LostType, Microsoft.CodeAnalysis.Workspaces")]
-	private static extern object GetLostType(ref ReferenceLocation reference);
+	private static extern safe object GetLostType(ref ReferenceLocation reference);
 
 	[UnsafeAccessor(UnsafeAccessorKind.Method, Name = "get_SymbolUsageInfo")]
 	[return: UnsafeAccessorType("Microsoft.CodeAnalysis.SymbolUsageInfo, Microsoft.CodeAnalysis.Workspaces")]
-	private static extern object GetStruct(ref ReferenceLocation reference);
+	private static extern safe object GetStruct(ref ReferenceLocation reference);
 }
