@@ -12,6 +12,10 @@ public interface ITrackedEntity : IAuditedEntity
 {
 }
 
+public interface IRepository<T> : IEntity
+{
+}
+
 public interface IUnrelated
 {
 }

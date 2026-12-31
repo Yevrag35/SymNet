@@ -3,11 +3,13 @@ using SymNet.Analysis;
 namespace SymNet.Tests;
 
 /// <summary>
-/// Tests how implementations say where they get the interface, across a project reference to an older framework.
+/// Tests how implementations say where they get the interface, including across a project reference to an older framework
+/// and from source generators.
 /// </summary>
 public sealed class ImplementationInheritanceTests
 {
 	private static readonly ProjectIdentity s_contracts = new("Contracts/Contracts.csproj", "net10.0");
+	private static readonly ProjectIdentity s_legacyContracts = new("LegacyContracts/LegacyContracts.csproj", "net10.0");
 	private static readonly ProjectIdentity s_models = new("Models/Models.csproj", "net11.0");
 
 	private static CancellationToken CancellationToken => TestContext.Current.CancellationToken;
@@ -26,6 +28,7 @@ public sealed class ImplementationInheritanceTests
 
 		Assert.Equal(
 			[
+				"Models.Archive: inherited from Interface Contracts.IRepository<T>, Interface Contracts.IRepository<T>",
 				"Models.CreditNote: inherited from Class Models.Invoice, Interface Contracts.ITrackedEntity",
 				"Models.Customer: direct",
 				"Models.CustomerRepository: inherited from Class Models.Repository<T>",
@@ -35,8 +38,20 @@ public sealed class ImplementationInheritanceTests
 				"Models.PremiumCustomer: inherited from Class Models.Customer",
 				"Models.Repository<T>: direct",
 				"Models.Reseller: direct, inherited from Class Models.Customer",
+				"Models.Warehouse: inherited from Interface Contracts.IRepository<T>",
 			],
 			result.Implementations.Select(static implementation => Describe(implementation)));
+
+		// Two projects declare an interface with this name, so these are different ones.
+		ImplementationSummary archive = Assert.Single(
+			result.Implementations,
+			static implementation => implementation.Type.Name == "Models.Archive");
+		Assert.Equal(
+			[
+				new SymbolIdentity(s_contracts, "T:Contracts.IRepository`1"),
+				new SymbolIdentity(s_legacyContracts, "T:Contracts.IRepository`1"),
+			],
+			archive.InheritedFrom.Select(static type => type.Id));
 
 		// The identities have to be ones that the other tools accept.
 		TypeSummary[] sources = [.. result.Implementations.SelectMany(static implementation => implementation.InheritedFrom)];
@@ -46,6 +61,47 @@ public sealed class ImplementationInheritanceTests
 		{
 			TypeMembersResult members = await SolutionQueries.GetTypeMembersAsync(loaded, source.Id, CancellationToken);
 			Assert.Equivalent(source, members.Type, strict: true);
+		}
+	}
+
+	[Fact]
+	public async Task Where_an_implementation_comes_from_is_in_the_same_order_after_every_load()
+	{
+		await FixtureSolutions.BuildAsync(FixtureSolutions.Generator, CancellationToken);
+
+		// The base class comes first, although its name doesn't.
+		string[] expected =
+		[
+			"Models.Order",
+			"Models.IApproved",
+			"Models.IArchived",
+			"Models.IAudited",
+			"Models.IShipped",
+			"Models.ITracked",
+			"Models.IVersioned",
+		];
+
+		string[] first = await LoadAndFindSourcesAsync();
+		string[] second = await LoadAndFindSourcesAsync();
+
+		Assert.Equal(expected, first);
+		Assert.Equal(expected, second);
+		Assert.Equal(first, second);
+
+		static async Task<string[]> LoadAndFindSourcesAsync()
+		{
+			using LoadedSolution loaded = await LoadedSolution.LoadAsync(FixtureSolutions.Generator, CancellationToken);
+			Assert.Empty(loaded.Problems);
+
+			ImplementationsResult result = await SolutionQueries.FindImplementationsAsync(
+				loaded,
+				new SymbolIdentity(new ProjectIdentity("Models/Models.csproj", "net11.0"), "T:Models.IEntity"),
+				CancellationToken);
+			ImplementationSummary invoice = Assert.Single(
+				result.Implementations,
+				static implementation => implementation.Type.Name == "Models.Invoice");
+
+			return [.. invoice.InheritedFrom.Select(static type => type.Name)];
 		}
 	}
 

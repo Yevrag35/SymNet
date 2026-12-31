@@ -10,6 +10,8 @@ internal static class FixtureSolutions
 		.Single(static attribute => attribute.Key == "FixturesDirectory")
 		.Value!;
 
+	public static string Generator { get; } = Path.Combine(s_directory, "GeneratorSolution", "GeneratorSolution.slnx");
+
 	public static string Incomplete { get; } = Path.Combine(s_directory, "IncompleteSolution", "IncompleteSolution.slnx");
 
 	public static string Inheritance { get; } = Path.Combine(s_directory, "InheritanceSolution", "InheritanceSolution.slnx");
@@ -23,6 +25,15 @@ internal static class FixtureSolutions
 	public static string Sample { get; } = Path.Combine(s_directory, "SampleSolution", "SampleSolution.slnx");
 
 	public static string Warning { get; } = Path.Combine(s_directory, "WarningSolution", "WarningSolution.slnx");
+
+	/// <summary>
+	/// Restores and builds a solution. Only one that contains its own source generators needs this, because loading it
+	/// doesn't build them.
+	/// </summary>
+	public static Task BuildAsync(string solutionPath, CancellationToken cancellationToken)
+	{
+		return RunAsync("build", solutionPath, cancellationToken);
+	}
 
 	/// <summary>
 	/// Copies the sample solution to the test output, so that a test can change it, and restores the copy.
@@ -55,9 +66,14 @@ internal static class FixtureSolutions
 		return solutionPath;
 	}
 
-	public static async Task RestoreAsync(string solutionPath, CancellationToken cancellationToken)
+	public static Task RestoreAsync(string solutionPath, CancellationToken cancellationToken)
 	{
-		ProcessStartInfo startInfo = new("dotnet", ["restore", solutionPath])
+		return RunAsync("restore", solutionPath, cancellationToken);
+	}
+
+	private static async Task RunAsync(string command, string solutionPath, CancellationToken cancellationToken)
+	{
+		ProcessStartInfo startInfo = new("dotnet", [command, solutionPath])
 		{
 			RedirectStandardError = true,
 			RedirectStandardOutput = true,
@@ -68,6 +84,6 @@ internal static class FixtureSolutions
 		string output = await process.StandardOutput.ReadToEndAsync(cancellationToken);
 		await process.WaitForExitAsync(cancellationToken);
 
-		Assert.True(process.ExitCode == 0, $"Restoring '{solutionPath}' failed.\n{output}\n{await error}");
+		Assert.True(process.ExitCode == 0, $"'dotnet {command}' failed for '{solutionPath}'.\n{output}\n{await error}");
 	}
 }

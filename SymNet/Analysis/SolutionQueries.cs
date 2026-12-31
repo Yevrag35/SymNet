@@ -45,6 +45,18 @@ public static partial class SolutionQueries
 			| SymbolDisplayMiscellaneousOptions.IncludeNullableReferenceTypeModifier
 			| SymbolDisplayMiscellaneousOptions.UseSpecialTypes);
 
+	private static readonly Comparer<TypeSummary> s_typeOrder = Comparer<TypeSummary>.Create(static (x, y) =>
+	{
+		int result = string.CompareOrdinal(x.Name, y.Name);
+		if (result == 0)
+		{
+			result = string.CompareOrdinal(x.Id.Project.ToString(), y.Id.Project.ToString());
+		}
+
+		// File-local types in the same project can share a name.
+		return result != 0 ? result : string.CompareOrdinal(x.Id.SourceFile, y.Id.SourceFile);
+	});
+
 	/// <summary>
 	/// Finds the types and nested types whose name contains the specified text.
 	/// </summary>
@@ -182,26 +194,25 @@ public static partial class SolutionQueries
 				AddIfInherited(ref inheritedFrom, baseClass);
 			}
 
-			foreach (INamedTypeSymbol declared in implementation.Interfaces)
+			int firstInterface = inheritedFrom?.Count ?? 0;
+			ImmutableArray<INamedTypeSymbol> interfaces = implementation.Interfaces;
+			for (int i = 0; i < interfaces.Length; i++)
 			{
-				isDirect = isDirect || IsRequestedInterface(declared);
-				AddIfInherited(ref inheritedFrom, declared);
+				isDirect = isDirect || IsRequestedInterface(interfaces[i]);
+				if (!IsRepeated(interfaces, i))
+				{
+					AddIfInherited(ref inheritedFrom, interfaces[i]);
+				}
 			}
+
+			// Roslyn puts the parts of a type in generated files in a different order each time that a solution is loaded, and the
+			// interfaces that those parts add along with them.
+			inheritedFrom?.Sort(firstInterface, inheritedFrom.Count - firstInterface, s_typeOrder);
 
 			summaries.Add(new ImplementationSummary(summary, isDirect, (IReadOnlyList<TypeSummary>?)inheritedFrom ?? []));
 		}
 
-		summaries.Sort(static (x, y) =>
-		{
-			int result = string.CompareOrdinal(x.Type.Name, y.Type.Name);
-			if (result == 0)
-			{
-				result = string.CompareOrdinal(x.Type.Id.Project.ToString(), y.Type.Id.Project.ToString());
-			}
-
-			// File-local types in the same project can share a name.
-			return result != 0 ? result : string.CompareOrdinal(x.Type.Id.SourceFile, y.Type.Id.SourceFile);
-		});
+		summaries.Sort(static (x, y) => s_typeOrder.Compare(x.Type, y.Type));
 
 		return new ImplementationsResult(interfaceSummary, summaries, loaded.Problems.Count);
 
@@ -219,6 +230,25 @@ public static partial class SolutionQueries
 					return;
 				}
 			}
+		}
+
+		// A type can name a generic interface several times with different type arguments, but a summary only describes its
+		// definition. Comparing the definitions as symbols keeps interfaces of different projects or files apart.
+		static bool IsRepeated(ImmutableArray<INamedTypeSymbol> interfaces, int index)
+		{
+			INamedTypeSymbol candidate = interfaces[index];
+			if (candidate.IsGenericType)
+			{
+				for (int i = 0; i < index; i++)
+				{
+					if (SymbolEqualityComparer.Default.Equals(interfaces[i].OriginalDefinition, candidate.OriginalDefinition))
+					{
+						return true;
+					}
+				}
+			}
+
+			return false;
 		}
 
 		// When a project targets another framework than the project it references, Roslyn can give it symbols of its own for
