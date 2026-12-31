@@ -108,7 +108,8 @@ public static partial class SolutionQueries
 				(positions ??= []).Add(position);
 			}
 
-			start = position + name.Length;
+			// A name can overlap itself, and then only the later match may be an identifier, as with u8u in "text"u8u8u.
+			start = position + 1;
 		}
 
 		// A file that never contains the name as it is can still contain another spelling of it. Where a longer name is only

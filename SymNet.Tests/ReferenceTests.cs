@@ -358,8 +358,12 @@ public sealed class ReferenceTests : IClassFixture<ReferenceTests.LoadedReferenc
 				.Select(static use => $"{use.Line}:{use.Column} {use.Reason}: {use.Text}"));
 	}
 
-	[Fact]
-	public async Task Unresolved_uses_are_found_directly_after_something_that_is_not_part_of_the_name()
+	[Theory]
+	[InlineData("P:Broken.Gauge.Speed", "16:8 _ = 2Speed;", "17:15 _ = \"text\"u8Speed;", "18:11 _ = \\u12Speed;")]
+	[InlineData("P:Broken.Gauge.u8u", "19:15 _ = \"text\"u8u8u;")]
+	public async Task Unresolved_uses_are_found_directly_after_something_that_is_not_part_of_the_name(
+		string documentationId,
+		params string[] expected)
 	{
 		using LoadedSolution loaded = await LoadedSolution.LoadAsync(
 			FixtureSolutions.Incomplete,
@@ -367,11 +371,11 @@ public sealed class ReferenceTests : IClassFixture<ReferenceTests.LoadedReferenc
 
 		ReferencesResult result = await FindAsync(
 			loaded,
-			new SymbolIdentity(new ProjectIdentity("Broken/Broken.csproj", "net11.0"), "P:Broken.Gauge.Speed"),
+			new SymbolIdentity(new ProjectIdentity("Broken/Broken.csproj", "net11.0"), documentationId),
 			includeUnresolved: true);
 
 		Assert.Equal(
-			["13:8 _ = 2Speed;", "14:15 _ = \"text\"u8Speed;", "15:11 _ = \\u12Speed;"],
+			expected,
 			Assert.Single(result.Unresolved!).Uses.Select(static use => $"{use.Line}:{use.Column} {use.Text}"));
 	}
 
