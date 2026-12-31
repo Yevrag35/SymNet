@@ -458,6 +458,22 @@ public static partial class SolutionQueries
 	}
 
 	/// <summary>
+	/// Gets the kind of a member in the form used in results.
+	/// </summary>
+	/// <param name="member">The member.</param>
+	/// <returns>The kind, such as <c>Method</c>, <c>Constructor</c>, or <c>Property</c>.</returns>
+	private static string GetKindName(ISymbol member)
+	{
+		return member switch
+		{
+			INamedTypeSymbol type => type.TypeKind.ToString(),
+			IMethodSymbol { MethodKind: MethodKind.Ordinary } => "Method",
+			IMethodSymbol method => method.MethodKind.ToString(),
+			_ => member.Kind.ToString(),
+		};
+	}
+
+	/// <summary>
 	/// Gets the places in source that declare a symbol.
 	/// </summary>
 	/// <param name="loaded">The solution that contains the symbol.</param>
@@ -668,16 +684,8 @@ public static partial class SolutionQueries
 	/// <returns>The summary.</returns>
 	private static MemberSummary Summarize(LoadedSolution loaded, ISymbol member, string? extensionBlock)
 	{
-		string kind = member switch
-		{
-			INamedTypeSymbol type => type.TypeKind.ToString(),
-			IMethodSymbol { MethodKind: MethodKind.Ordinary } => "Method",
-			IMethodSymbol method => method.MethodKind.ToString(),
-			_ => member.Kind.ToString(),
-		};
-
 		return new MemberSummary(
-			kind,
+			GetKindName(member),
 			member.ToDisplayString(s_memberFormat),
 			member.GetDocumentationCommentId(),
 			extensionBlock,

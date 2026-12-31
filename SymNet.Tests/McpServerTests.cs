@@ -117,6 +117,71 @@ public sealed class McpServerTests : IClassFixture<McpServerTests.ConnectedClien
 	}
 
 	[Fact]
+	public async Task Client_can_find_a_member_by_name_and_pass_its_id_on_unchanged()
+	{
+		using JsonDocument members = await this.CallAsync("find_members", new() { ["name"] = "Level", ["kind"] = "Property" });
+		JsonElement member = Assert.Single(members.RootElement.GetProperty("members").EnumerateArray());
+
+		using JsonDocument references = await this.CallAsync(
+			"find_references",
+			new() { ["symbolId"] = member.GetProperty("id") });
+
+		Assert.Equal(member.GetProperty("id").GetRawText(), references.RootElement.GetProperty("symbol").GetRawText());
+		Assert.Equal(1, references.RootElement.GetProperty("totalReferences").GetInt32());
+	}
+
+	[Fact]
+	public async Task Client_can_tell_members_of_file_local_types_apart()
+	{
+		using JsonDocument members = await this.CallAsync("find_members", new() { ["name"] = "FromB" });
+		JsonElement member = Assert.Single(members.RootElement.GetProperty("members").EnumerateArray());
+
+		Assert.Equal("Rendering/FileLocalB.cs", member.GetProperty("id").GetProperty("sourceFile").GetString());
+	}
+
+	[Fact]
+	public async Task Client_sees_how_many_members_the_limit_left_out()
+	{
+		using JsonDocument result = await this.CallAsync("find_members", new() { ["name"] = "Describe", ["maxResults"] = 2 });
+
+		Assert.Equal(8, result.RootElement.GetProperty("totalMatches").GetInt32());
+		Assert.Equal(8, result.RootElement.GetProperty("totalExactMatches").GetInt32());
+		Assert.Equal(2, result.RootElement.GetProperty("members").GetArrayLength());
+	}
+
+	[Fact]
+	public async Task Client_sees_the_kinds_that_a_search_for_members_accepts()
+	{
+		IList<McpClientTool> tools = await _client.ListToolsAsync(
+			cancellationToken: TestContext.Current.CancellationToken);
+		JsonElement schema = tools.Single(static tool => tool.Name == "find_members").JsonSchema;
+
+		Assert.Equal(
+			["Constructor", "Event", "Field", "Method", "Operator", "Property"],
+			schema.GetProperty("properties").GetProperty("kind").GetProperty("enum").EnumerateArray()
+				.Where(static kind => kind.ValueKind == JsonValueKind.String)
+				.Select(static kind => kind.GetString()));
+		Assert.Equal(["name"], schema.GetProperty("required").EnumerateArray().Select(static name => name.GetString()));
+		Assert.Contains("find_members when you know the name of a member but not its type", _client.ServerInstructions);
+	}
+
+	[Fact]
+	public async Task Members_leave_out_what_does_not_apply()
+	{
+		using JsonDocument result = await this.CallAsync("find_members", new() { ["name"] = "_limit" });
+
+		// An agent pays for every character, so this fails when an answer gets longer without a decision to do that.
+		Assert.Equal(
+			"""
+			{"totalMatches":1,"totalExactMatches":1,"members":[{"id":{"project":{"path":"Rendering/Rendering.csproj",
+			"targetFramework":"net11.0"},"documentationId":"F:Rendering.Gauge._limit"},"containingType":"Rendering.Gauge",
+			"kind":"Field","signature":"private readonly double _limit",
+			"locations":[{"file":"Rendering/Gauge-Implementation.cs","line":5,"isSourceGenerated":false}]}],"loadProblemCount":0}
+			""".ReplaceLineEndings(""),
+			result.RootElement.GetRawText());
+	}
+
+	[Fact]
 	public async Task References_say_everything_once_and_leave_out_what_does_not_apply()
 	{
 		using JsonDocument types = await this.CallAsync("find_types", new() { ["name"] = "Gauge" });
@@ -178,6 +243,7 @@ public sealed class McpServerTests : IClassFixture<McpServerTests.ConnectedClien
 		Assert.Equal(
 			[
 				("find_implementations", true),
+				("find_members", true),
 				("find_references", true),
 				("find_types", true),
 				("get_type_members", true),

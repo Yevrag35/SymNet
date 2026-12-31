@@ -22,12 +22,13 @@ public sealed class SolutionTools
 	/// </summary>
 	public const string ServerInstructions = """
 		SymNet answers questions about one .NET solution from the C# compiler's own view of the code. Prefer it to text
-		search for finding types, members, interface implementations, and references. Start with find_types, then pass the
-		id of a result to the other tools. Results describe the source as it was when the solution was last loaded, so call
-		reload_solution after files change. A location whose isSourceGenerated is true was written by a source generator:
-		its file usually isn't on disk, so don't try to open or edit it. When loadProblemCount isn't zero, results can be
-		incomplete, and list_projects says why. Zero means that no problem was detected while loading.
-		It doesn't mean that the solution compiles, so build it to find that out.
+		search for finding types, members, interface implementations, and references. Start with find_types, or with
+		find_members when you know the name of a member but not its type, then pass the id of a result to the other tools.
+		Results describe the source as it was when the solution was last loaded, so call reload_solution after files change.
+		A location whose isSourceGenerated is true was written by a source generator: its file usually isn't on disk, so
+		don't try to open or edit it. When loadProblemCount isn't zero, results can be incomplete, and list_projects says why.
+		Zero means that no problem was detected while loading. It doesn't mean that the solution compiles, so build it to
+		find that out.
 		""";
 
 	private readonly SolutionHost _host;
@@ -78,6 +79,36 @@ public sealed class SolutionTools
 	}
 
 	/// <summary>
+	/// Finds members by name, whatever type declares them.
+	/// </summary>
+	/// <param name="name">The text that the member's name must contain.</param>
+	/// <param name="kind">The only kind of member to find, or <see langword="null"/> to find every kind.</param>
+	/// <param name="maxResults">The highest number of members to return.</param>
+	/// <param name="cancellationToken">The token that cancels the call.</param>
+	/// <returns>The matching members.</returns>
+	/// <exception cref="McpException">Thrown when the solution can't be loaded or an argument isn't valid.</exception>
+	[McpServerTool(Name = "find_members", ReadOnly = true, OpenWorld = false)]
+	[Description("""
+		Finds the members declared in the solution whose name contains the given text, ignoring case, when you don't know
+		which type declares them. Exact matches come first, and totalExactMatches says how many there are. Unrelated types
+		can declare the same name, and a type can have several overloads, so choose by containingType and signature. Each
+		result has an id that find_references accepts unchanged. A member in a project that targets several frameworks
+		appears once for each. Constructors have the name of their type. Indexers are found as this or Item, and operators
+		by symbol or metadata name, such as + or op_Addition. Inherited members, members that the compiler adds, and members
+		of NuGet packages and the .NET libraries aren't included. For nested types, use find_types.
+		""")]
+	public Task<MemberSearchResult> FindMembersAsync(
+		[Description("All or part of the member's simple name, without its type, interface, parameters, or type parameters.")] string name,
+		CancellationToken cancellationToken,
+		[Description("The only kind of member to find. Method includes explicit interface implementations and finalizers, Property includes indexers, Operator includes conversions, and Field includes constants and enum members.")] MemberKind? kind = null,
+		[Description("The highest number of members to return. Compare totalMatches to see whether any were left out.")] int maxResults = 50)
+	{
+		return this.QueryAsync(
+			loaded => SolutionQueries.FindMembersAsync(loaded, name, kind, maxResults, cancellationToken),
+			cancellationToken);
+	}
+
+	/// <summary>
 	/// Finds the places that refer to a type or a member.
 	/// </summary>
 	/// <param name="symbolId">The identity of the type or the member.</param>
@@ -110,7 +141,7 @@ public sealed class SolutionTools
 		found.
 		""")]
 	public Task<ReferencesResult> FindReferencesAsync(
-		[Description("The id object of a type, copied unchanged from another result. For a member, replace the documentationId in the id object of its type with that of the member.")] SymbolIdentity symbolId,
+		[Description("The id object of a type or a member, copied unchanged from another result. For a member from get_type_members, replace the documentationId in the id object of its type with that of the member.")] SymbolIdentity symbolId,
 		CancellationToken cancellationToken,
 		[Description("The highest number of references, and of unresolved uses, to return. Compare the totals to see whether any were left out.")] int maxResults = 50,
 		[Description("Whether to also look for uses of the name that the compiler can't resolve. This takes longer.")] bool includeUnresolved = false)
