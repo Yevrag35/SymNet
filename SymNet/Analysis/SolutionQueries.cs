@@ -159,124 +159,50 @@ public static partial class SolutionQueries
 	}
 
 	/// <summary>
-	/// Finds the classes and structs that implement an interface.
+	/// Finds the classes and structs that implement an interface, or the classes that derive from a class.
 	/// </summary>
 	/// <remarks>
+	/// <para>
 	/// The search covers only the compilation that the identity names and the projects that reference it. Another target
-	/// framework of the same project has its own interface, with an identity and implementations of its own.
+	/// framework of the same project has its own interface or class, with an identity and implementations of its own.
+	/// </para>
+	/// <para>
+	/// A generic type stands for all of its constructed forms. The classes that derive from <c>Base&lt;int&gt;</c> and those
+	/// that derive from <c>Base&lt;string&gt;</c> are all found by the identity of <c>Base&lt;T&gt;</c>.
+	/// </para>
 	/// </remarks>
 	/// <param name="loaded">The solution to search.</param>
-	/// <param name="interfaceId">The interface's identity.</param>
+	/// <param name="typeId">The identity of the interface or the class.</param>
 	/// <param name="cancellationToken">The token that cancels the search.</param>
-	/// <returns>The interface and the types that implement it, with how each type gets the interface.</returns>
+	/// <returns>
+	/// The interface or the class, and the types that implement it or derive from it, with how each of them does. There are
+	/// none for a sealed class.
+	/// </returns>
 	/// <exception cref="AnalysisException">
-	/// Thrown when <paramref name="interfaceId"/> doesn't identify exactly one type, or identifies a type that isn't an
-	/// interface.
+	/// Thrown when <paramref name="typeId"/> doesn't identify exactly one type, or identifies a type that is neither an
+	/// interface nor a class.
 	/// </exception>
 	public static async Task<ImplementationsResult> FindImplementationsAsync(
 		LoadedSolution loaded,
-		SymbolIdentity interfaceId,
+		SymbolIdentity typeId,
 		CancellationToken cancellationToken)
 	{
-		(Project project, INamedTypeSymbol type) = await ResolveTypeAsync(loaded, interfaceId, cancellationToken).ConfigureAwait(false);
-		if (type.TypeKind != TypeKind.Interface)
+		(Project project, INamedTypeSymbol type) = await ResolveTypeAsync(loaded, typeId, cancellationToken).ConfigureAwait(false);
+		if (type.TypeKind is not (TypeKind.Class or TypeKind.Interface))
 		{
 			throw new AnalysisException(
-				$"'{type.ToDisplayString(s_typeFormat)}' isn't an interface. Its kind is {type.TypeKind}.");
+				$"'{type.ToDisplayString(s_typeFormat)}' is neither an interface nor a class, so no other type can implement it or "
+					+ $"derive from it. Its kind is {type.TypeKind}.");
 		}
 
-		IEnumerable<INamedTypeSymbol> implementations = await SymbolFinder.FindImplementationsAsync(
-			type,
-			loaded.Solution,
-			transitive: true,
-			cancellationToken: cancellationToken).ConfigureAwait(false);
-
-		TypeSummary interfaceSummary = Summarize(loaded, loaded.GetIdentity(project), type, type.ToDisplayString(s_typeFormat));
-		List<ImplementationSummary> summaries = [];
-		foreach (INamedTypeSymbol implementation in implementations)
-		{
-			if (TrySummarize(loaded, implementation, cancellationToken) is not TypeSummary summary)
-			{
-				continue;
-			}
-
-			bool isDirect = false;
-			List<TypeSummary>? inheritedFrom = null;
-			if (implementation.BaseType is INamedTypeSymbol baseClass)
-			{
-				AddIfInherited(ref inheritedFrom, baseClass);
-			}
-
-			int firstInterface = inheritedFrom?.Count ?? 0;
-			ImmutableArray<INamedTypeSymbol> interfaces = implementation.Interfaces;
-			for (int i = 0; i < interfaces.Length; i++)
-			{
-				isDirect = isDirect || IsRequestedInterface(interfaces[i]);
-				if (!IsRepeated(interfaces, i))
-				{
-					AddIfInherited(ref inheritedFrom, interfaces[i]);
-				}
-			}
-
-			// Roslyn puts the parts of a type in generated files in a different order each time that a solution is loaded, and the
-			// interfaces that those parts add along with them.
-			inheritedFrom?.Sort(firstInterface, inheritedFrom.Count - firstInterface, s_typeOrder);
-
-			summaries.Add(new ImplementationSummary(summary, isDirect, (IReadOnlyList<TypeSummary>?)inheritedFrom ?? []));
-		}
+		TypeSummary requested = Summarize(loaded, loaded.GetIdentity(project), type, type.ToDisplayString(s_typeFormat));
+		List<ImplementationSummary> summaries = type.TypeKind == TypeKind.Class
+			? await FindDerivedClassesAsync(loaded, project, type, cancellationToken).ConfigureAwait(false)
+			: await FindImplementingTypesAsync(loaded, project, type, requested.Id, cancellationToken).ConfigureAwait(false);
 
 		summaries.Sort(static (x, y) => s_typeOrder.Compare(x.Type, y.Type));
 
-		return new ImplementationsResult(interfaceSummary, summaries, loaded.Problems.Count);
-
-		void AddIfInherited(ref List<TypeSummary>? inheritedFrom, INamedTypeSymbol baseType)
-		{
-			foreach (INamedTypeSymbol inherited in baseType.AllInterfaces)
-			{
-				if (IsRequestedInterface(inherited))
-				{
-					if (TrySummarize(loaded, baseType, cancellationToken) is TypeSummary summary)
-					{
-						(inheritedFrom ??= []).Add(summary);
-					}
-
-					return;
-				}
-			}
-		}
-
-		// A type can name a generic interface several times with different type arguments, but a summary only describes its
-		// definition. Comparing the definitions as symbols keeps interfaces of different projects or files apart.
-		static bool IsRepeated(ImmutableArray<INamedTypeSymbol> interfaces, int index)
-		{
-			INamedTypeSymbol candidate = interfaces[index];
-			if (candidate.IsGenericType)
-			{
-				for (int i = 0; i < index; i++)
-				{
-					if (SymbolEqualityComparer.Default.Equals(interfaces[i].OriginalDefinition, candidate.OriginalDefinition))
-					{
-						return true;
-					}
-				}
-			}
-
-			return false;
-		}
-
-		// When a project targets another framework than the project it references, Roslyn can give it symbols of its own for
-		// the types in that reference. Those are only equal by everything that identifies a type.
-		bool IsRequestedInterface(INamedTypeSymbol candidate)
-		{
-			INamedTypeSymbol definition = candidate.OriginalDefinition;
-
-			return SymbolEqualityComparer.Default.Equals(definition, type)
-				|| (definition.Name == type.Name
-					&& definition.Arity == type.Arity
-					&& definition.GetDocumentationCommentId() == interfaceSummary.Id.DocumentationId
-					&& loaded.Solution.GetProject(definition.ContainingAssembly, cancellationToken)?.Id == project.Id
-					&& GetFileLocalSource(loaded, definition) == interfaceSummary.Id.SourceFile);
-		}
+		return new ImplementationsResult(requested, summaries, loaded.Problems.Count);
 	}
 
 	/// <summary>
@@ -424,6 +350,113 @@ public static partial class SolutionQueries
 		}
 
 		return symbols;
+	}
+
+	/// <summary>
+	/// Finds the classes and structs that implement an interface.
+	/// </summary>
+	/// <param name="loaded">The solution to search.</param>
+	/// <param name="project">The project that declares the interface.</param>
+	/// <param name="type">The interface.</param>
+	/// <param name="id">The interface's identity.</param>
+	/// <param name="cancellationToken">The token that cancels the search.</param>
+	/// <returns>The types that implement the interface, in no particular order.</returns>
+	private static async Task<List<ImplementationSummary>> FindImplementingTypesAsync(
+		LoadedSolution loaded,
+		Project project,
+		INamedTypeSymbol type,
+		SymbolIdentity id,
+		CancellationToken cancellationToken)
+	{
+		IEnumerable<INamedTypeSymbol> implementations = await SymbolFinder.FindImplementationsAsync(
+			type,
+			loaded.Solution,
+			transitive: true,
+			cancellationToken: cancellationToken).ConfigureAwait(false);
+
+		List<ImplementationSummary> summaries = [];
+		foreach (INamedTypeSymbol implementation in implementations)
+		{
+			if (TrySummarize(loaded, implementation, cancellationToken) is not TypeSummary summary)
+			{
+				continue;
+			}
+
+			bool isDirect = false;
+			List<TypeSummary>? inheritedFrom = null;
+			if (implementation.BaseType is INamedTypeSymbol baseClass)
+			{
+				AddIfInherited(ref inheritedFrom, baseClass);
+			}
+
+			int firstInterface = inheritedFrom?.Count ?? 0;
+			ImmutableArray<INamedTypeSymbol> interfaces = implementation.Interfaces;
+			for (int i = 0; i < interfaces.Length; i++)
+			{
+				isDirect = isDirect || IsRequestedInterface(interfaces[i]);
+				if (!IsRepeated(interfaces, i))
+				{
+					AddIfInherited(ref inheritedFrom, interfaces[i]);
+				}
+			}
+
+			// Roslyn puts the parts of a type in generated files in a different order each time that a solution is loaded, and the
+			// interfaces that those parts add along with them.
+			inheritedFrom?.Sort(firstInterface, inheritedFrom.Count - firstInterface, s_typeOrder);
+
+			summaries.Add(new ImplementationSummary(summary, isDirect, (IReadOnlyList<TypeSummary>?)inheritedFrom ?? []));
+		}
+
+		return summaries;
+
+		void AddIfInherited(ref List<TypeSummary>? inheritedFrom, INamedTypeSymbol baseType)
+		{
+			foreach (INamedTypeSymbol inherited in baseType.AllInterfaces)
+			{
+				if (IsRequestedInterface(inherited))
+				{
+					if (TrySummarize(loaded, baseType, cancellationToken) is TypeSummary summary)
+					{
+						(inheritedFrom ??= []).Add(summary);
+					}
+
+					return;
+				}
+			}
+		}
+
+		// A type can name a generic interface several times with different type arguments, but a summary only describes its
+		// definition. Comparing the definitions as symbols keeps interfaces of different projects or files apart.
+		static bool IsRepeated(ImmutableArray<INamedTypeSymbol> interfaces, int index)
+		{
+			INamedTypeSymbol candidate = interfaces[index];
+			if (candidate.IsGenericType)
+			{
+				for (int i = 0; i < index; i++)
+				{
+					if (SymbolEqualityComparer.Default.Equals(interfaces[i].OriginalDefinition, candidate.OriginalDefinition))
+					{
+						return true;
+					}
+				}
+			}
+
+			return false;
+		}
+
+		// When a project targets another framework than the project it references, Roslyn can give it symbols of its own for
+		// the types in that reference. Those are only equal by everything that identifies a type.
+		bool IsRequestedInterface(INamedTypeSymbol candidate)
+		{
+			INamedTypeSymbol definition = candidate.OriginalDefinition;
+
+			return SymbolEqualityComparer.Default.Equals(definition, type)
+				|| (definition.Name == type.Name
+					&& definition.Arity == type.Arity
+					&& definition.GetDocumentationCommentId() == id.DocumentationId
+					&& loaded.Solution.GetProject(definition.ContainingAssembly, cancellationToken)?.Id == project.Id
+					&& GetFileLocalSource(loaded, definition) == id.SourceFile);
+		}
 	}
 
 	/// <summary>

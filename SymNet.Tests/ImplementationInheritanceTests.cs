@@ -6,19 +6,26 @@ namespace SymNet.Tests;
 /// Tests how implementations say where they get the interface, including across a project reference to an older framework
 /// and from source generators.
 /// </summary>
+[Collection<InheritanceCollection>]
 public sealed class ImplementationInheritanceTests
 {
 	private static readonly ProjectIdentity s_contracts = new("Contracts/Contracts.csproj", "net10.0");
 	private static readonly ProjectIdentity s_legacyContracts = new("LegacyContracts/LegacyContracts.csproj", "net10.0");
 	private static readonly ProjectIdentity s_models = new("Models/Models.csproj", "net11.0");
 
+	private readonly InheritanceCollection.LoadedSolutions _solutions;
+
 	private static CancellationToken CancellationToken => TestContext.Current.CancellationToken;
+
+	public ImplementationInheritanceTests(InheritanceCollection.LoadedSolutions solutions)
+	{
+		_solutions = solutions;
+	}
 
 	[Fact]
 	public async Task Implementations_say_whether_they_are_direct_and_where_else_they_come_from()
 	{
-		await FixtureSolutions.RestoreAsync(FixtureSolutions.Inheritance, CancellationToken);
-		using LoadedSolution loaded = await LoadedSolution.LoadAsync(FixtureSolutions.Inheritance, CancellationToken);
+		LoadedSolution loaded = _solutions.Inheritance;
 		Assert.Empty(loaded.Problems);
 
 		ImplementationsResult result = await SolutionQueries.FindImplementationsAsync(
@@ -67,8 +74,6 @@ public sealed class ImplementationInheritanceTests
 	[Fact]
 	public async Task Where_an_implementation_comes_from_is_in_the_same_order_after_every_load()
 	{
-		await FixtureSolutions.BuildAsync(FixtureSolutions.Generator, CancellationToken);
-
 		// The base class comes first, although its name doesn't.
 		string[] expected =
 		[
@@ -81,16 +86,15 @@ public sealed class ImplementationInheritanceTests
 			"Models.IVersioned",
 		];
 
-		string[] first = await LoadAndFindSourcesAsync();
-		string[] second = await LoadAndFindSourcesAsync();
+		string[] first = await FindSourcesAsync(_solutions.Generator);
+		string[] second = await FindSourcesAsync(_solutions.GeneratorAgain);
 
 		Assert.Equal(expected, first);
 		Assert.Equal(expected, second);
 		Assert.Equal(first, second);
 
-		static async Task<string[]> LoadAndFindSourcesAsync()
+		static async Task<string[]> FindSourcesAsync(LoadedSolution loaded)
 		{
-			using LoadedSolution loaded = await LoadedSolution.LoadAsync(FixtureSolutions.Generator, CancellationToken);
 			Assert.Empty(loaded.Problems);
 
 			ImplementationsResult result = await SolutionQueries.FindImplementationsAsync(

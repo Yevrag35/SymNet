@@ -1,6 +1,6 @@
 # SymNet
 
-SymNet (Symbol Network) is a local [MCP](https://modelcontextprotocol.io) server that answers questions about a .NET solution from the C# compiler's own view of the code. It lets an LLM agent find types, members, interface implementations, and references without reconstructing those relationships from source text.
+SymNet (Symbol Network) is a local [MCP](https://modelcontextprotocol.io) server that answers questions about a .NET solution from the C# compiler's own view of the code. It lets an LLM agent find types, members, interface implementations, derived classes, and references without reconstructing those relationships from source text.
 
 ## Requirements
 
@@ -37,6 +37,7 @@ To update SymNet, close the Claude Code sessions that use it, publish again, and
 - **A multi-targeted project appears once for each target framework.** Conditional compilation can give each one different types and members, so SymNet never merges them.
 - **A search for types matches part of a name.** The `find_types` tool returns every type whose name contains the text, exact matches first, and says how many are exact. It can also return only the exact ones, which keeps the answer short when the whole name is known.
 - **Members can be found without their type.** The `find_members` tool searches the names of all members that the solution declares, and can be limited to one kind, such as methods or properties. Unrelated types often use the same name, so it returns every match with its type and signature, exact matches first, and never chooses one. Constructors have the name of their type. Indexers are found as `this` or `Item`, and operators by their symbol or their name in metadata, such as `+` or `op_Addition`.
+- **Implementations include derived classes.** The `find_implementations` tool takes an interface or a class that the solution declares. For an interface, it returns the classes and structs that implement it. For a class, it returns the classes that derive from it at any depth. Each result says whether it names the requested type itself, and if not, which base class or interface brings it in. It doesn't return the whole chain in between, because each class in that chain is a result of its own.
 - **References are exact.** The `find_references` tool returns the uses of one type or member, and says what the code does at each one, such as a call, a read, or a write. The members that it implements or overrides, and those that implement or override it, are listed separately, because a call to one of those can reach it too. Code that doesn't compile can hide a use, so the tool can also look for names that the compiler couldn't resolve. It doesn't do that unless it is asked, because it takes longer.
 - **Some uses can't be found.** The compiler doesn't see a name in a string, in XAML, or in a configuration file, nor what reflection does at run time.
 - **No load problems doesn't mean no errors.** An empty `loadProblems` list means that SymNet didn't detect a problem while loading. It checks every declaration, but few method bodies, so build the solution to find out whether it compiles.

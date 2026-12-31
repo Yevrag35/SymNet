@@ -37,13 +37,77 @@ public sealed class McpServerTests : IClassFixture<McpServerTests.ConnectedClien
 				&& id.GetProperty("project").GetProperty("targetFramework").GetString() == "net10.0");
 
 		using JsonDocument members = await this.CallAsync("get_type_members", new() { ["typeId"] = id });
-		using JsonDocument implementations = await this.CallAsync("find_implementations", new() { ["interfaceId"] = id });
+		using JsonDocument implementations = await this.CallAsync("find_implementations", new() { ["typeId"] = id });
 
 		Assert.Equal(1, members.RootElement.GetProperty("members").GetArrayLength());
 		JsonElement implementation = Assert.Single(implementations.RootElement.GetProperty("implementations").EnumerateArray());
 		Assert.Equal("Shapes.Circle", implementation.GetProperty("type").GetProperty("name").GetString());
 		Assert.True(implementation.GetProperty("isDirect").GetBoolean());
 		Assert.Equal(0, implementation.GetProperty("inheritedFrom").GetArrayLength());
+	}
+
+	[Fact]
+	public async Task Client_can_find_derived_classes_and_pass_their_ids_on_unchanged()
+	{
+		using JsonDocument types = await this.CallAsync("find_types", new() { ["name"] = "Brush", ["exactOnly"] = true });
+		JsonElement id = Assert.Single(types.RootElement.GetProperty("types").EnumerateArray()).GetProperty("id");
+
+		using JsonDocument derived = await this.CallAsync("find_implementations", new() { ["typeId"] = id });
+
+		// An agent pays for every character, so this fails when an answer gets longer without a decision to do that.
+		Assert.Equal(
+			"""
+			{"type":{"id":{"project":{"path":"Rendering/Rendering.csproj","targetFramework":"net11.0"},
+			"documentationId":"T:Rendering.Brush"},"name":"Rendering.Brush","kind":"Class","accessibility":"Public",
+			"locations":[{"file":"Rendering/Brushes.cs","line":3}]},"implementations":[
+			{"type":{"id":{"project":{"path":"Rendering/Rendering.csproj","targetFramework":"net11.0"},
+			"documentationId":"T:Rendering.Crayon"},"name":"Rendering.Crayon","kind":"Class","accessibility":"Public",
+			"locations":[{"file":"Rendering/Brushes.cs","line":11}]},"isDirect":false,"inheritedFrom":[
+			{"id":{"project":{"path":"Rendering/Rendering.csproj","targetFramework":"net11.0"},
+			"documentationId":"T:Rendering.Pencil"},"name":"Rendering.Pencil","kind":"Class","accessibility":"Public",
+			"locations":[{"file":"Rendering/Brushes.cs","line":7}]}]},
+			{"type":{"id":{"project":{"path":"Rendering/Rendering.csproj","targetFramework":"net11.0"},
+			"documentationId":"T:Rendering.Pencil"},"name":"Rendering.Pencil","kind":"Class","accessibility":"Public",
+			"locations":[{"file":"Rendering/Brushes.cs","line":7}]},"isDirect":true,"inheritedFrom":[]}],"loadProblemCount":0}
+			""".ReplaceLineEndings(""),
+			derived.RootElement.GetRawText());
+
+		// The class that an indirect one comes through is where to continue, and other tools accept it too.
+		JsonElement parentId = derived.RootElement.GetProperty("implementations")[0].GetProperty("inheritedFrom")[0].GetProperty("id");
+		using JsonDocument children = await this.CallAsync("find_implementations", new() { ["typeId"] = parentId });
+		using JsonDocument members = await this.CallAsync("get_type_members", new() { ["typeId"] = parentId });
+		using JsonDocument references = await this.CallAsync("find_references", new() { ["symbolId"] = parentId });
+		JsonElement child = Assert.Single(children.RootElement.GetProperty("implementations").EnumerateArray());
+		Assert.Equal("Rendering.Crayon", child.GetProperty("type").GetProperty("name").GetString());
+		Assert.True(child.GetProperty("isDirect").GetBoolean());
+		Assert.Equal(parentId.GetRawText(), members.RootElement.GetProperty("type").GetProperty("id").GetRawText());
+		Assert.Equal(1, references.RootElement.GetProperty("totalReferences").GetInt32());
+	}
+
+	[Fact]
+	public async Task Client_sees_that_implementations_need_the_id_of_an_interface_or_a_class()
+	{
+		IList<McpClientTool> tools = await _client.ListToolsAsync(
+			cancellationToken: TestContext.Current.CancellationToken);
+		McpClientTool tool = tools.Single(static tool => tool.Name == "find_implementations");
+		JsonElement typeId = tool.JsonSchema.GetProperty("properties").GetProperty("typeId");
+		CallToolResult failed = await _client.CallToolAsync(
+			"find_implementations",
+			new Dictionary<string, object?>
+			{
+				["typeId"] = new SymbolIdentity(new ProjectIdentity("Rendering/Rendering.csproj", "net11.0"), "T:Rendering.Size"),
+			},
+			cancellationToken: TestContext.Current.CancellationToken);
+
+		Assert.Equal(["typeId"], tool.JsonSchema.GetProperty("required").EnumerateArray().Select(static name => name.GetString()));
+		Assert.Equal(["typeId"], tool.JsonSchema.GetProperty("properties").EnumerateObject().Select(static property => property.Name));
+		Assert.Contains("an interface or a class", typeId.GetProperty("description").GetString());
+		Assert.Contains("derive from a class", tool.Description);
+		Assert.Contains("derived classes", _client.ServerInstructions);
+		Assert.True(failed.IsError);
+		Assert.Contains(
+			"'Rendering.Size' is neither an interface nor a class",
+			Assert.IsType<TextContentBlock>(Assert.Single(failed.Content)).Text);
 	}
 
 	[Fact]

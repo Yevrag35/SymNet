@@ -167,47 +167,6 @@ public static partial class SolutionQueries
 	}
 
 	/// <summary>
-	/// Determines whether the code of one project can refer to what another project declares.
-	/// </summary>
-	/// <param name="loaded">The solution that contains the projects.</param>
-	/// <param name="project">The project with the code.</param>
-	/// <param name="owner">The project with the declarations.</param>
-	/// <param name="cancellationToken">The token that cancels the lookup.</param>
-	/// <returns>
-	/// <see langword="true"/> if both are the same project or the first is compiled against the second; otherwise,
-	/// <see langword="false"/>.
-	/// </returns>
-	private static async Task<bool> CanReferToAsync(
-		LoadedSolution loaded,
-		Project project,
-		Project owner,
-		CancellationToken cancellationToken)
-	{
-		if (project.Id == owner.Id)
-		{
-			return true;
-		}
-
-		Compilation? compilation = await project.GetCompilationAsync(cancellationToken).ConfigureAwait(false);
-		if (compilation is null)
-		{
-			return false;
-		}
-
-		foreach (IAssemblySymbol assembly in compilation.SourceModule.ReferencedAssemblySymbols)
-		{
-			// Names can repeat, so only Roslyn knows where an assembly comes from. The name saves asking about all of .NET.
-			if (assembly.Name == owner.AssemblyName
-				&& loaded.Solution.GetProject(assembly, cancellationToken)?.Id == owner.Id)
-			{
-				return true;
-			}
-		}
-
-		return false;
-	}
-
-	/// <summary>
 	/// Collects the references to a symbol from everything that Roslyn found.
 	/// </summary>
 	/// <remarks>
@@ -270,9 +229,9 @@ public static partial class SolutionQueries
 						// Roslyn treats the target frameworks of a project as one, so some projects have to be left out.
 						if (!projects.TryGetValue(current.Project.Id, out ProjectKey? key))
 						{
-							key = await CanReferToAsync(loaded, current.Project, owner, cancellationToken).ConfigureAwait(false)
-								? new ProjectKey(loaded.GetIdentity(current.Project))
-								: null;
+							key = await FindAssemblyAsync(loaded, current.Project, owner, cancellationToken).ConfigureAwait(false) is null
+								? null
+								: new ProjectKey(loaded.GetIdentity(current.Project));
 							projects.Add(current.Project.Id, key);
 						}
 
@@ -378,6 +337,42 @@ public static partial class SolutionQueries
 		}
 
 		return projects;
+	}
+
+	/// <summary>
+	/// Finds the assembly of one project in the compilation of another.
+	/// </summary>
+	/// <param name="loaded">The solution that contains the projects.</param>
+	/// <param name="project">The project whose code might refer to the assembly.</param>
+	/// <param name="owner">The project that the assembly is built from.</param>
+	/// <param name="cancellationToken">The token that cancels the lookup.</param>
+	/// <returns>
+	/// The assembly, as the code of <paramref name="project"/> sees it, or <see langword="null"/> if the project isn't
+	/// compiled against it. If both are the same project, it is that project's own assembly.
+	/// </returns>
+	private static async Task<IAssemblySymbol?> FindAssemblyAsync(
+		LoadedSolution loaded,
+		Project project,
+		Project owner,
+		CancellationToken cancellationToken)
+	{
+		Compilation? compilation = await project.GetCompilationAsync(cancellationToken).ConfigureAwait(false);
+		if (compilation is null || project.Id == owner.Id)
+		{
+			return compilation?.Assembly;
+		}
+
+		foreach (IAssemblySymbol assembly in compilation.SourceModule.ReferencedAssemblySymbols)
+		{
+			// Names can repeat, so only Roslyn knows where an assembly comes from. The name saves asking about all of .NET.
+			if (assembly.Name == owner.AssemblyName
+				&& loaded.Solution.GetProject(assembly, cancellationToken)?.Id == owner.Id)
+			{
+				return assembly;
+			}
+		}
+
+		return null;
 	}
 
 	/// <summary>

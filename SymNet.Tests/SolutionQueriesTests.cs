@@ -370,12 +370,24 @@ public sealed class SolutionQueriesTests
 	}
 
 	[Fact]
-	public async Task Implementations_reject_a_type_that_is_not_an_interface()
+	public async Task Implementations_reject_a_type_that_is_neither_an_interface_nor_a_class()
 	{
 		AnalysisException exception = await Assert.ThrowsAsync<AnalysisException>(() =>
-			this.FindImplementationsAsync(new SymbolIdentity(s_shapesNet11, "T:Shapes.Circle")));
+			this.FindImplementationsAsync(new SymbolIdentity(s_rendering, "T:Rendering.Size")));
 
-		Assert.Contains("isn't an interface", exception.Message);
+		Assert.Contains("'Rendering.Size' is neither an interface nor a class", exception.Message);
+	}
+
+	[Fact]
+	public async Task Derived_classes_stay_within_the_target_framework_of_the_class()
+	{
+		ImplementationsResult net10 = await this.FindImplementationsAsync(new SymbolIdentity(s_shapesNet10, "T:Shapes.Circle"));
+		ImplementationsResult net11 = await this.FindImplementationsAsync(new SymbolIdentity(s_shapesNet11, "T:Shapes.Circle"));
+		ImplementationsResult legacy = await this.FindImplementationsAsync(new SymbolIdentity(s_legacy, "T:Shapes.Circle"));
+
+		Assert.Empty(net10.Implementations);
+		Assert.Equal("Rendering.LabeledCircle", Assert.Single(net11.Implementations).Type.Name);
+		Assert.Empty(legacy.Implementations);
 	}
 
 	[Theory]

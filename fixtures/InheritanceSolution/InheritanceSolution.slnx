@@ -2,4 +2,5 @@
   <Project Path="Contracts/Contracts.csproj" />
   <Project Path="LegacyContracts/LegacyContracts.csproj" />
   <Project Path="Models/Models.csproj" />
+  <Project Path="Plugins/Plugins.csproj" />
 </Solution>

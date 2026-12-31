@@ -51,3 +51,8 @@ public class Warehouse : IRepository<int>, IRepository<string>
 public class Archive : Legacy::Contracts.IRepository<int>, IRepository<int>
 {
 }
+
+// Its base class is only visible through an extern alias.
+public class Idol : Legacy::Contracts.Relic
+{
+}

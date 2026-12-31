@@ -190,11 +190,19 @@ public sealed class LoadedSolutionTests
 			loaded,
 			new SymbolIdentity(project, "T:LostAnalyzer.IPart"),
 			TestContext.Current.CancellationToken);
+		ImplementationsResult derived = await SolutionQueries.FindImplementationsAsync(
+			loaded,
+			new SymbolIdentity(project, "T:LostAnalyzer.Widget"),
+			TestContext.Current.CancellationToken);
 
 		Assert.Equal(1, references.TotalReferences);
 		RelatedMembers related = Assert.Single(references.RelatedMembers!);
 		Assert.Equal(["M:LostAnalyzer.Widget.Attach(LostAnalyzer.IPart)"], related.DocumentationIds);
 		Assert.Equal("LostAnalyzer.Widget", Assert.Single(implementations.Implementations).Type.Name);
+
+		// None were found, but the count says that some can be missing.
+		Assert.Empty(derived.Implementations);
+		Assert.Equal(4, derived.LoadProblemCount);
 	}
 
 	[Fact]

@@ -22,8 +22,9 @@ public sealed class SolutionTools
 	/// </summary>
 	public const string ServerInstructions = """
 		SymNet answers questions about one .NET solution from the C# compiler's own view of the code. Prefer it to text
-		search for finding types, members, interface implementations, and references. Start with find_types, or with
-		find_members when you know the name of a member but not its type, then pass the id of a result to the other tools.
+		search for finding types, members, interface implementations, derived classes, and references. Start with
+		find_types, or with find_members when you know the name of a member but not its type, then pass the id of a result
+		to the other tools.
 		Results describe the source as it was when the solution was last loaded, so call reload_solution after files change.
 		A location whose isSourceGenerated is true was written by a source generator: its file usually isn't on disk, so
 		don't try to open or edit it. When loadProblemCount isn't zero, results can be incomplete, and list_projects says why.
@@ -53,28 +54,31 @@ public sealed class SolutionTools
 	}
 
 	/// <summary>
-	/// Finds the types that implement an interface.
+	/// Finds the types that implement an interface or derive from a class.
 	/// </summary>
-	/// <param name="interfaceId">The interface's identity.</param>
+	/// <param name="typeId">The identity of the interface or the class.</param>
 	/// <param name="cancellationToken">The token that cancels the call.</param>
-	/// <returns>The interface and the types that implement it, with how each type gets the interface.</returns>
+	/// <returns>
+	/// The interface or the class, and the types that implement it or derive from it, with how each of them does.
+	/// </returns>
 	/// <exception cref="McpException">
-	/// Thrown when the solution can't be loaded, or the identity isn't that of an interface.
+	/// Thrown when the solution can't be loaded, or the identity isn't that of an interface or a class in it.
 	/// </exception>
 	[McpServerTool(Name = "find_implementations", ReadOnly = true, OpenWorld = false)]
 	[Description("""
-		Finds the classes and structs that implement an interface declared in the solution, including those that get it
-		from a base class or a derived interface. For each one, isDirect says whether its own declaration names the
-		interface, and inheritedFrom lists the base class and interfaces in that declaration that also bring it in. The
-		search covers one target framework of the interface's project and the projects that reference it. For another
-		target framework, call this again with that framework's id.
+		Finds the classes and structs that implement an interface, or the classes that derive from a class, at any depth.
+		The solution has to declare the interface or class. For each result, isDirect says whether its own declaration
+		names the requested type, and inheritedFrom lists the base class and interfaces in that declaration that also
+		bring it in. A derived class that isn't direct has only its immediate base class there, which has a result of its
+		own. The search covers one target framework of the requested type's project and the projects that reference it.
+		For another target framework, call this again with that framework's id.
 		""")]
 	public Task<ImplementationsResult> FindImplementationsAsync(
-		[Description("The interface's id object, copied unchanged from a find_types result.")] SymbolIdentity interfaceId,
+		[Description("The id object of an interface or a class, copied unchanged from a find_types or find_implementations result.")] SymbolIdentity typeId,
 		CancellationToken cancellationToken)
 	{
 		return this.QueryAsync(
-			loaded => SolutionQueries.FindImplementationsAsync(loaded, interfaceId, cancellationToken),
+			loaded => SolutionQueries.FindImplementationsAsync(loaded, typeId, cancellationToken),
 			cancellationToken);
 	}
 
