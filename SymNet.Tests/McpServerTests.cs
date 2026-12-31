@@ -79,11 +79,14 @@ public sealed class McpServerTests : IClassFixture<McpServerTests.ConnectedClien
 		using JsonDocument types = await this.CallAsync("find_types", new() { ["name"] = "LabelParser" });
 		JsonElement type = Assert.Single(types.RootElement.GetProperty("types").EnumerateArray());
 
+		// A location only says this when it is true, as every other answer does.
 		Assert.Equal(
-			[false, true],
+			["none", "True"],
 			type.GetProperty("locations").EnumerateArray()
-				.Select(static location => location.GetProperty("isSourceGenerated").GetBoolean())
-				.Order());
+				.Select(static location => location.TryGetProperty("isSourceGenerated", out JsonElement value)
+					? value.GetBoolean().ToString()
+					: "none")
+				.OrderByDescending(static value => value, StringComparer.Ordinal));
 		Assert.Contains("isSourceGenerated", _client.ServerInstructions);
 	}
 
@@ -176,7 +179,7 @@ public sealed class McpServerTests : IClassFixture<McpServerTests.ConnectedClien
 			{"totalMatches":1,"totalExactMatches":1,"members":[{"id":{"project":{"path":"Rendering/Rendering.csproj",
 			"targetFramework":"net11.0"},"documentationId":"F:Rendering.Gauge._limit"},"containingType":"Rendering.Gauge",
 			"kind":"Field","signature":"private readonly double _limit",
-			"locations":[{"file":"Rendering/Gauge-Implementation.cs","line":5,"isSourceGenerated":false}]}],"loadProblemCount":0}
+			"locations":[{"file":"Rendering/Gauge-Implementation.cs","line":5}]}],"loadProblemCount":0}
 			""".ReplaceLineEndings(""),
 			result.RootElement.GetRawText());
 	}
