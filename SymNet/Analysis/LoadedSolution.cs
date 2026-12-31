@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Collections.Immutable;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.Diagnostics;
 using Microsoft.CodeAnalysis.MSBuild;
 
 namespace SymNet.Analysis;
@@ -148,11 +149,12 @@ public sealed class LoadedSolution : IDisposable
 		try
 		{
 			using MSBuildLog log = new();
-			Solution solution = await workspace.OpenSolutionAsync(
+			Solution opened = await workspace.OpenSolutionAsync(
 				fullPath,
 				log.Logger,
 				cancellationToken: cancellationToken).ConfigureAwait(false);
 			log.Read(cancellationToken);
+			Solution solution = RemoveMissingAnalyzers(opened);
 
 			// Roslyn calls every MSBuild warning a Failure, so the log has to tell those apart.
 			List<LoadProblem> problems = [.. workspace.Diagnostics
@@ -169,6 +171,7 @@ public sealed class LoadedSolution : IDisposable
 				: [.. solution.ProjectIds];
 
 			LoadedSolution loaded = new(workspace, solution, fullPath, loadedAt, problems, warnings);
+			loaded.AddMissingAnalyzerProblems(problems, opened);
 			await loaded.AddMissingSourceProblemsAsync(problems, internals, cancellationToken).ConfigureAwait(false);
 			await loaded.AddCompileProblemsAsync(problems, suspects, cancellationToken).ConfigureAwait(false);
 
@@ -282,6 +285,32 @@ public sealed class LoadedSolution : IDisposable
 	}
 
 	/// <summary>
+	/// Removes the analyzers that don't exist from every project of a solution.
+	/// </summary>
+	/// <remarks>
+	/// Roslyn only keeps them to report them. When a search looks for derived types in a project that has one, Roslyn throws
+	/// an exception. An analyzer that doesn't exist can't generate any source, so nothing else changes without it.
+	/// </remarks>
+	/// <param name="solution">The solution, as Roslyn loaded it.</param>
+	/// <returns>The solution without them, which is the same instance if every analyzer exists.</returns>
+	private static Solution RemoveMissingAnalyzers(Solution solution)
+	{
+		Solution result = solution;
+		foreach (Project project in solution.Projects)
+		{
+			foreach (AnalyzerReference analyzer in project.AnalyzerReferences)
+			{
+				if (analyzer is UnresolvedAnalyzerReference)
+				{
+					result = result.RemoveAnalyzerReference(project.Id, analyzer);
+				}
+			}
+		}
+
+		return result;
+	}
+
+	/// <summary>
 	/// Adds a problem for each project that has compile errors.
 	/// </summary>
 	/// <remarks>
@@ -320,6 +349,42 @@ public sealed class LoadedSolution : IDisposable
 					$"{this.GetIdentity(project)} has {errors.Length} compile error(s){(isSuspect ? "" : " in its declarations")}, "
 						+ $"so results that involve it can be incomplete. The first is {errors[0].Id}: {errors[0].GetMessage()} "
 						+ "If packages are missing, restore the solution and then reload it."));
+			}
+		}
+	}
+
+	/// <summary>
+	/// Adds a problem for each project that uses analyzers that don't exist.
+	/// </summary>
+	/// <remarks>
+	/// Source generators are analyzers too, and Roslyn can't tell which of the missing ones would generate source. The usual
+	/// reason is a project of the solution that contains the analyzer and isn't built yet.
+	/// </remarks>
+	/// <param name="problems">The list to add to.</param>
+	/// <param name="opened">The solution as Roslyn loaded it, which still has the missing analyzers.</param>
+	private void AddMissingAnalyzerProblems(List<LoadProblem> problems, Solution opened)
+	{
+		foreach (Project project in opened.Projects)
+		{
+			int count = 0;
+			string? first = null;
+			foreach (AnalyzerReference analyzer in project.AnalyzerReferences)
+			{
+				if (analyzer is UnresolvedAnalyzerReference { FullPath: string path })
+				{
+					// The project can list a path that is relative to its own folder.
+					count++;
+					first ??= this.GetRelativePath(Path.Combine(Path.GetDirectoryName(project.FilePath) ?? "", path));
+				}
+			}
+
+			if (count > 0)
+			{
+				problems.Add(new LoadProblem(
+					"MissingAnalyzer",
+					$"{this.GetIdentity(project)} uses {count} analyzer(s) that don't exist. If any of them is a source generator, the "
+						+ "source that it should generate is missing from results. If a project of the solution contains them, build "
+						+ $"the solution and then reload it. The first is '{first}'."));
 			}
 		}
 	}

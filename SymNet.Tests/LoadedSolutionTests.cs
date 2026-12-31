@@ -80,14 +80,19 @@ public sealed class LoadedSolutionTests
 		SolutionOverview overview = SolutionQueries.GetOverview(loaded);
 		TypeSearchResult types = await FindWidgetsAsync(loaded);
 
-		Assert.Equal(3, overview.LoadProblems.Count);
-		Assert.Equal(3, types.LoadProblemCount);
+		Assert.Equal(4, overview.LoadProblems.Count);
+		Assert.Equal(4, types.LoadProblemCount);
 
 		LoadProblem failure = Assert.Single(overview.LoadProblems, static problem => problem.Kind == "Failure");
 		Assert.Contains("Failing.csproj", failure.Message);
 		Assert.Contains("The source couldn't be generated.", failure.Message);
 
-		// Roslyn says nothing at all about source files that don't exist.
+		// Roslyn says nothing about analyzers that don't exist.
+		LoadProblem analyzers = Assert.Single(overview.LoadProblems, static problem => problem.Kind == "MissingAnalyzer");
+		Assert.Contains("LostAnalyzer/LostAnalyzer.csproj (net11.0) uses 2 analyzer(s)", analyzers.Message);
+		Assert.Contains("'LostAnalyzer/Lost.Generator.dll'", analyzers.Message);
+
+		// It says nothing about source files that don't exist either.
 		LoadProblem missing = Assert.Single(overview.LoadProblems, static problem => problem.Kind == "MissingSource");
 		Assert.Contains("LostSource/LostSource.csproj (net11.0) lists 2 source file(s)", missing.Message);
 		Assert.Contains("'LostSource/Missing.cs'", missing.Message);
@@ -158,10 +163,37 @@ public sealed class LoadedSolutionTests
 		Assert.Contains(cause, unverified.Message);
 
 		// Everything that doesn't need the lost part of Roslyn works as before.
-		Assert.Equal(["CompileErrors", "Failure", "UnverifiedSource"], loaded.Problems.Select(static problem => problem.Kind).Order());
+		Assert.Equal(["CompileErrors", "Failure", "MissingAnalyzer", "UnverifiedSource"], loaded.Problems.Select(static problem => problem.Kind).Order());
 		TypeSearchResult types = await FindWidgetsAsync(loaded);
 		Assert.NotEqual(0, types.TotalMatches);
-		Assert.Equal(3, types.LoadProblemCount);
+		Assert.Equal(4, types.LoadProblemCount);
+	}
+
+	[Fact]
+	public async Task Missing_analyzers_do_not_keep_searches_from_working()
+	{
+		await FixtureSolutions.RestoreAsync(FixtureSolutions.Warning, TestContext.Current.CancellationToken);
+		using LoadedSolution loaded = await LoadedSolution.LoadAsync(
+			FixtureSolutions.Warning,
+			TestContext.Current.CancellationToken);
+
+		// Roslyn only trips over a missing analyzer where it looks for derived types, which both of these need.
+		ProjectIdentity project = new("LostAnalyzer/LostAnalyzer.csproj", "net11.0");
+		ReferencesResult references = await SolutionQueries.FindReferencesAsync(
+			loaded,
+			new SymbolIdentity(project, "M:LostAnalyzer.IPart.Attach(LostAnalyzer.IPart)"),
+			maxResults: 50,
+			includeUnresolved: false,
+			TestContext.Current.CancellationToken);
+		ImplementationsResult implementations = await SolutionQueries.FindImplementationsAsync(
+			loaded,
+			new SymbolIdentity(project, "T:LostAnalyzer.IPart"),
+			TestContext.Current.CancellationToken);
+
+		Assert.Equal(1, references.TotalReferences);
+		RelatedMembers related = Assert.Single(references.RelatedMembers!);
+		Assert.Equal(["M:LostAnalyzer.Widget.Attach(LostAnalyzer.IPart)"], related.DocumentationIds);
+		Assert.Equal("LostAnalyzer.Widget", Assert.Single(implementations.Implementations).Type.Name);
 	}
 
 	[Fact]
