@@ -68,6 +68,20 @@ SymNet is built **performance-first and allocation-aware**.
 - Distinguish initialization costs from recurring query costs.
 - Consider serialized response size and token consumption when designing MCP results.
 
+## LINQ
+
+- Prefer explicit iteration over LINQ.
+- LINQ must provide a meaningful readability benefit without
+  introducing unnecessary allocations or computational overhead.
+- Do not use LINQ to disguise redundant enumeration, intermediate
+  materialization, or expensive transformations.
+- Avoid LINQ in performance-sensitive paths unless measurements
+  justify its use.
+- Consider the cost of operations performed inside selectors and
+  predicates, including allocations within third-party libraries.
+- Do not construct presentation objects solely to extract information
+  already available from their constituent parts.
+
 ## Testing
 
 - Test only against fixture solutions in this repository.

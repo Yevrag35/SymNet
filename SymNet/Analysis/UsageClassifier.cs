@@ -17,8 +17,10 @@ internal static class UsageClassifier
 	/// <param name="internals">The access to the internals of Roslyn.</param>
 	/// <param name="symbol">The type or the member that was searched for.</param>
 	/// <param name="reference">The reference that Roslyn found.</param>
-	/// <param name="root">The root of the source file that contains the reference.</param>
-	/// <param name="model">The semantic model of that file.</param>
+	/// <param name="node">
+	/// The syntax that the token at the reference belongs to, which can be inside a documentation comment.
+	/// </param>
+	/// <param name="model">The semantic model of the source file that contains the reference.</param>
 	/// <param name="limitations">The set to add a description to if there is no way to know the usage.</param>
 	/// <param name="cancellationToken">The token that cancels the lookup.</param>
 	/// <returns>The usage, or <see cref="ReferenceUsage.Unknown"/> if there is no way to know it.</returns>
@@ -26,13 +28,12 @@ internal static class UsageClassifier
 		RoslynInternals internals,
 		ISymbol symbol,
 		ReferenceLocation reference,
-		SyntaxNode root,
+		SyntaxNode? node,
 		SemanticModel model,
 		ISet<string> limitations,
 		CancellationToken cancellationToken)
 	{
 		// Roslyn also finds the documentation IDs in the strings of SuppressMessage attributes.
-		SyntaxNode? node = root.FindToken(reference.Location.SourceSpan.Start, findInsideTrivia: true).Parent;
 		if (node is not CSharpSyntaxNode or LiteralExpressionSyntax)
 		{
 			return ReferenceUsage.Other;

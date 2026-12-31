@@ -1,3 +1,5 @@
+using System.Collections.Concurrent;
+using System.Collections.Immutable;
 using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.MSBuild;
 
@@ -19,9 +21,11 @@ public sealed class LoadedSolution : IDisposable
 	private const string TARGET_FRAMEWORK_OPTION = "build_property.TargetFramework";
 
 	private readonly string _directory;
+	private readonly ConcurrentDictionary<ProjectId, ProjectIdentity> _identities = [];
 	private readonly Solution _solution;
 	private readonly MSBuildWorkspace _workspace;
 	private bool _disposed;
+	private ImmutableArray<Document> _documents;
 
 	/// <summary>
 	/// Gets the full path of the solution file.
@@ -218,14 +222,11 @@ public sealed class LoadedSolution : IDisposable
 	/// <returns>The project's identity.</returns>
 	public ProjectIdentity GetIdentity(Project project)
 	{
-		// The SDK passes the target framework to the compiler as an analyzer option. Project.Name also contains it,
-		// but only as display text, and only when the project targets more than one framework.
-		_ = project.AnalyzerOptions.AnalyzerConfigOptionsProvider.GlobalOptions
-			.TryGetValue(TARGET_FRAMEWORK_OPTION, out string? targetFramework);
-
-		return new ProjectIdentity(
-			this.GetRelativePath(project.FilePath ?? project.Name),
-			string.IsNullOrEmpty(targetFramework) ? null : targetFramework);
+		// The snapshot never changes, and every query needs the identities of most projects.
+		return _identities.GetOrAdd(
+			project.Id,
+			static (_, source) => source.Loaded.CreateIdentity(source.Project),
+			(Loaded: this, Project: project));
 	}
 
 	/// <summary>
@@ -241,6 +242,36 @@ public sealed class LoadedSolution : IDisposable
 		string relativePath = Path.IsPathFullyQualified(path) ? Path.GetRelativePath(_directory, path) : path;
 
 		return relativePath.Replace('\\', '/');
+	}
+
+	/// <summary>
+	/// Gets the C# documents of every project, including those that source generators created.
+	/// </summary>
+	/// <remarks>
+	/// This is safe to call from several threads at once. Only the first call takes time.
+	/// </remarks>
+	/// <param name="cancellationToken">The token that cancels running the source generators.</param>
+	/// <returns>The documents, with one entry for each project and target framework that contains a file.</returns>
+	/// <exception cref="ObjectDisposedException">Thrown when this instance has been disposed.</exception>
+	internal async ValueTask<ImmutableArray<Document>> GetDocumentsAsync(CancellationToken cancellationToken)
+	{
+		Solution solution = this.Solution;
+		if (_documents.IsDefault)
+		{
+			ImmutableArray<Document>.Builder documents = ImmutableArray.CreateBuilder<Document>();
+			foreach (Project project in solution.Projects)
+			{
+				if (project.Language == LanguageNames.CSharp)
+				{
+					documents.AddRange(project.Documents);
+					documents.AddRange(await project.GetSourceGeneratedDocumentsAsync(cancellationToken).ConfigureAwait(false));
+				}
+			}
+
+			_ = ImmutableInterlocked.InterlockedInitialize(ref _documents, documents.ToImmutable());
+		}
+
+		return _documents;
 	}
 
 	/// <summary>
@@ -371,5 +402,22 @@ public sealed class LoadedSolution : IDisposable
 					+ "be read looks empty, and nothing else reports that whatever it should declare or use is missing from results. "
 					+ $"{affected} Reloading doesn't bring the check back, only a new version of SymNet can. {exception.Message}"));
 		}
+	}
+
+	/// <summary>
+	/// Creates the identity of a project in this solution.
+	/// </summary>
+	/// <param name="project">The Roslyn project.</param>
+	/// <returns>The project's identity.</returns>
+	private ProjectIdentity CreateIdentity(Project project)
+	{
+		// The SDK passes the target framework to the compiler as an analyzer option. Project.Name also contains it,
+		// but only as display text, and only when the project targets more than one framework.
+		_ = project.AnalyzerOptions.AnalyzerConfigOptionsProvider.GlobalOptions
+			.TryGetValue(TARGET_FRAMEWORK_OPTION, out string? targetFramework);
+
+		return new ProjectIdentity(
+			this.GetRelativePath(project.FilePath ?? project.Name),
+			string.IsNullOrEmpty(targetFramework) ? null : targetFramework);
 	}
 }

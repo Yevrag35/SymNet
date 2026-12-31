@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<TargetFramework>net11.0</TargetFramework>
+		<EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+	</PropertyGroup>
+
+	<!--
+		Lists a source file twice. The compiler only reads it once, but Roslyn's workspace makes two documents for it, with
+		the same path.
+	-->
+	<ItemGroup>
+		<Compile Include="*.cs" />
+		<Compile Include="Uses.cs" />
+	</ItemGroup>
+
+</Project>

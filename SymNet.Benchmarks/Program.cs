@@ -6,7 +6,7 @@ using SymNet.Mcp;
 namespace SymNet.Benchmarks;
 
 /// <summary>
-/// Measures how long reference searches take, how much memory they hold on to, and how long the answers are.
+/// Measures how long reference searches take, how much memory they allocate and hold on to, and how long the answers are.
 /// </summary>
 /// <remarks>
 /// Every run is a process of its own, because a search is faster when an earlier one already looked at the same code.
@@ -138,26 +138,29 @@ internal static class Program
 	/// <returns>The task that completes when the results have been written.</returns>
 	private static async Task RunSessionAsync(LoadedSolution loaded, bool includeUnresolved)
 	{
-		List<(double Milliseconds, ReferencesResult Result)> searches = [];
+		List<(double Milliseconds, double Kilobytes, ReferencesResult Result)> searches = [];
 		foreach (SymbolIdentity symbolId in await ChooseSymbolsAsync(loaded))
 		{
 			searches.Add(await SearchAsync(loaded, symbolId, includeUnresolved));
 		}
 
 		double[] later = [.. searches.Skip(1).Select(static search => search.Milliseconds).Order()];
+		double[] allocated = [.. searches.Select(static search => search.Kilobytes).Order()];
 		Console.WriteLine($"{searches.Count} searches found {searches.Sum(static search => search.Result.TotalReferences)} references.");
 		Console.WriteLine($"  First     {searches[0].Milliseconds,7:F0} ms");
 		Console.WriteLine($"  Median    {later[later.Length / 2],7:F0} ms");
 		Console.WriteLine($"  95%       {later[(int)(later.Length * 0.95)],7:F0} ms");
 		Console.WriteLine($"  Slowest   {later[^1],7:F0} ms");
 		Console.WriteLine($"  Total     {searches.Sum(static search => search.Milliseconds),7:F0} ms");
+		Console.WriteLine($"  Allocated {allocated.Sum() / 1024,7:F0} MB, median {allocated[allocated.Length / 2]:F0} KB, "
+			+ $"95% {allocated[(int)(allocated.Length * 0.95)]:F0} KB");
 		Console.WriteLine($"  Characters in an answer: {GetSizes(searches.Select(static search => search.Result))}");
 		Console.WriteLine($"  Most related members: {searches.Max(static search =>
 			search.Result.RelatedMembers?.Sum(static group => group.DocumentationIds.Count) ?? 0)}");
 		Console.WriteLine($"  Unresolved uses: {searches.Sum(static search => search.Result.TotalUnresolved ?? 0)}");
 		Console.WriteLine(GetMemory());
 		Console.WriteLine("Slowest searches:");
-		foreach ((double milliseconds, ReferencesResult result) in searches.OrderByDescending(static search => search.Milliseconds).Take(8))
+		foreach ((double milliseconds, _, ReferencesResult result) in searches.OrderByDescending(static search => search.Milliseconds).Take(8))
 		{
 			Console.WriteLine($"  {milliseconds,7:F0} ms {result.TotalReferences,6} references  {result.Symbol.DocumentationId}");
 		}
@@ -175,25 +178,27 @@ internal static class Program
 		foreach (string memberId in StressSolution.Searches)
 		{
 			SymbolIdentity id = new(library, memberId);
-			(double first, ReferencesResult result) = await SearchAsync(loaded, id, includeUnresolved);
-			(double again, _) = await SearchAsync(loaded, id, includeUnresolved);
+			(double first, double firstSize, ReferencesResult result) = await SearchAsync(loaded, id, includeUnresolved);
+			(double again, double againSize, _) = await SearchAsync(loaded, id, includeUnresolved);
 			Console.WriteLine(
-				$"  {first,7:F0} ms, again {again,6:F0} ms, {result.TotalReferences,6} references  {memberId,-26} {GetMemory()}");
+				$"  {first,7:F0} ms {firstSize / 1024,7:F1} MB, again {again,6:F0} ms {againSize / 1024,6:F1} MB, "
+					+ $"{result.TotalReferences,6} references  {memberId,-26} {GetMemory()}");
 		}
 	}
 
 	/// <summary>
-	/// Runs and times one search.
+	/// Runs one search, and measures its time and allocations.
 	/// </summary>
 	/// <param name="loaded">The solution to search.</param>
 	/// <param name="symbolId">The identity of the type or the member.</param>
 	/// <param name="includeUnresolved">Whether to include unresolved uses.</param>
-	/// <returns>The time that the search took, and its result.</returns>
-	private static async Task<(double Milliseconds, ReferencesResult Result)> SearchAsync(
+	/// <returns>The time that the search took, how much every thread allocated in that time, and its result.</returns>
+	private static async Task<(double Milliseconds, double Kilobytes, ReferencesResult Result)> SearchAsync(
 		LoadedSolution loaded,
 		SymbolIdentity symbolId,
 		bool includeUnresolved)
 	{
+		long allocated = GC.GetTotalAllocatedBytes(precise: true);
 		Stopwatch clock = Stopwatch.StartNew();
 		ReferencesResult result = await SolutionQueries.FindReferencesAsync(
 			loaded,
@@ -202,6 +207,8 @@ internal static class Program
 			includeUnresolved,
 			CancellationToken.None);
 
-		return (clock.Elapsed.TotalMilliseconds, result);
+		double milliseconds = clock.Elapsed.TotalMilliseconds;
+
+		return (milliseconds, (GC.GetTotalAllocatedBytes(precise: true) - allocated) / 1024.0, result);
 	}
 }

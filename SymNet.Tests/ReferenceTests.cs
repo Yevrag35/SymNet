@@ -1,5 +1,8 @@
+using System.Collections.Immutable;
 using System.Text.Json;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.FindSymbols;
+using Microsoft.CodeAnalysis.Text;
 using SymNet.Analysis;
 using SymNet.Mcp;
 
@@ -302,6 +305,39 @@ public sealed class ReferenceTests : IClassFixture<ReferenceTests.LoadedReferenc
 	}
 
 	[Fact]
+	public async Task Unresolved_uses_are_found_however_the_source_spells_the_name()
+	{
+		ReferencesResult result = await this.FindAsync("P:Library.Bell.Volume", includeUnresolved: true);
+
+		Assert.Equal(
+			[
+				"6:42 /// <summary>Is like <see cref=\"Missing.Volume\"/>, which is also <see cref=\"Missing.Vol&#117;me\"/>.</summary>",
+				"6:86 /// <summary>Is like <see cref=\"Missing.Volume\"/>, which is also <see cref=\"Missing.Vol&#117;me\"/>.</summary>",
+				"12:9 found.Volume = 1;",
+				"13:9 found.@Volume = 2;",
+				"14:9 found.Vol\\u0075me = 3;",
+				"15:9 found.\\U00000056ol\\u0075me = 4;",
+				"16:9 found.Vol\\u200Dume = 5;",
+			],
+			Assert.Single(result.Unresolved!).Uses.Select(static use => $"{use.Line}:{use.Column} {use.Text}"));
+	}
+
+	[Fact]
+	public async Task An_extension_block_has_no_unresolved_uses_because_it_has_no_name()
+	{
+		Project library = _loaded.Solution.Projects.Single(static project => project.Name == "Library");
+		Compilation? compilation = await library.GetCompilationAsync(TestContext.Current.CancellationToken);
+		INamedTypeSymbol block = compilation!.GetTypeByMetadataName("Library.BellExtensions")!
+			.GetTypeMembers()
+			.Single(static type => type.TypeKind == TypeKind.Extension);
+
+		ReferencesResult result = await this.FindAsync(block.GetDocumentationCommentId()!, includeUnresolved: true);
+
+		Assert.Equal(0, result.TotalUnresolved);
+		Assert.Empty(result.Unresolved!);
+	}
+
+	[Fact]
 	public async Task The_limit_applies_to_references_and_unresolved_uses_but_not_to_the_totals()
 	{
 		ReferencesResult result = await SolutionQueries.FindReferencesAsync(
@@ -315,6 +351,166 @@ public sealed class ReferenceTests : IClassFixture<ReferenceTests.LoadedReferenc
 		Assert.Equal(8, result.TotalReferences);
 		Assert.Single(Assert.Single(result.Unresolved!).Uses);
 		Assert.Equal(2, result.TotalUnresolved);
+	}
+
+	[Theory]
+	[InlineData("M:Library.Bell.Ring")]
+	[InlineData("F:App.Gadget.Count")]
+	public async Task The_order_in_which_Roslyn_finds_references_does_not_matter(string documentationId)
+	{
+		SymbolIdentity id = new(documentationId.StartsWith("M:Library", StringComparison.Ordinal) ? s_library : s_app, documentationId);
+		int total = (await FindAsync(_loaded, id)).TotalReferences;
+		Random random = new(Seed: 4242);
+		RoslynInternals internals = new()
+		{
+			MemberReferencesAccessor = async (member, solution, cancellationToken) =>
+			{
+				ImmutableArray<ReferencedSymbol> groups =
+					await RoslynInternals.Default.MemberReferencesAccessor(member, solution, cancellationToken);
+				foreach (ReferencedSymbol group in groups)
+				{
+					// The search made this array for its caller only, so nothing else sees the change.
+					random.Shuffle(ImmutableCollectionsMarshal.AsArray(group.Locations.ToImmutableArray())!);
+				}
+
+				// Everything is there twice, so half of it has to be left out again.
+				return [.. groups, .. groups];
+			},
+		};
+
+		Assert.True(total > 4, $"Only {total} references were found.");
+		foreach (int maxResults in Enumerable.Range(1, total + 1).Concat([(int.MaxValue / 2) + 1, int.MaxValue]))
+		{
+			ReferencesResult expected = await SolutionQueries.FindReferencesAsync(
+				_loaded,
+				id,
+				maxResults,
+				includeUnresolved: false,
+				TestContext.Current.CancellationToken);
+			ReferencesResult actual = await SolutionQueries.FindReferencesAsync(
+				_loaded,
+				internals,
+				id,
+				maxResults,
+				includeUnresolved: false,
+				TestContext.Current.CancellationToken);
+
+			Assert.Equal(total, actual.TotalReferences);
+			Assert.Equal(Math.Min(total, maxResults), GetReferences(actual).Count());
+			Assert.Equal(GetReferences(expected), GetReferences(actual));
+		}
+	}
+
+	[Theory]
+	[InlineData(1, true)]
+	[InlineData(2, true)]
+	[InlineData(3, true)]
+	[InlineData(1, false)]
+	[InlineData(2, false)]
+	[InlineData(3, false)]
+	public async Task A_certain_reference_is_kept_whether_it_is_found_long_after_or_before_an_uncertain_one(int maxResults, bool isLast)
+	{
+		// With a parameter, the method fits the call in Gaps.cs. That file itself doesn't change, so the place is the same.
+		Document alarms = _loaded.Solution.Projects.Single(static project => project.Name == "Library")
+			.Documents.Single(static document => document.Name == "Alarms.cs");
+		string text = (await alarms.GetTextAsync(TestContext.Current.CancellationToken)).ToString();
+		Project repaired = alarms.WithText(SourceText.From(text.Replace("void Ring()", "void Ring(string how = \"\")"))).Project;
+		Compilation? compilation = await repaired.GetCompilationAsync(TestContext.Current.CancellationToken);
+		ISymbol repairedMember = compilation!.GetTypeByMetadataName("Library.Bell")!.GetMembers("Ring").Single();
+		RoslynInternals internals = new()
+		{
+			MemberReferencesAccessor = async (member, solution, cancellationToken) =>
+			{
+				ReferencedSymbol group = await FindGroupAsync(member, solution, cancellationToken);
+				ReferenceLocation[] found = ImmutableCollectionsMarshal.AsArray(group.Locations.ToImmutableArray())!;
+				ReferenceLocation uncertain = found.Single(static location => location.Document.Name == "Gaps.cs");
+				ReferenceLocation certain = (await FindGroupAsync(repairedMember, repaired.Solution, cancellationToken)).Locations
+					.Single(static location => location.Document.Name == "Gaps.cs");
+				ReferenceLocation[] later = [.. found.Where(static location => location.Document.Project.Name == "Library")];
+
+				Assert.True(uncertain.IsCandidateLocation);
+				Assert.False(certain.IsCandidateLocation);
+				Assert.Same(uncertain.Location.SourceTree, certain.Location.SourceTree);
+				Assert.Equal(uncertain.Location.SourceSpan, certain.Location.SourceSpan);
+				Assert.Equal(3, later.Length);
+
+				// There are more of these than the search holds on to, so it has to choose between them before the last one.
+				ReferenceLocation[] order = isLast
+					? [uncertain, .. later, .. later, certain]
+					: [certain, .. later, .. later, uncertain];
+				order.CopyTo(found, 0);
+
+				return [group];
+			},
+		};
+
+		ReferencesResult result = await SolutionQueries.FindReferencesAsync(
+			_loaded,
+			internals,
+			new SymbolIdentity(s_library, "M:Library.Bell.Ring"),
+			maxResults,
+			includeUnresolved: false,
+			TestContext.Current.CancellationToken);
+
+		Assert.Equal(4, result.TotalReferences);
+		Assert.Equal(
+			new[] { "Gaps.cs:12", "Alarms.cs:37", "Alarms.cs:63" }.Take(maxResults),
+			Describe(result).Select(static reference => reference.Split(" in ")[0]));
+
+		static async Task<ReferencedSymbol> FindGroupAsync(ISymbol member, Solution solution, CancellationToken cancellationToken)
+		{
+			return (await RoslynInternals.Default.MemberReferencesAccessor(member, solution, cancellationToken))
+				.Single(group => SymbolEqualityComparer.Default.Equals(group.Definition, member));
+		}
+	}
+
+	[Fact]
+	public async Task References_in_a_file_that_a_project_lists_twice_are_found_in_both_documents()
+	{
+		await FixtureSolutions.RestoreAsync(FixtureSolutions.RepeatedSource, TestContext.Current.CancellationToken);
+		using LoadedSolution loaded = await LoadedSolution.LoadAsync(
+			FixtureSolutions.RepeatedSource,
+			TestContext.Current.CancellationToken);
+		SymbolIdentity id = new(new ProjectIdentity("Twice/Twice.csproj", "net11.0"), "F:Twice.Names.Text");
+		Random random = new(Seed: 4242);
+		RoslynInternals shuffled = new()
+		{
+			MemberReferencesAccessor = async (member, solution, cancellationToken) =>
+			{
+				ImmutableArray<ReferencedSymbol> groups =
+					await RoslynInternals.Default.MemberReferencesAccessor(member, solution, cancellationToken);
+				foreach (ReferencedSymbol group in groups)
+				{
+					random.Shuffle(ImmutableCollectionsMarshal.AsArray(group.Locations.ToImmutableArray())!);
+				}
+
+				// Repetitions within one document are left out, but not those between the two documents.
+				return [.. groups, .. groups];
+			},
+		};
+
+		Assert.Equal(2, loaded.Solution.Projects.Single().Documents.Count(static document => document.Name == "Uses.cs"));
+		foreach (RoslynInternals internals in new[] { RoslynInternals.Default, shuffled, shuffled, shuffled })
+		{
+			foreach (int maxResults in new[] { 1, 2, 3, 4, 5, int.MaxValue })
+			{
+				ReferencesResult result = await SolutionQueries.FindReferencesAsync(
+					loaded,
+					internals,
+					id,
+					maxResults,
+					includeUnresolved: false,
+					TestContext.Current.CancellationToken);
+
+				// The references are in order of position, not one document after the other, and the file is only there once.
+				FileReferences file = Assert.Single(Assert.Single(result.Projects).Files);
+				Assert.Equal("Twice/Uses.cs", file.File);
+				Assert.Equal(
+					new[] { (4, 15), (4, 15), (5, 32), (5, 32) }.Take(maxResults),
+					Assert.Single(file.Containers).References.Select(static reference => (reference.Line, reference.Column)));
+				Assert.Equal(4, result.TotalReferences);
+			}
+		}
 	}
 
 	[Fact]
