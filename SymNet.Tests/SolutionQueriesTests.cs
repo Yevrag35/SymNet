@@ -73,6 +73,31 @@ public sealed class SolutionQueriesTests
 	}
 
 	[Fact]
+	public async Task Everything_in_generated_files_comes_last_in_the_order_of_their_paths()
+	{
+		// Roslyn's own order of these files is a different one each time that the solution is loaded.
+		TypeMembersResult context = await this.GetMembersAsync(new SymbolIdentity(s_rendering, "T:Rendering.LabelContext"));
+
+		Assert.Equal("Rendering/LabelContext.cs", context.Type.Locations[0].File);
+		SourceLocation[] generated = [.. context.Type.Locations.Skip(1)];
+		Assert.All(generated, static location => Assert.True(location.IsSourceGenerated));
+		Assert.Contains(generated, static location => location.File.EndsWith("/RegexGenerator.g.cs"));
+		Assert.Contains(generated, static location => location.File.EndsWith("/LabelContext.Size.g.cs"));
+		Assert.Contains(generated, static location => location.File.EndsWith("/LabelContext.PropertyNames.g.cs"));
+		Assert.Equal(generated.OrderBy(static location => location.File, StringComparer.Ordinal), generated);
+
+		// A generator implements this one, but its declaration is in a file that isn't generated.
+		Assert.Equal("M:Rendering.LabelContext.LowerCase", context.Members[0].DocumentationId);
+		SourceLocation[] members = [.. context.Members.Skip(1).Select(static member => member.Locations[0])];
+		Assert.All(members, static location => Assert.True(location.IsSourceGenerated));
+		Assert.Equal(
+			members
+				.OrderBy(static location => location.File, StringComparer.Ordinal)
+				.ThenBy(static location => location.Line),
+			members);
+	}
+
+	[Fact]
 	public async Task Locations_of_a_partial_member_are_its_declaration_and_then_its_implementation()
 	{
 		TypeMembersResult gauge = await this.GetMembersAsync(new SymbolIdentity(s_rendering, "T:Rendering.Gauge"));
@@ -133,6 +158,7 @@ public sealed class SolutionQueriesTests
 				.OrderByDescending(type => type.Name.Split('.')[^1].Equals(name, StringComparison.OrdinalIgnoreCase))
 				.ThenBy(static type => type.Name, StringComparer.Ordinal)
 				.ThenBy(static type => type.Id.Project.ToString(), StringComparer.Ordinal)
+				.ThenBy(static type => type.Id.SourceFile, StringComparer.Ordinal)
 				.Select(static type => type.Id),
 			all.Types.Select(static type => type.Id));
 		for (int limit = 1; limit <= all.TotalMatches; limit++)

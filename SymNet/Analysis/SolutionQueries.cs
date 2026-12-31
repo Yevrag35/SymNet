@@ -97,7 +97,7 @@ public static partial class SolutionQueries
 					continue;
 				}
 
-				int index = total++;
+				total++;
 				bool isExact = type.Name.Equals(name, StringComparison.OrdinalIgnoreCase);
 				if (isFull && !isExact && first[last].IsExact)
 				{
@@ -105,7 +105,7 @@ public static partial class SolutionQueries
 				}
 
 				key ??= new ProjectKey(loaded.GetIdentity(project));
-				FoundType found = new(key, type, type.ToDisplayString(s_typeFormat), isExact, index);
+				FoundType found = new(key, type, type.ToDisplayString(s_typeFormat), isExact, GetFileLocalSource(loaded, type));
 				if (isFull && found.CompareTo(first[last]) > 0)
 				{
 					continue;
@@ -167,7 +167,7 @@ public static partial class SolutionQueries
 			cancellationToken: cancellationToken).ConfigureAwait(false);
 
 		TypeSummary interfaceSummary = Summarize(loaded, loaded.GetIdentity(project), type, type.ToDisplayString(s_typeFormat));
-		List<(ImplementationSummary Summary, int Index)> found = [];
+		List<ImplementationSummary> summaries = [];
 		foreach (INamedTypeSymbol implementation in implementations)
 		{
 			if (TrySummarize(loaded, implementation, cancellationToken) is not TypeSummary summary)
@@ -188,26 +188,20 @@ public static partial class SolutionQueries
 				AddIfInherited(ref inheritedFrom, declared);
 			}
 
-			found.Add((new ImplementationSummary(summary, isDirect, (IReadOnlyList<TypeSummary>?)inheritedFrom ?? []), found.Count));
+			summaries.Add(new ImplementationSummary(summary, isDirect, (IReadOnlyList<TypeSummary>?)inheritedFrom ?? []));
 		}
 
-		found.Sort(static (x, y) =>
+		summaries.Sort(static (x, y) =>
 		{
-			int result = string.CompareOrdinal(x.Summary.Type.Name, y.Summary.Type.Name);
+			int result = string.CompareOrdinal(x.Type.Name, y.Type.Name);
 			if (result == 0)
 			{
-				result = string.CompareOrdinal(x.Summary.Type.Id.Project.ToString(), y.Summary.Type.Id.Project.ToString());
+				result = string.CompareOrdinal(x.Type.Id.Project.ToString(), y.Type.Id.Project.ToString());
 			}
 
 			// File-local types in the same project can share a name.
-			return result != 0 ? result : x.Index.CompareTo(y.Index);
+			return result != 0 ? result : string.CompareOrdinal(x.Type.Id.SourceFile, y.Type.Id.SourceFile);
 		});
-
-		ImplementationSummary[] summaries = new ImplementationSummary[found.Count];
-		for (int i = 0; i < summaries.Length; i++)
-		{
-			summaries[i] = found[i].Summary;
-		}
 
 		return new ImplementationsResult(interfaceSummary, summaries, loaded.Problems.Count);
 
@@ -295,6 +289,13 @@ public static partial class SolutionQueries
 			}
 
 			members.Add(Summarize(loaded, member, blockText));
+		}
+
+		// Roslyn puts the members from generated files last, but the files are in a different order each time that a solution is
+		// loaded. Unlike List<T>.Sort, OrderBy keeps the order of the members within a file.
+		if (members is [.., { Locations: [{ IsSourceGenerated: true }, ..] }])
+		{
+			members = [.. members.OrderBy(static member => GetGeneratedFile(member.Locations[0]), StringComparer.Ordinal)];
 		}
 
 		return new TypeMembersResult(
@@ -414,13 +415,26 @@ public static partial class SolutionQueries
 	}
 
 	/// <summary>
+	/// Gets what decides the place of something in a generated file among everything else that the same type declares.
+	/// </summary>
+	/// <param name="location">The place that declares it.</param>
+	/// <returns>
+	/// The path of the file if a source generator created it; otherwise, <see langword="null"/>, which comes before every
+	/// path.
+	/// </returns>
+	private static string? GetGeneratedFile(SourceLocation location)
+	{
+		return location.IsSourceGenerated ? location.File : null;
+	}
+
+	/// <summary>
 	/// Gets the places in source that declare a symbol.
 	/// </summary>
 	/// <param name="loaded">The solution that contains the symbol.</param>
 	/// <param name="symbol">The symbol.</param>
 	/// <returns>
-	/// The locations, in the order that the compiler reports them. For a partial member, the part that declares it comes
-	/// before the part that implements it.
+	/// The locations, in the order that the compiler reports them, but with generated files last and ordered by their paths.
+	/// For a partial member, the part that declares it always comes before the part that implements it.
 	/// </returns>
 	private static SourceLocation[] GetLocations(LoadedSolution loaded, ISymbol symbol)
 	{
@@ -451,7 +465,15 @@ public static partial class SolutionQueries
 			}
 		}
 
-		return count == locations.Length ? locations : locations[..count];
+		if (count < locations.Length)
+		{
+			locations = locations[..count];
+		}
+
+		// Roslyn puts generated files last too, but in a different order each time that a solution is loaded.
+		return implementation is null && locations is [_, .., { IsSourceGenerated: true }]
+			? [.. locations.OrderBy(GetGeneratedFile, StringComparer.Ordinal)]
+			: locations;
 	}
 
 	/// <summary>
@@ -574,6 +596,8 @@ public static partial class SolutionQueries
 			}
 		}
 
+		files.Sort(StringComparer.Ordinal);
+
 		throw new AnalysisException(files.Count > 1
 			? $"The project '{id.Project}' declares {count} file-local {kind}s with the ID '{id.DocumentationId}'. "
 				+ $"Specify the source file, which is one of: {string.Join(", ", files)}."
@@ -681,7 +705,7 @@ public static partial class SolutionQueries
 	/// </summary>
 	private readonly struct FoundType : IComparable<FoundType>
 	{
-		private readonly int _index;
+		private readonly string? _sourceFile;
 
 		/// <summary>
 		/// Gets a value that indicates whether the search text is the type's whole name.
@@ -716,10 +740,10 @@ public static partial class SolutionQueries
 		/// <param name="type">The type.</param>
 		/// <param name="name">The type's name in the format of results.</param>
 		/// <param name="isExact">Whether the search text is the type's whole name.</param>
-		/// <param name="index">The number of types that Roslyn found before this one.</param>
-		public FoundType(ProjectKey project, INamedTypeSymbol type, string name, bool isExact, int index)
+		/// <param name="sourceFile">The source file that the type's identity needs, if any.</param>
+		public FoundType(ProjectKey project, INamedTypeSymbol type, string name, bool isExact, string? sourceFile)
 		{
-			_index = index;
+			_sourceFile = sourceFile;
 			this.IsExact = isExact;
 			this.Name = name;
 			this.Project = project;
@@ -745,7 +769,7 @@ public static partial class SolutionQueries
 			}
 
 			// File-local types in the same project can share a name.
-			return result != 0 ? result : _index.CompareTo(other._index);
+			return result != 0 ? result : string.CompareOrdinal(_sourceFile, other._sourceFile);
 		}
 	}
 }
