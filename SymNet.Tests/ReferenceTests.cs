@@ -65,6 +65,8 @@ public sealed class ReferenceTests : IClassFixture<ReferenceTests.LoadedReferenc
 				"Uses.cs:30 in M:App.Uses.Hide(Library.Bell,System.Object)",
 				"Uses.cs:32 in M:App.Uses.Hide(Library.Bell,System.Object)",
 				"Uses.cs:32 in M:App.Uses.Hide(Library.Bell,System.Object)",
+				"CharacterReferences.cs:10 in M:Broken.CharacterReferences.Check",
+				"Escapes.cs:8 in M:Broken.Escapes.Check(Library.Bell)",
 				"Gaps.cs:8 in M:Broken.Gaps.Check(Library.Bell)",
 				"Alarms.cs:15 in M:Library.Bell.#ctor(System.Int32)",
 				"Alarms.cs:32 in M:Library.Bell.op_Addition(Library.Bell,Library.Bell)",
@@ -83,7 +85,7 @@ public sealed class ReferenceTests : IClassFixture<ReferenceTests.LoadedReferenc
 	[InlineData("M:Library.Bell.Dispose", "Uses.cs:32 (implicit)")]
 	[InlineData("M:Library.Bell.op_Addition(Library.Bell,Library.Bell)", "Uses.cs:34")]
 	[InlineData("M:Library.Bell.ToString", "Uses.cs:38")]
-	[InlineData("P:Library.Bell.Volume", "Alarms.cs:17")]
+	[InlineData("P:Library.Bell.Volume", "CharacterReferences.cs:10", "Escapes.cs:19", "Alarms.cs:17")]
 	[InlineData("M:Library.IAlarm.Ring", "Uses.cs:16")]
 	[InlineData("M:Library.Siren.Ring", "Uses.cs:18")]
 	[InlineData("M:Library.Siren.ToString")]
@@ -319,6 +321,57 @@ public sealed class ReferenceTests : IClassFixture<ReferenceTests.LoadedReferenc
 				"15:9 found.\\U00000056ol\\u0075me = 4;",
 				"16:9 found.Vol\\u200Dume = 5;",
 			],
+			Assert.Single(result.Unresolved!, static file => file.File == "Broken/Spellings.cs").Uses
+				.Select(static use => $"{use.Line}:{use.Column} {use.Text}"));
+	}
+
+	[Theory]
+	[InlineData(
+		"Broken/CharacterReferences.cs",
+		"8:42 NotFound: /// <summary>Is like <see cref=\"Missing.Vol&#117;me\"/>.</summary>",
+		"9:47 NotFound: /// <remarks>Is also like <see cref=\"Missing.&#x56;olume\"/>.</remarks>")]
+	[InlineData(
+		"Broken/Escapes.cs",
+		"13:9 NotFound: found.Vol\\u0075me = 1;",
+		"14:9 NotFound: found.\\U00000056olume = 2;",
+		"18:8 Dynamic: late.Volum\\u0065 = 4;")]
+	[InlineData(
+		"Broken/Invisible.cs",
+		"10:9 NotFound: found.Vol\u200Dume = 1;",
+		"11:9 NotFound: found.Vol\\u200Dume = 2;")]
+	public async Task Unresolved_uses_are_found_in_a_file_that_never_contains_the_plain_name(string file, params string[] expected)
+	{
+		string source = await File.ReadAllTextAsync(
+			Path.Combine(Path.GetDirectoryName(FixtureSolutions.Reference)!, file),
+			TestContext.Current.CancellationToken);
+
+		// The plain name leads the search to the file, even if it is only in a comment, which would hide what this tests.
+		Assert.DoesNotContain("Volume", source, StringComparison.Ordinal);
+
+		ReferencesResult result = await this.FindAsync("P:Library.Bell.Volume", includeUnresolved: true);
+
+		Assert.Equal(
+			expected,
+			result.Unresolved!
+				.Where(unresolved => unresolved.File == file)
+				.SelectMany(static unresolved => unresolved.Uses)
+				.Select(static use => $"{use.Line}:{use.Column} {use.Reason}: {use.Text}"));
+	}
+
+	[Fact]
+	public async Task Unresolved_uses_are_found_directly_after_something_that_is_not_part_of_the_name()
+	{
+		using LoadedSolution loaded = await LoadedSolution.LoadAsync(
+			FixtureSolutions.Incomplete,
+			TestContext.Current.CancellationToken);
+
+		ReferencesResult result = await FindAsync(
+			loaded,
+			new SymbolIdentity(new ProjectIdentity("Broken/Broken.csproj", "net11.0"), "P:Broken.Gauge.Speed"),
+			includeUnresolved: true);
+
+		Assert.Equal(
+			["13:8 _ = 2Speed;", "14:15 _ = \"text\"u8Speed;", "15:11 _ = \\u12Speed;"],
 			Assert.Single(result.Unresolved!).Uses.Select(static use => $"{use.Line}:{use.Column} {use.Text}"));
 	}
 

@@ -25,7 +25,7 @@ public sealed class LoadedSolution : IDisposable
 	private readonly Solution _solution;
 	private readonly MSBuildWorkspace _workspace;
 	private bool _disposed;
-	private ImmutableArray<Document> _documents;
+	private ImmutableArray<SearchedDocument> _documents;
 
 	/// <summary>
 	/// Gets the full path of the solution file.
@@ -253,18 +253,25 @@ public sealed class LoadedSolution : IDisposable
 	/// <param name="cancellationToken">The token that cancels running the source generators.</param>
 	/// <returns>The documents, with one entry for each project and target framework that contains a file.</returns>
 	/// <exception cref="ObjectDisposedException">Thrown when this instance has been disposed.</exception>
-	internal async ValueTask<ImmutableArray<Document>> GetDocumentsAsync(CancellationToken cancellationToken)
+	internal async ValueTask<ImmutableArray<SearchedDocument>> GetDocumentsAsync(CancellationToken cancellationToken)
 	{
 		Solution solution = this.Solution;
 		if (_documents.IsDefault)
 		{
-			ImmutableArray<Document>.Builder documents = ImmutableArray.CreateBuilder<Document>();
+			ImmutableArray<SearchedDocument>.Builder documents = ImmutableArray.CreateBuilder<SearchedDocument>();
 			foreach (Project project in solution.Projects)
 			{
 				if (project.Language == LanguageNames.CSharp)
 				{
-					documents.AddRange(project.Documents);
-					documents.AddRange(await project.GetSourceGeneratedDocumentsAsync(cancellationToken).ConfigureAwait(false));
+					foreach (Document document in project.Documents)
+					{
+						documents.Add(new SearchedDocument(document));
+					}
+
+					foreach (Document document in await project.GetSourceGeneratedDocumentsAsync(cancellationToken).ConfigureAwait(false))
+					{
+						documents.Add(new SearchedDocument(document));
+					}
 				}
 			}
 

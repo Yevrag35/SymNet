@@ -43,18 +43,19 @@ public static partial class SolutionQueries
 	/// <summary>
 	/// Finds the places in a file where an identifier can have one of several names.
 	/// </summary>
+	/// <param name="source">The file, which remembers where names can be respelled.</param>
 	/// <param name="text">The text of the file.</param>
 	/// <param name="names">The names, of which the last one is part of each of the others.</param>
 	/// <returns>
 	/// The positions, in order, or <see langword="null"/> if there are none. Only the syntax at a position shows whether there
 	/// is an identifier, and what its name is.
 	/// </returns>
-	private static List<int>? FindCandidates(SourceText text, string[] names)
+	private static List<int>? FindCandidates(SearchedDocument source, SourceText text, string[] names)
 	{
 		string name = names[^1];
 		if (text.Length < LARGE_FILE_LENGTH)
 		{
-			return FindCandidates(text.ToString(), name);
+			return FindCandidates(source, text.ToString(), name);
 		}
 
 		// Roslyn keeps the text of a normal file in one string, but would have to create one for a file of this length.
@@ -63,7 +64,7 @@ public static partial class SolutionQueries
 		{
 			text.CopyTo(0, buffer, 0, text.Length);
 
-			return FindCandidates(buffer.AsSpan(0, text.Length), name);
+			return FindCandidates(source, buffer.AsSpan(0, text.Length), name);
 		}
 		finally
 		{
@@ -74,54 +75,59 @@ public static partial class SolutionQueries
 	/// <summary>
 	/// Finds the places in text where an identifier can have a specific name.
 	/// </summary>
+	/// <param name="source">The file that contains the text.</param>
 	/// <param name="text">The text.</param>
 	/// <param name="name">The name, or what all of the names have in common.</param>
 	/// <returns>The positions, in order, or <see langword="null"/> if there are none.</returns>
-	private static List<int>? FindCandidates(ReadOnlySpan<char> text, string name)
+	private static List<int>? FindCandidates(SearchedDocument source, ReadOnlySpan<char> text, string name)
 	{
+		List<int>? positions = null;
+		int run = 0;
 		int next = text.IndexOf(name, StringComparison.Ordinal);
-		if (next < 0)
-		{
-			return null;
-		}
-
-		List<int> positions = [];
 		for (int start = 0; next >= 0; next = text[start..].IndexOf(name, StringComparison.Ordinal))
 		{
 			int position = start + next;
-			if (position == 0 || !SyntaxFacts.IsIdentifierPartCharacter(text[position - 1]))
+			int first = position;
+			while (first > start && SyntaxFacts.IsIdentifierPartCharacter(text[first - 1]))
 			{
-				positions.Add(position);
+				first--;
+			}
+
+			// Without anything else since the previous match, both are in the same run of identifier characters.
+			if (first > start)
+			{
+				run = first;
+			}
+
+			// The run is one longer identifier, unless it starts with a number, an escape, or the suffix of a string. The
+			// name can directly follow those in code that doesn't compile.
+			if (run == position
+				|| !SyntaxFacts.IsIdentifierStartCharacter(text[run])
+				|| (run > 0 && text[run - 1] is '\\' or '"'))
+			{
+				(positions ??= []).Add(position);
 			}
 
 			start = position + name.Length;
 		}
 
-		// The same name can also be there in another spelling, which contains at least one of these characters.
-		int matches = positions.Count;
-		next = text.IndexOfAny(s_respellings);
-		for (int start = 0; next >= 0; next = text[start..].IndexOfAny(s_respellings))
+		// A file that never contains the name as it is can still contain another spelling of it. Where a longer name is only
+		// respelled in the rest of it, the search above already found the part that all of the names have in common.
+		int matches = positions?.Count ?? 0;
+		foreach (Respelling respelling in source.Respellings ??= FindRespellings(text))
 		{
-			int position = start + next;
-			start = position + 1;
-			char following = start < text.Length ? text[start] : '\0';
-			if (text[position] switch
+			if (respelling.Character is not char character || name.Contains(character))
 			{
-				'\\' => following is 'u' or 'U',
-				'&' => following == '#',
-				_ => true,
-			})
-			{
-				positions.Add(position);
+				(positions ??= []).Add(respelling.Position);
 			}
 		}
 
-		if (positions.Count > matches)
+		if (matches > 0 && positions!.Count > matches)
 		{
 			positions.Sort();
 		}
 
-		return positions.Count == 0 ? null : positions;
+		return positions;
 	}
 
 	/// <summary>
@@ -146,6 +152,29 @@ public static partial class SolutionQueries
 		}
 
 		return default;
+	}
+
+	/// <summary>
+	/// Finds the places that can make the text of an identifier differ from its name.
+	/// </summary>
+	/// <param name="text">The text of a file.</param>
+	/// <returns>The places, in order. Only the syntax shows whether there is an identifier.</returns>
+	private static Respelling[] FindRespellings(ReadOnlySpan<char> text)
+	{
+		List<Respelling>? respellings = null;
+		int next = text.IndexOfAny(s_respellings);
+		for (int start = 0; next >= 0; next = text[start..].IndexOfAny(s_respellings))
+		{
+			int position = start + next;
+			if (GetRespelling(text, position) is Respelling respelling)
+			{
+				(respellings ??= []).Add(respelling);
+			}
+
+			start = position + 1;
+		}
+
+		return respellings is null ? [] : [.. respellings];
 	}
 
 	/// <summary>
@@ -192,11 +221,12 @@ public static partial class SolutionQueries
 			return (0, []);
 		}
 
-		ImmutableArray<Document> documents = await loaded.GetDocumentsAsync(cancellationToken).ConfigureAwait(false);
-		ConcurrentBag<(Document Document, SourceText? Text, List<int>? Candidates)> matches = [];
+		ImmutableArray<SearchedDocument> documents = await loaded.GetDocumentsAsync(cancellationToken).ConfigureAwait(false);
+		ConcurrentBag<(SearchedDocument Source, SourceText? Text, List<int>? Candidates)> matches = [];
 		_ = Parallel.For(0, documents.Length, new ParallelOptions { CancellationToken = cancellationToken }, i =>
 		{
-			Document document = documents[i];
+			SearchedDocument source = documents[i];
+			Document document = source.Document;
 			if (document.Project.Id != owner.Id && document.Project.FilePath == owner.FilePath)
 			{
 				return;
@@ -205,11 +235,11 @@ public static partial class SolutionQueries
 			// Compiling the project already read the text. If Roslyn has let go of it since then, getting it takes a while.
 			if (!document.TryGetText(out SourceText? text))
 			{
-				matches.Add((document, null, null));
+				matches.Add((source, null, null));
 			}
-			else if (FindCandidates(text, names) is List<int> candidates)
+			else if (FindCandidates(source, text, names) is List<int> candidates)
 			{
-				matches.Add((document, text, candidates));
+				matches.Add((source, text, candidates));
 			}
 		});
 
@@ -217,9 +247,9 @@ public static partial class SolutionQueries
 		ConcurrentBag<UnresolvedPlace> found = [];
 		await Parallel.ForEachAsync(matches, cancellationToken, async (match, token) =>
 		{
-			Document document = match.Document;
+			Document document = match.Source.Document;
 			SourceText text = match.Text ?? await document.GetTextAsync(token).ConfigureAwait(false);
-			if ((match.Candidates ?? FindCandidates(text, names)) is not List<int> candidates
+			if ((match.Candidates ?? FindCandidates(match.Source, text, names)) is not List<int> candidates
 				|| await document.GetSyntaxRootAsync(token).ConfigureAwait(false) is not SyntaxNode root)
 			{
 				return;
@@ -300,6 +330,50 @@ public static partial class SolutionQueries
 		}
 
 		return places;
+	}
+
+	/// <summary>
+	/// Gets what a character that can be part of another spelling does to the name of an identifier.
+	/// </summary>
+	/// <param name="text">The text of a file.</param>
+	/// <param name="position">The position of the character.</param>
+	/// <returns>The place, or <see langword="null"/> if it can't be part of an identifier.</returns>
+	private static Respelling? GetRespelling(ReadOnlySpan<char> text, int position)
+	{
+		char following = position + 1 < text.Length ? text[position + 1] : '\0';
+		if (text[position] == '&')
+		{
+			return following == '#' ? new Respelling(position, null) : null;
+		}
+
+		if (text[position] != '\\')
+		{
+			return new Respelling(position, null);
+		}
+
+		if (following is not ('u' or 'U'))
+		{
+			return null;
+		}
+
+		// The compiler makes do with fewer digits. The start of \Users in a path has none, so it doesn't stand for anything.
+		ReadOnlySpan<char> digits = text[(position + 2)..];
+		int length = 0;
+		while (length < Math.Min(digits.Length, following == 'u' ? 4 : 8) && char.IsAsciiHexDigit(digits[length]))
+		{
+			length++;
+		}
+
+		if (!uint.TryParse(digits[..length], NumberStyles.AllowHexSpecifier, CultureInfo.InvariantCulture, out uint value)
+			|| value > char.MaxValue
+			|| !SyntaxFacts.IsIdentifierPartCharacter((char)value))
+		{
+			return null;
+		}
+
+		char character = (char)value;
+
+		return new Respelling(position, char.GetUnicodeCategory(character) == UnicodeCategory.Format ? null : character);
 	}
 
 	/// <summary>
