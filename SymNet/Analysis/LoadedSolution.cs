@@ -22,6 +22,7 @@ public sealed class LoadedSolution : IDisposable
 	private const string TARGET_FRAMEWORK_OPTION = "build_property.TargetFramework";
 
 	private readonly string _directory;
+	private readonly ConcurrentDictionary<SyntaxTree, (string Path, bool IsSourceGenerated)> _files = [];
 	private readonly ConcurrentDictionary<ProjectId, ProjectIdentity> _identities = [];
 	private readonly Solution _solution;
 	private readonly MSBuildWorkspace _workspace;
@@ -282,6 +283,24 @@ public sealed class LoadedSolution : IDisposable
 		}
 
 		return _documents;
+	}
+
+	/// <summary>
+	/// Gets what results say about the file of a syntax tree in this solution.
+	/// </summary>
+	/// <remarks>
+	/// This is safe to call from several threads at once. Later calls for the same tree return the same path instance.
+	/// </remarks>
+	/// <param name="tree">The syntax tree.</param>
+	/// <returns>The path in the form used in results, and whether a source generator created the file.</returns>
+	internal (string Path, bool IsSourceGenerated) GetFile(SyntaxTree tree)
+	{
+		// The path doesn't show whether the file exists. Roslyn puts source-generated files in the obj folder, where MSBuild
+		// also writes real ones.
+		return _files.GetOrAdd(
+			tree,
+			static (key, loaded) => (loaded.GetRelativePath(key.FilePath), loaded._solution.GetDocument(key) is SourceGeneratedDocument),
+			this);
 	}
 
 	/// <summary>

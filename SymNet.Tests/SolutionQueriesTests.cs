@@ -115,6 +115,39 @@ public sealed class SolutionQueriesTests
 		Assert.Equal(2, result.Types.Count);
 	}
 
+	[Theory]
+	[InlineData("e")]
+	[InlineData("circle")]
+	[InlineData("Helper")]
+	public async Task Find_types_returns_the_first_types_in_order_whatever_the_limit(string name)
+	{
+		TypeSearchResult all = await SolutionQueries.FindTypesAsync(
+			_loaded,
+			name,
+			int.MaxValue,
+			TestContext.Current.CancellationToken);
+
+		Assert.Equal(all.TotalMatches, all.Types.Count);
+		Assert.Equal(
+			all.Types
+				.OrderByDescending(type => type.Name.Split('.')[^1].Equals(name, StringComparison.OrdinalIgnoreCase))
+				.ThenBy(static type => type.Name, StringComparer.Ordinal)
+				.ThenBy(static type => type.Id.Project.ToString(), StringComparer.Ordinal)
+				.Select(static type => type.Id),
+			all.Types.Select(static type => type.Id));
+		for (int limit = 1; limit <= all.TotalMatches; limit++)
+		{
+			TypeSearchResult limited = await SolutionQueries.FindTypesAsync(
+				_loaded,
+				name,
+				limit,
+				TestContext.Current.CancellationToken);
+
+			Assert.Equal(all.TotalMatches, limited.TotalMatches);
+			Assert.Equivalent(all.Types.Take(limit), limited.Types, strict: true);
+		}
+	}
+
 	[Fact]
 	public async Task Every_type_found_resolves_back_to_itself()
 	{
@@ -199,16 +232,21 @@ public sealed class SolutionQueriesTests
 	}
 
 	[Fact]
-	public async Task Members_of_an_extension_block_name_the_block()
+	public async Task Members_of_an_extension_block_name_their_own_block()
 	{
 		TypeMembersResult extensions = await this.GetMembersAsync(
 			new SymbolIdentity(s_rendering, "T:Rendering.ShapeExtensions"));
 
 		Assert.Equal(
-			["public bool IsEmpty { get; }", "public double Scale(double factor)"],
-			extensions.Members.Select(static member => member.Signature));
-		Assert.All(extensions.Members, static member =>
-			Assert.Equal("Rendering.ShapeExtensions.extension(Shapes.IShape)", member.ExtensionBlock));
+			[
+				("public bool HasArea { get; }", "Rendering.ShapeExtensions.extension(Rendering.Canvas)"),
+				("public bool IsEmpty { get; }", "Rendering.ShapeExtensions.extension(Shapes.IShape)"),
+				("public double Scale(double factor)", "Rendering.ShapeExtensions.extension(Shapes.IShape)"),
+				("public static double Half(double area)", null),
+			],
+			extensions.Members
+				.Select(static member => (member.Signature, member.ExtensionBlock))
+				.OrderBy(static member => member.Signature, StringComparer.Ordinal));
 	}
 
 	[Fact]

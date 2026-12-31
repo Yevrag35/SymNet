@@ -48,6 +48,58 @@ public sealed class ReferenceTests : IClassFixture<ReferenceTests.LoadedReferenc
 	}
 
 	[Fact]
+	public async Task Every_member_found_resolves_back_to_itself()
+	{
+		HashSet<string> kinds = [];
+		foreach (LoadedSolution loaded in new[] { _loaded, _sample })
+		{
+			// These find every type whose name has a vowel, which is enough to cover each kind of member.
+			HashSet<SymbolIdentity> types = [];
+			foreach (string letter in new[] { "a", "e", "i", "o", "u" })
+			{
+				TypeSearchResult found = await SolutionQueries.FindTypesAsync(
+					loaded,
+					letter,
+					int.MaxValue,
+					TestContext.Current.CancellationToken);
+				types.UnionWith(found.Types.Select(static type => type.Id));
+			}
+
+			foreach (SymbolIdentity type in types)
+			{
+				TypeMembersResult members = await SolutionQueries.GetTypeMembersAsync(
+					loaded,
+					type,
+					TestContext.Current.CancellationToken);
+				foreach (MemberSummary member in members.Members)
+				{
+					SymbolIdentity id = type with { DocumentationId = member.DocumentationId! };
+					ReferencesResult references = await SolutionQueries.FindReferencesAsync(
+						loaded,
+						id,
+						maxResults: 1,
+						includeUnresolved: false,
+						TestContext.Current.CancellationToken);
+
+					Assert.Equal(id, references.Symbol);
+					_ = kinds.Add(member.Kind);
+				}
+			}
+		}
+
+		// The IDs of these members differ the most from their names. The method that contains top-level statements does too,
+		// but it has the same kind as any other method.
+		Assert.Superset(
+			new HashSet<string>(["Constructor", "Conversion", "ExplicitInterfaceImplementation", "Property", "UserDefinedOperator"]),
+			kinds);
+		TypeMembersResult program = await SolutionQueries.GetTypeMembersAsync(
+			_loaded,
+			new SymbolIdentity(s_app, "T:Program"),
+			TestContext.Current.CancellationToken);
+		Assert.Equal("M:Program.{Main}$(System.String[])", Assert.Single(program.Members).DocumentationId);
+	}
+
+	[Fact]
 	public async Task References_to_a_type_include_its_constructors_and_aliases()
 	{
 		ReferencesResult result = await this.FindAsync("T:Library.Bell");
