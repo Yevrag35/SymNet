@@ -5,7 +5,7 @@ namespace SymNet.Analysis;
 /// <summary>
 /// Represents what code does with a type or a member where it refers to it.
 /// </summary>
-[JsonConverter(typeof(JsonStringEnumConverter<ReferenceUsage>))]
+[JsonConverter(typeof(ReferenceUsageConverter))]
 public enum ReferenceUsage
 {
 	/// <summary>

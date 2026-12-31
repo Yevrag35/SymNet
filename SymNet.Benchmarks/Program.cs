@@ -1,12 +1,14 @@
 using System.Text.Json;
 using Microsoft.CodeAnalysis;
 using SymNet.Analysis;
+using SymNet.Benchmarks.Serialization;
 using SymNet.Mcp;
 
 namespace SymNet.Benchmarks;
 
 /// <summary>
 /// Measures how long reference searches take, how much memory they allocate and hold on to, and how long the answers are.
+/// It also measures how long it takes to convert the answers to JSON.
 /// </summary>
 /// <remarks>
 /// Every run is a process of its own, because a search is faster when an earlier one already looked at the same code.
@@ -16,10 +18,13 @@ internal static class Program
 {
 	private const string USAGE = """
 		Usage: SymNet.Benchmarks <stress | solution file> [--unresolved]
+		       SymNet.Benchmarks serialization [check | loop <strategy> | BenchmarkDotNet arguments]
 
 		  stress           Generates a solution that is much worse than real code, and searches it.
 		  solution file    Searches for 500 different types and members, chosen at random but always the same ones.
 		  --unresolved     Also looks for uses of the names that the compiler can't resolve.
+		  serialization    Measures ways to convert enum values in answers to JSON, without loading a solution. With check, it
+		                   compares their output instead. With loop, it only runs one of them for a while.
 		""";
 	private const int SEARCHES = 500;
 
@@ -30,6 +35,11 @@ internal static class Program
 	/// <returns>The exit code, which is zero if the benchmark ran.</returns>
 	private static async Task<int> Main(string[] args)
 	{
+		if (args is ["serialization", .. string[] rest])
+		{
+			return SerializationProgram.Run(rest);
+		}
+
 		bool includeUnresolved = args.Contains("--unresolved");
 		if (args.Except(["--unresolved"]).ToArray() is not [string target])
 		{

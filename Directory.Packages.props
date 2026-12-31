@@ -4,9 +4,16 @@
 		<ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
 	</PropertyGroup>
 
-	<!-- The Microsoft.CodeAnalysis packages must stay on the same version as each other. -->
+	<!--
+		The two Workspaces packages from Microsoft.CodeAnalysis must stay on the same version as each other. They bring the
+		same version of Microsoft.CodeAnalysis.CSharp with them. The version of that package here is only for the source
+		generator, which can't be newer than the compiler that loads it. Upgrade it when the SDK's compiler has moved past it.
+		BenchmarkDotNet is a preview because 0.15.8, the last stable version before it, fails on .NET 11.
+	-->
 	<ItemGroup>
+		<PackageVersion Include="BenchmarkDotNet" Version="0.16.0-preview.2" />
 		<PackageVersion Include="Microsoft.Build" Version="18.13.1" />
+		<PackageVersion Include="Microsoft.CodeAnalysis.CSharp" Version="5.12.0" />
 		<PackageVersion Include="Microsoft.CodeAnalysis.CSharp.Workspaces" Version="5.13.0" />
 		<PackageVersion Include="Microsoft.CodeAnalysis.Workspaces.MSBuild" Version="5.13.0" />
 		<PackageVersion Include="Microsoft.Extensions.Hosting" Version="11.0.1" />

@@ -40,11 +40,7 @@ public sealed class SolutionTools
 	/// and IDs hard to copy. That only protects JSON embedded in HTML, and results are never used that way.
 	/// </remarks>
 	/// <value>The options to register the tools with.</value>
-	public static JsonSerializerOptions SerializerOptions { get; } = new(McpJsonUtilities.DefaultOptions)
-	{
-		DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-		Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
-	};
+	public static JsonSerializerOptions SerializerOptions { get; } = CreateSerializerOptions();
 
 	/// <summary>
 	/// Initializes a new <see cref="SolutionTools"/> instance that queries the specified host.
@@ -214,6 +210,25 @@ public sealed class SolutionTools
 				static loaded => Task.FromResult(SolutionQueries.GetOverview(loaded)),
 				cancellationToken).ConfigureAwait(false);
 		});
+	}
+
+	/// <summary>
+	/// Creates the options that convert arguments and results to and from JSON.
+	/// </summary>
+	/// <returns>The options.</returns>
+	private static JsonSerializerOptions CreateSerializerOptions()
+	{
+		JsonSerializerOptions options = new(McpJsonUtilities.DefaultOptions)
+		{
+			DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+			Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+		};
+
+		// The SDK's options have a converter for every enum, which replaces the one that an enum names in its attribute.
+		// The first converter that fits is used.
+		options.Converters.Insert(0, new ReferenceUsageConverter());
+
+		return options;
 	}
 
 	/// <summary>

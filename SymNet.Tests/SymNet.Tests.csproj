@@ -15,6 +15,11 @@
 		<ProjectReference Include="..\SymNet\SymNet.csproj" />
 	</ItemGroup>
 
+	<!-- The tests run the generator themselves, and the compiler also runs it for the converters that they declare. -->
+	<ItemGroup>
+		<ProjectReference Include="..\SymNet.Generators\SymNet.Generators.csproj" OutputItemType="Analyzer" />
+	</ItemGroup>
+
 	<!-- Tells the tests where the fixture solutions are, whatever folder the tests run from. -->
 	<ItemGroup>
 		<AssemblyMetadata Include="FixturesDirectory" Value="$([MSBuild]::NormalizeDirectory('$(MSBuildProjectDirectory)', '..', 'fixtures'))" />
