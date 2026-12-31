@@ -256,7 +256,7 @@ public static partial class SolutionQueries
 				return;
 			}
 
-			List<SimpleNameSyntax> uses = GetUses(root, candidates, names, resolved);
+			OneOrListOf<SimpleNameSyntax> uses = GetUses(root, candidates, names, resolved);
 			if (uses.Count == 0
 				|| await document.GetSemanticModelAsync(token).ConfigureAwait(false) is not SemanticModel model)
 			{
@@ -416,13 +416,14 @@ public static partial class SolutionQueries
 	/// <param name="names">The names.</param>
 	/// <param name="resolved">The places where it is known what the name refers to.</param>
 	/// <returns>The uses, in order, which don't include declarations.</returns>
-	private static List<SimpleNameSyntax> GetUses(
+	private static OneOrListOf<SimpleNameSyntax> GetUses(
 		SyntaxNode root,
 		List<int> candidates,
 		string[] names,
 		HashSet<(SyntaxTree Tree, int Start)> resolved)
 	{
-		List<SimpleNameSyntax> uses = [];
+		// Most files have no use left, or a single one.
+		OneOrListOf<SimpleNameSyntax> uses = default;
 		int previous = -1;
 		foreach (int position in candidates)
 		{
@@ -435,7 +436,7 @@ public static partial class SolutionQueries
 				&& !resolved.Contains((root.SyntaxTree, token.SpanStart)))
 			{
 				previous = token.SpanStart;
-				uses.Add(name);
+				uses = uses.Add(name);
 			}
 		}
 
