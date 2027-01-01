@@ -131,7 +131,8 @@ public static partial class SolutionQueries
 			unresolved?.Total,
 			unresolved?.Files,
 			loaded.Problems.Count,
-			limitations.Count == 0 ? null : [.. limitations]);
+			limitations.Count == 0 ? null : [.. limitations],
+			loaded.Freshness);
 	}
 
 	/// <summary>

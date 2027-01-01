@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<Import Project="$(SolutionFolder)Core.props" />
+
+	<PropertyGroup>
+		<TargetFrameworks>net10.0;net11.0</TargetFrameworks>
+	</PropertyGroup>
+
+	<!-- The file in this folder doesn't compile, so the project only loads without problems if it is left out. -->
+	<ItemGroup>
+		<Compile Remove="Excluded\**" />
+		<Compile Include="..\Linked\Clock.cs" Link="Clock.cs" />
+	</ItemGroup>
+
+</Project>

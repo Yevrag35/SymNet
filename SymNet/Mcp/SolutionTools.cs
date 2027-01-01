@@ -25,7 +25,11 @@ public sealed class SolutionTools
 		search for finding types, members, interface implementations, derived classes, and references. Start with
 		find_types, or with find_members when you know the name of a member but not its type, then pass the id of a result
 		to the other tools.
-		Results describe the source as it was when the solution was last loaded, so call reload_solution after files change.
+		Results describe the source as it was when the solution was last loaded. It is never reloaded without a call to
+		reload_solution, which loads the current files. Every answer has a freshness when it can be outdated: Stale means that
+		files the solution was loaded from have changed, PossiblyStale that files have changed that might belong to it, such
+		as a new source file, and Unverified that some files couldn't be checked. Call reload_solution then, and ask again.
+		list_projects lists the files. An answer without freshness means that no change was detected, not that there is none.
 		A location whose isSourceGenerated is true was written by a source generator: its file usually isn't on disk, so
 		don't try to open or edit it. When loadProblemCount isn't zero, results can be incomplete, and list_projects says why.
 		Zero means that no problem was detected while loading. It doesn't mean that the solution compiles, so build it to
@@ -225,7 +229,9 @@ public sealed class SolutionTools
 	/// Lists the projects of the solution.
 	/// </summary>
 	/// <param name="cancellationToken">The token that cancels the call.</param>
-	/// <returns>The projects, and the problems and warnings found while loading them.</returns>
+	/// <returns>
+	/// The projects, the problems and warnings found while loading them, and the files that have changed since.
+	/// </returns>
 	/// <exception cref="McpException">Thrown when the solution can't be loaded.</exception>
 	[McpServerTool(Name = "list_projects", ReadOnly = true, OpenWorld = false)]
 	[Description("""
@@ -234,10 +240,14 @@ public sealed class SolutionTools
 		Also reports loadProblems: when there are any, results from every tool can be incomplete. When there are none, no
 		problem was detected, but the solution can still have compile errors, mostly inside method bodies. The
 		loadWarnings came up while loading but don't make results incomplete by themselves.
+		When freshness is present, results from every tool can be outdated, and fileChanges lists the first files that were
+		added, deleted, or modified since loading, with totalChanges counting all of them. Changes stay listed until
+		reload_solution is called, even if they are undone. isPossible marks those that only matter if the solution includes
+		the file, such as a new source file. unverified lists what couldn't be checked.
 		""")]
 	public Task<SolutionOverview> ListProjectsAsync(CancellationToken cancellationToken)
 	{
-		return this.QueryAsync(static loaded => Task.FromResult(SolutionQueries.GetOverview(loaded)), cancellationToken);
+		return TranslateFailuresAsync(() => _host.GetOverviewAsync(cancellationToken));
 	}
 
 	/// <summary>
@@ -249,8 +259,10 @@ public sealed class SolutionTools
 	[McpServerTool(Name = "reload_solution", Destructive = false, Idempotent = true, OpenWorld = false)]
 	[Description("""
 		Loads the solution again from disk. The other tools answer from the source as it was when the solution was last
-		loaded, so call this after source or project files change and before relying on their results. Returns the same
-		information as list_projects.
+		loaded, so call this after source or project files change and before relying on their results, or when an answer has
+		a freshness. Build the solution first if one of its own source generators changed. The new load replaces the old one
+		and everything that was known about changed files. If it fails, the old one stays in use. IDs stay valid as long as
+		what they identify still exists. Returns the same information as list_projects.
 		""")]
 	public Task<SolutionOverview> ReloadSolutionAsync(CancellationToken cancellationToken)
 	{
@@ -258,9 +270,7 @@ public sealed class SolutionTools
 		{
 			await _host.ReloadAsync(cancellationToken).ConfigureAwait(false);
 
-			return await _host.QueryAsync(
-				static loaded => Task.FromResult(SolutionQueries.GetOverview(loaded)),
-				cancellationToken).ConfigureAwait(false);
+			return await _host.GetOverviewAsync(cancellationToken).ConfigureAwait(false);
 		});
 	}
 

@@ -15,8 +15,13 @@ namespace SymNet.Analysis;
 /// The number of problems detected while loading the solution. When it isn't zero, matches can be missing. Zero doesn't
 /// mean that the solution compiles.
 /// </param>
+/// <param name="Freshness">
+/// The reason that the result can be outdated, or <see langword="null"/> if no changed file was detected, which doesn't mean
+/// that there is none.
+/// </param>
 public sealed record MemberSearchResult(
 	int TotalMatches,
 	int TotalExactMatches,
 	IReadOnlyList<MemberMatch> Members,
-	int LoadProblemCount);
+	int LoadProblemCount,
+	Freshness? Freshness);

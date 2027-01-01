@@ -163,11 +163,18 @@ public sealed class LoadedSolutionTests
 		Assert.Contains("isn't compatible with the version of Roslyn", unverified.Message);
 		Assert.Contains(cause, unverified.Message);
 
+		LoadProblem generators = Assert.Single(loaded.Problems, static problem => problem.Kind == "UnverifiedGenerator");
+		Assert.Contains("can't check whether every source generator finished, or whether any reported an error", generators.Message);
+		Assert.Contains("isn't compatible with the version of Roslyn", generators.Message);
+		Assert.Contains(cause, generators.Message);
+
 		// Everything that doesn't need the lost part of Roslyn works as before.
-		Assert.Equal(["CompileErrors", "Failure", "MissingAnalyzer", "UnverifiedSource"], loaded.Problems.Select(static problem => problem.Kind).Order());
+		Assert.Equal(
+			["CompileErrors", "Failure", "MissingAnalyzer", "UnverifiedGenerator", "UnverifiedSource"],
+			loaded.Problems.Select(static problem => problem.Kind).Order());
 		TypeSearchResult types = await FindWidgetsAsync(loaded);
 		Assert.NotEqual(0, types.TotalMatches);
-		Assert.Equal(4, types.LoadProblemCount);
+		Assert.Equal(5, types.LoadProblemCount);
 	}
 
 	[Fact]
@@ -211,16 +218,15 @@ public sealed class LoadedSolutionTests
 	}
 
 	[Fact]
-	public async Task Load_says_that_it_can_not_check_source_files_even_when_none_looks_empty()
+	public async Task Load_says_what_it_can_not_check_even_when_nothing_looks_wrong()
 	{
 		using LoadedSolution loaded = await LoadedSolution.LoadAsync(
 			FixtureSolutions.Sample,
 			BrokenRoslyn.Create(RoslynChange.LostMember),
 			TestContext.Current.CancellationToken);
 
-		LoadProblem unverified = Assert.Single(loaded.Problems);
-		Assert.Equal("UnverifiedSource", unverified.Kind);
-		Assert.Contains("No source file looks empty", unverified.Message);
+		Assert.Equal(["UnverifiedSource", "UnverifiedGenerator"], loaded.Problems.Select(static problem => problem.Kind));
+		Assert.Contains("No source file looks empty", loaded.Problems[0].Message);
 	}
 
 	[Fact]

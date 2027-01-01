@@ -32,6 +32,10 @@ namespace SymNet.Analysis;
 /// The descriptions of what couldn't be done as usual for this result, and what that means for it. It is
 /// <see langword="null"/> unless SymNet isn't compatible with the version of Roslyn that it uses.
 /// </param>
+/// <param name="Freshness">
+/// The reason that the result can be outdated, or <see langword="null"/> if no changed file was detected, which doesn't mean
+/// that there is none.
+/// </param>
 public sealed record ReferencesResult(
 	SymbolIdentity Symbol,
 	int TotalReferences,
@@ -40,4 +44,5 @@ public sealed record ReferencesResult(
 	int? TotalUnresolved,
 	IReadOnlyList<UnresolvedFile>? Unresolved,
 	int LoadProblemCount,
-	IReadOnlyList<string>? Limitations);
+	IReadOnlyList<string>? Limitations,
+	Freshness? Freshness);

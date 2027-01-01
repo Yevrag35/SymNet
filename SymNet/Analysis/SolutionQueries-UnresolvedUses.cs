@@ -5,6 +5,7 @@ using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.FindSymbols;
 using Microsoft.CodeAnalysis.Text;
+using SymNet.Buffers;
 
 namespace SymNet.Analysis;
 
@@ -59,17 +60,10 @@ public static partial class SolutionQueries
 		}
 
 		// Roslyn keeps the text of a normal file in one string, but would have to create one for a file of this length.
-		char[] buffer = ArrayPool<char>.Shared.Rent(text.Length);
-		try
-		{
-			text.CopyTo(0, buffer, 0, text.Length);
+		using PooledBuffer<char> buffer = new(text.Length);
+		text.CopyTo(0, buffer.Array, 0, buffer.Length);
 
-			return FindCandidates(source, buffer.AsSpan(0, text.Length), name);
-		}
-		finally
-		{
-			ArrayPool<char>.Shared.Return(buffer);
-		}
+		return FindCandidates(source, buffer.Span, name);
 	}
 
 	/// <summary>

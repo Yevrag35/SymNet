@@ -125,7 +125,8 @@ public static partial class SolutionQueries
 			total,
 			totalDirect,
 			implementations,
-			loaded.Problems.Count);
+			loaded.Problems.Count,
+			loaded.Freshness);
 	}
 
 	/// <summary>

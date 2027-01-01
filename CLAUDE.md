@@ -20,6 +20,7 @@ Spokes:
 - `README.md`: publishing SymNet, configuring Claude Code to use it, and what its users should expect.
 - `SymNet.Generators/README.md`: generating JSON converters for enums, what they can't do, and what limits the generator's Roslyn version.
 - `.claude/rules/guidance-docs.md`: what belongs in `CLAUDE.md`, rules, and skills, and when to change them.
+- `.claude/skills/symnet-performance/SKILL.md`: measuring performance, and choosing buffers, unchecked access, unsafe code, threading, and caches. It has a reference for each, and one for JIT code generation.
 
 ## Commands
 
@@ -27,6 +28,8 @@ Spokes:
 - Run all tests: `dotnet test`
 - Run one test class: `dotnet test --filter-class SymNet.Tests.<class name>`
 - Measure reference searches: `dotnet run --project SymNet.Benchmarks -c Release -- stress`. The generated solution is a worst case. For a representative workload, replace `stress` with the path of a real solution that the user has authorized.
+- Measure checks for changed files: `dotnet run --project SymNet.Benchmarks -c Release -- freshness stress`, or with the path of a solution that the user has authorized in place of `stress`.
+- Measure loading a solution again: `dotnet run --project SymNet.Benchmarks -c Release -- reload stress`, or with the path of a solution that the user has authorized in place of `stress`. It also shows what stays in memory from one load to the next.
 - Measure how enums are converted to JSON: `dotnet run --project SymNet.Benchmarks -c Release -- serialization --filter "*"`. It doesn't load a solution.
 
 ## Build configuration
@@ -58,22 +61,13 @@ Databases, persistent indexes, file watchers, web interfaces, plugin systems, LL
 
 ## Memory safety
 
-Every project allows unsafe code and builds under C#'s updated memory-safety rules. The compiler enforces these:
+Every project allows unsafe code and builds under C#'s updated memory-safety rules, where `unsafe` on a member obliges its callers to use an unsafe context but doesn't create one in the member's own body. Read `.claude/skills/symnet-performance/references/unsafe-code.md` before you write or change unsafe code or an `extern` member. The compiler doesn't check these conventions:
 
-- `unsafe` on a member obliges its callers to use an unsafe context. It doesn't create one in the member's own body.
-- Calls to members marked `unsafe`, including those in .NET, pointer dereferences, and function pointer calls need an unsafe context.
-- An `extern` member is marked `unsafe` or `safe`.
-
-The compiler doesn't check these conventions:
-
-- Put `unsafe` on a member when its caller has to guarantee something that an unchecked operation relies on. A member that establishes that itself keeps a safe signature. A broken logical invariant alone doesn't make a member `unsafe`.
-- Check preconditions in a safe entry point, and keep the members that rely on them as private as possible. A precondition has to hold until the unchecked operation finishes, so account for state that can change and for the lifetime of borrowed memory.
+- Put `unsafe` on a member when its caller has to guarantee something that an unchecked operation relies on. A member that establishes that itself keeps a safe signature.
 - Mark an `extern` member `safe` only if its declaration matches the real member and no caller can make it access invalid memory.
-- State what the caller of an `unsafe` member has to guarantee in a `<safety>` section, after `<remarks>` and before `<typeparam>`. A local function uses a `// Safety contract:` comment instead.
-- Keep an unsafe context as narrow as it can be without obscuring the code. Prefer `unsafe(expression)` for a single operation, and an `unsafe { }` block for several that share one justification.
-- Put a `// SAFETY:` comment at the start of each unsafe block, and before each statement with an unsafe expression. Name the check, invariant, or contract that makes the operation valid instead of describing the operation.
+- Justify each unchecked operation in a `// SAFETY:` comment, and state what the caller of an `unsafe` member has to guarantee in a `<safety>` section.
 - Never read uninitialized memory.
-- Keep an intentional unchecked operation if its safety requirements are established. If they aren't, fix that instead of documenting them as sufficient.
+- Keep an intentional unchecked operation if its safety requirements are established. If they aren't, fix that.
 
 ## Performance philosophy
 

@@ -1,0 +1,23 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<Import Project="..\App.props" />
+
+	<PropertyGroup>
+		<TargetFramework>net11.0</TargetFramework>
+	</PropertyGroup>
+
+	<!-- Links one file from a folder that no project is in. The other project links the same one. -->
+	<ItemGroup>
+		<Compile Include="..\Linked\Clock.cs" Link="Clock.cs" />
+	</ItemGroup>
+
+	<!-- A file that isn't source, and that no source generator reads. -->
+	<ItemGroup>
+		<AdditionalFiles Include="Notes.txt" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="..\Core\Core.csproj" />
+	</ItemGroup>
+
+</Project>

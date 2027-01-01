@@ -7,23 +7,27 @@ using Microsoft.CodeAnalysis.MSBuild;
 namespace SymNet.Analysis;
 
 /// <summary>
-/// Represents a solution loaded from disk, along with the Roslyn workspace that owns it.
+/// Represents a solution loaded from disk, along with the Roslyn workspace that owns it and the analyzers that it builds.
 /// </summary>
 /// <remarks>
 /// <para>
-/// The content is a snapshot. It never changes after loading, even when the files on disk do.
+/// The content is a snapshot. It never changes after loading, even when the files on disk do. Only
+/// <see cref="Freshness"/> and <see cref="FileChanges"/> can, because they say whether the snapshot still matches the files.
 /// </para>
 /// <para>
-/// Reading from several threads at once is safe, but disposing the instance while a query is using it isn't.
+/// Reading from several threads at once is safe, but checking the files or disposing the instance while a query is using it
+/// isn't.
 /// </para>
 /// </remarks>
 public sealed class LoadedSolution : IDisposable
 {
 	private const string TARGET_FRAMEWORK_OPTION = "build_property.TargetFramework";
 
+	private readonly AnalyzerLoader? _analyzerLoader;
 	private readonly string _directory;
 	private readonly ConcurrentDictionary<SyntaxTree, (string Path, bool IsSourceGenerated)> _files = [];
 	private readonly ConcurrentDictionary<ProjectId, ProjectIdentity> _identities = [];
+	private readonly SnapshotFiles _snapshotFiles;
 	private readonly Solution _solution;
 	private readonly MSBuildWorkspace _workspace;
 	private bool _disposed;
@@ -37,6 +41,28 @@ public sealed class LoadedSolution : IDisposable
 	/// </remarks>
 	/// <value>The references, or an uninitialized array if no search has looked for them yet.</value>
 	internal ImmutableArray<BracketReference> BracketReferences { get; set; }
+
+	/// <summary>
+	/// Gets the files that have changed since the solution was loaded, as far as the last check found out.
+	/// </summary>
+	/// <value>
+	/// The changes, or <see langword="null"/> if <see cref="Freshness"/> is <see langword="null"/>. Each call creates a new
+	/// instance.
+	/// </value>
+	public FileChanges? FileChanges => _snapshotFiles.GetChanges(this.GetRelativePath);
+
+	/// <summary>
+	/// Gets what the last check found out about whether the solution still matches the files on disk.
+	/// </summary>
+	/// <remarks>
+	/// This instance doesn't check the files on its own. A <see cref="SolutionHost"/> does that before it runs a query. This is
+	/// independent of <see cref="Problems"/>, which are about loading the solution and not about what happened afterwards.
+	/// </remarks>
+	/// <value>
+	/// The reason that results can be outdated, or <see langword="null"/> if no change was detected, which doesn't mean that
+	/// there is none.
+	/// </value>
+	public Freshness? Freshness => _snapshotFiles.Freshness;
 
 	/// <summary>
 	/// Gets the full path of the solution file.
@@ -84,22 +110,30 @@ public sealed class LoadedSolution : IDisposable
 	}
 
 	/// <summary>
-	/// Initializes a new <see cref="LoadedSolution"/> instance that takes ownership of a workspace.
+	/// Initializes a new <see cref="LoadedSolution"/> instance that takes ownership of a workspace and an analyzer loader.
 	/// </summary>
 	/// <param name="workspace">The workspace to dispose along with this instance.</param>
+	/// <param name="analyzerLoader">
+	/// The loader to dispose along with this instance, or <see langword="null"/> if the solution doesn't need one.
+	/// </param>
 	/// <param name="solution">The snapshot that the workspace loaded.</param>
 	/// <param name="fullPath">The full path of the solution file.</param>
 	/// <param name="loadedAt">The time that loading started.</param>
 	/// <param name="problems">The problems found while loading.</param>
 	/// <param name="warnings">The warnings that MSBuild and Roslyn gave while loading.</param>
+	/// <param name="snapshotFiles">The state that the files had before Roslyn read them.</param>
 	private LoadedSolution(
 		MSBuildWorkspace workspace,
+		AnalyzerLoader? analyzerLoader,
 		Solution solution,
 		string fullPath,
 		DateTimeOffset loadedAt,
 		IReadOnlyList<LoadProblem> problems,
-		IReadOnlyList<LoadWarning> warnings)
+		IReadOnlyList<LoadWarning> warnings,
+		SnapshotFiles snapshotFiles)
 	{
+		_analyzerLoader = analyzerLoader;
+		_snapshotFiles = snapshotFiles;
 		_workspace = workspace;
 		_solution = solution;
 		_directory = Path.GetDirectoryName(fullPath)!;
@@ -156,6 +190,7 @@ public sealed class LoadedSolution : IDisposable
 
 		DateTimeOffset loadedAt = DateTimeOffset.UtcNow;
 		MSBuildWorkspace workspace = MSBuildWorkspace.Create();
+		AnalyzerLoader? analyzerLoader = null;
 		try
 		{
 			using MSBuildLog log = new();
@@ -164,7 +199,14 @@ public sealed class LoadedSolution : IDisposable
 				log.Logger,
 				cancellationToken: cancellationToken).ConfigureAwait(false);
 			log.Read(cancellationToken);
-			Solution solution = RemoveMissingAnalyzers(opened);
+			(Solution solution, analyzerLoader) = AnalyzerLoader.Attach(
+				RemoveMissingAnalyzers(opened),
+				Path.GetDirectoryName(fullPath)! + Path.DirectorySeparatorChar);
+			ConcurrentDictionary<AnalyzerReference, string> analyzerErrors = CollectAnalyzerErrors(solution);
+
+			// Opening a solution doesn't read any source or load any analyzer, and everything below does. Only in this order can a
+			// file that changes in the meantime be recognized later.
+			SnapshotFiles snapshotFiles = new(opened, solution, fullPath, log.ImportedFiles, loadedAt.UtcDateTime);
 
 			// Roslyn calls every MSBuild warning a Failure, so the log has to tell those apart.
 			List<LoadProblem> problems = [.. workspace.Diagnostics
@@ -180,10 +222,26 @@ public sealed class LoadedSolution : IDisposable
 				? [.. notices.OfType<ProjectDiagnostic>().Select(static notice => notice.ProjectId)]
 				: [.. solution.ProjectIds];
 
-			LoadedSolution loaded = new(workspace, solution, fullPath, loadedAt, problems, warnings);
+			LoadedSolution loaded = new(
+				workspace,
+				analyzerLoader,
+				solution,
+				fullPath,
+				loadedAt,
+				problems,
+				warnings,
+				snapshotFiles);
 			loaded.AddMissingAnalyzerProblems(problems, opened);
 			await loaded.AddMissingSourceProblemsAsync(problems, internals, cancellationToken).ConfigureAwait(false);
-			await loaded.AddCompileProblemsAsync(problems, suspects, cancellationToken).ConfigureAwait(false);
+
+			// Every project is compiled at this point, so every source generator has run.
+			loaded.AddFailedAnalyzerProblems(problems, analyzerErrors);
+			Dictionary<ProjectId, Diagnostic[]> compileErrors = await FindCompileErrorsAsync(
+				solution,
+				suspects,
+				cancellationToken).ConfigureAwait(false);
+			await loaded.AddGeneratorProblemsAsync(problems, compileErrors, internals, cancellationToken).ConfigureAwait(false);
+			loaded.AddCompileProblems(problems, suspects, compileErrors);
 
 			// A project that targets several frameworks gives the same warning once for each.
 			warnings.AddRange(log.Warnings
@@ -204,6 +262,7 @@ public sealed class LoadedSolution : IDisposable
 		catch (Exception exception)
 		{
 			workspace.Dispose();
+			analyzerLoader?.Dispose();
 
 			if (exception is OperationCanceledException)
 			{
@@ -215,7 +274,7 @@ public sealed class LoadedSolution : IDisposable
 	}
 
 	/// <summary>
-	/// Releases the workspace and everything it holds in memory.
+	/// Releases the workspace, the analyzers that the solution builds, and everything that they hold in memory.
 	/// </summary>
 	public void Dispose()
 	{
@@ -226,6 +285,7 @@ public sealed class LoadedSolution : IDisposable
 
 		_disposed = true;
 		_workspace.Dispose();
+		_analyzerLoader?.Dispose();
 	}
 
 	/// <summary>
@@ -255,6 +315,24 @@ public sealed class LoadedSolution : IDisposable
 		string relativePath = Path.IsPathFullyQualified(path) ? Path.GetRelativePath(_directory, path) : path;
 
 		return relativePath.Replace('\\', '/');
+	}
+
+	/// <summary>
+	/// Checks whether the files that the solution was loaded from have changed, and updates <see cref="Freshness"/>.
+	/// </summary>
+	/// <remarks>
+	/// This never changes the snapshot. Calls can't overlap with each other, or with a query.
+	/// </remarks>
+	/// <param name="findAll">
+	/// <see langword="true"/> to find every change; otherwise, <see langword="false"/> to stop once the solution is known to be
+	/// outdated.
+	/// </param>
+	/// <param name="cancellationToken">The token that cancels the check.</param>
+	/// <returns>The task that completes when the check is done.</returns>
+	/// <exception cref="OperationCanceledException">Thrown when the check is canceled.</exception>
+	internal Task CheckFilesAsync(bool findAll, CancellationToken cancellationToken)
+	{
+		return _snapshotFiles.CheckAsync(findAll, cancellationToken);
 	}
 
 	/// <summary>
@@ -313,6 +391,143 @@ public sealed class LoadedSolution : IDisposable
 	}
 
 	/// <summary>
+	/// Starts to collect the reasons that analyzers can't be loaded.
+	/// </summary>
+	/// <remarks>
+	/// Roslyn loads an analyzer when something first needs it, and only for a project that it can generate source for. One that
+	/// can only report diagnostics is never loaded, so whether it could be makes no difference.
+	/// </remarks>
+	/// <param name="solution">The solution, before anything compiles it.</param>
+	/// <returns>
+	/// The reason for each analyzer that fails, which Roslyn adds to from any thread. Each project has analyzers of its own, even
+	/// if they are from the same file.
+	/// </returns>
+	private static ConcurrentDictionary<AnalyzerReference, string> CollectAnalyzerErrors(Solution solution)
+	{
+		ConcurrentDictionary<AnalyzerReference, string> errors = new(ReferenceEqualityComparer.Instance);
+		foreach (Project project in solution.Projects)
+		{
+			foreach (AnalyzerReference analyzer in project.AnalyzerReferences)
+			{
+				if (analyzer is AnalyzerFileReference file)
+				{
+					// Roslyn creates the source generators of an assembly in random order, so the first error isn't always the same.
+					file.AnalyzerLoadFailed += (_, failure) => errors.AddOrUpdate(
+						file,
+						static (_, error) => error,
+						static (_, known, error) => string.CompareOrdinal(known, error) <= 0 ? known : error,
+						Describe(failure));
+				}
+			}
+		}
+
+		return errors;
+	}
+
+	/// <summary>
+	/// Describes to a client why an analyzer couldn't be loaded.
+	/// </summary>
+	/// <param name="failure">What Roslyn says about it.</param>
+	/// <returns>The sentence to end a message with.</returns>
+	private static string Describe(AnalyzerLoadFailureEventArgs failure)
+	{
+		if (failure.ErrorCode == AnalyzerLoadFailureEventArgs.FailureErrorCode.ReferencesNewerCompiler)
+		{
+			return $"It was built for version {failure.ReferencedCompilerVersion} of the compiler, but SymNet uses version "
+				+ $"{typeof(Compilation).Assembly.GetName().Version}.";
+		}
+
+		// The outer exceptions only say that loading the assembly or calling the constructor failed.
+		string message = failure.Exception?.GetBaseException().Message ?? failure.Message;
+
+		return failure.TypeName is null ? message : $"{failure.TypeName}: {message}";
+	}
+
+	/// <summary>
+	/// Finds the error in an exception that means that an assembly couldn't be loaded.
+	/// </summary>
+	/// <remarks>
+	/// The runtime puts the full name of the assembly in such an exception. Code that can't open some other file throws the same
+	/// types of exception, but with a path in them.
+	/// </remarks>
+	/// <param name="exception">The exception that a source generator threw.</param>
+	/// <returns>
+	/// The exception itself or one inside it, or <see langword="null"/> if something else is the reason.
+	/// </returns>
+	private static Exception? FindAssemblyLoadError(Exception exception)
+	{
+		for (Exception? current = exception; current is not null; current = current.InnerException)
+		{
+			string? name = current switch
+			{
+				BadImageFormatException error => error.FileName,
+				FileLoadException error => error.FileName,
+				FileNotFoundException error => error.FileName,
+				_ => null,
+			};
+			if (name is not null
+				&& name.Contains(", Version=", StringComparison.Ordinal)
+				&& name.Contains(", PublicKeyToken=", StringComparison.Ordinal))
+			{
+				return current;
+			}
+		}
+
+		return null;
+	}
+
+	/// <summary>
+	/// Finds the compile errors of each project.
+	/// </summary>
+	/// <remarks>
+	/// Roslyn doesn't report a missing NuGet package as a load problem. The project loads without the reference, and
+	/// each type that depends on it quietly becomes an error type. Declaration diagnostics expose that, and they cost
+	/// much less than a full set of diagnostics because the compiler doesn't bind any method bodies to find them. Only
+	/// the suspects get the full set, so an error that is in a method body of another project isn't found.
+	/// </remarks>
+	/// <param name="solution">The solution.</param>
+	/// <param name="suspects">The projects to check completely, because something was unusual about loading them.</param>
+	/// <param name="cancellationToken">The token that cancels the check.</param>
+	/// <returns>The errors of each project that has any.</returns>
+	private static async Task<Dictionary<ProjectId, Diagnostic[]>> FindCompileErrorsAsync(
+		Solution solution,
+		HashSet<ProjectId> suspects,
+		CancellationToken cancellationToken)
+	{
+		Dictionary<ProjectId, Diagnostic[]> result = [];
+		foreach (Project project in solution.Projects)
+		{
+			Compilation? compilation = await project.GetCompilationAsync(cancellationToken).ConfigureAwait(false);
+			if (compilation is null)
+			{
+				continue;
+			}
+
+			Diagnostic[] errors = [.. (suspects.Contains(project.Id)
+				? compilation.GetDiagnostics(cancellationToken)
+				: compilation.GetDeclarationDiagnostics(cancellationToken))
+				.Where(IsError)];
+
+			if (errors.Length > 0)
+			{
+				result.Add(project.Id, errors);
+			}
+		}
+
+		return result;
+	}
+
+	/// <summary>
+	/// Determines whether a diagnostic is an error, and not a warning that the project treats as one.
+	/// </summary>
+	/// <param name="diagnostic">The diagnostic, with the severity that the project gives it.</param>
+	/// <returns><see langword="true"/> if it is an error; otherwise, <see langword="false"/>.</returns>
+	private static bool IsError(Diagnostic diagnostic)
+	{
+		return diagnostic.Severity == DiagnosticSeverity.Error && !diagnostic.IsWarningAsError;
+	}
+
+	/// <summary>
 	/// Removes the analyzers that don't exist from every project of a solution.
 	/// </summary>
 	/// <remarks>
@@ -341,43 +556,246 @@ public sealed class LoadedSolution : IDisposable
 	/// <summary>
 	/// Adds a problem for each project that has compile errors.
 	/// </summary>
-	/// <remarks>
-	/// Roslyn doesn't report a missing NuGet package as a load problem. The project loads without the reference, and
-	/// each type that depends on it quietly becomes an error type. Declaration diagnostics expose that, and they cost
-	/// much less than a full set of diagnostics because the compiler doesn't bind any method bodies to find them. Only
-	/// the suspects get the full set, so an error that is in a method body of another project isn't found.
-	/// </remarks>
 	/// <param name="problems">The list to add to.</param>
-	/// <param name="suspects">The projects to check completely, because something was unusual about loading them.</param>
-	/// <param name="cancellationToken">The token that cancels the check.</param>
-	/// <returns>The task that completes when every project has been checked.</returns>
-	private async Task AddCompileProblemsAsync(
+	/// <param name="suspects">The projects that were checked completely, and not only their declarations.</param>
+	/// <param name="compileErrors">The errors that <see cref="FindCompileErrorsAsync"/> found.</param>
+	private void AddCompileProblems(
 		List<LoadProblem> problems,
 		HashSet<ProjectId> suspects,
-		CancellationToken cancellationToken)
+		Dictionary<ProjectId, Diagnostic[]> compileErrors)
 	{
 		foreach (Project project in _solution.Projects)
 		{
-			Compilation? compilation = await project.GetCompilationAsync(cancellationToken).ConfigureAwait(false);
-			if (compilation is null)
+			if (compileErrors.TryGetValue(project.Id, out Diagnostic[]? errors))
+			{
+				string scope = suspects.Contains(project.Id) ? "" : " in its declarations";
+				problems.Add(new LoadProblem(
+					"CompileErrors",
+					$"{this.GetIdentity(project)} has {errors.Length} compile error(s){scope}, "
+						+ $"so results that involve it can be incomplete. The first is {errors[0].Id}: {errors[0].GetMessage()} "
+						+ "If packages are missing, restore the solution and then reload it."));
+			}
+		}
+	}
+
+	/// <summary>
+	/// Adds a problem for each project that uses analyzers that couldn't be loaded.
+	/// </summary>
+	/// <param name="problems">The list to add to.</param>
+	/// <param name="errors">The errors that <see cref="CollectAnalyzerErrors"/> collected.</param>
+	private void AddFailedAnalyzerProblems(List<LoadProblem> problems, ConcurrentDictionary<AnalyzerReference, string> errors)
+	{
+		if (errors.IsEmpty)
+		{
+			return;
+		}
+
+		foreach (Project project in _solution.Projects)
+		{
+			int count = 0;
+			string? first = null;
+			foreach (AnalyzerReference analyzer in project.AnalyzerReferences)
+			{
+				if (errors.TryGetValue(analyzer, out string? error))
+				{
+					count++;
+					first ??= $"'{this.GetRelativePath(analyzer.FullPath!)}': {error}";
+				}
+			}
+
+			if (count > 0)
+			{
+				problems.Add(new LoadProblem(
+					"FailedAnalyzer",
+					$"{this.GetIdentity(project)} uses {count} analyzer(s) that couldn't be loaded, so the source that they should "
+						+ "generate is missing from results. If a project of the solution contains them, build the solution and then "
+						+ $"reload it. The first is {first}"));
+			}
+		}
+	}
+
+	/// <summary>
+	/// Adds the problems of one project whose source generators didn't all finish.
+	/// </summary>
+	/// <param name="problems">The list to add to.</param>
+	/// <param name="project">The project.</param>
+	/// <param name="run">What its source generators did.</param>
+	private void AddFailedGeneratorProblems(List<LoadProblem> problems, Project project, GeneratorDriverRunResult run)
+	{
+		int incomplete = 0;
+		int failed = 0;
+		string? firstIncomplete = null;
+		string? firstFailed = null;
+		foreach (GeneratorRunResult result in run.Results)
+		{
+			if (result.Exception is not Exception exception)
 			{
 				continue;
 			}
 
-			bool isSuspect = suspects.Contains(project.Id);
-			Diagnostic[] errors = [.. (isSuspect
-				? compilation.GetDiagnostics(cancellationToken)
-				: compilation.GetDeclarationDiagnostics(cancellationToken))
-				.Where(static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error && !diagnostic.IsWarningAsError)];
-
-			if (errors.Length > 0)
+			string generator = result.Generator.GetGeneratorType().ToString();
+			if (FindAssemblyLoadError(exception) is Exception loadError)
 			{
-				problems.Add(new LoadProblem(
-					"CompileErrors",
-					$"{this.GetIdentity(project)} has {errors.Length} compile error(s){(isSuspect ? "" : " in its declarations")}, "
-						+ $"so results that involve it can be incomplete. The first is {errors[0].Id}: {errors[0].GetMessage()} "
-						+ "If packages are missing, restore the solution and then reload it."));
+				incomplete++;
+				firstIncomplete ??= $"{generator}: {loadError.Message}";
 			}
+			else
+			{
+				// These only say that there is another exception.
+				while (exception is TypeInitializationException or TargetInvocationException && exception.InnerException is Exception inner)
+				{
+					exception = inner;
+				}
+
+				failed++;
+				firstFailed ??= $"{generator}: {exception.GetType()}: {exception.Message}";
+			}
+		}
+
+		if (incomplete > 0)
+		{
+			problems.Add(new LoadProblem(
+				"FailedAnalyzer",
+				$"{this.GetIdentity(project)} has {incomplete} source generator(s) that need an assembly that couldn't be loaded, so the "
+					+ "source that they should generate is missing from results. A project has to list such an assembly as an analyzer "
+					+ "too. If a project of the solution contains it, build the solution and then reload it. The first is "
+					+ firstIncomplete));
+		}
+
+		if (failed > 0)
+		{
+			problems.Add(new LoadProblem(
+				"FailedGenerator",
+				$"{this.GetIdentity(project)} has {failed} source generator(s) that threw an exception, so the source that they should "
+					+ "generate is missing from results. If a project of the solution contains them, fix them, build the solution, and "
+					+ $"then reload it. The first is {firstFailed}"));
+		}
+	}
+
+	/// <summary>
+	/// Adds a problem if source generators of a project finished but reported errors.
+	/// </summary>
+	/// <remarks>
+	/// <para>
+	/// Roslyn doesn't add these to the diagnostics of the compilation, so the check for compile errors can't find them. A source
+	/// generator can still pass on an error that the compiler found, in which case this leaves it out. Such an error has the same
+	/// ID and place, but isn't always the same instance, because many source generators only keep plain data.
+	/// </para>
+	/// <para>
+	/// Roslyn has already applied what the project says about severities. Nobody but the source generator knows whether an error
+	/// kept it from generating anything.
+	/// </para>
+	/// <para>
+	/// A source generator can report the same error for every type, so the problem only has their number and the first one.
+	/// </para>
+	/// </remarks>
+	/// <param name="problems">The list to add to.</param>
+	/// <param name="project">The project.</param>
+	/// <param name="run">What its source generators did.</param>
+	/// <param name="compileErrors">The errors that are reported as compile errors of the project.</param>
+	private void AddGeneratorErrorProblem(
+		List<LoadProblem> problems,
+		Project project,
+		GeneratorDriverRunResult run,
+		Diagnostic[] compileErrors)
+	{
+		HashSet<(string Id, FileLinePositionSpan Span)>? known = null;
+		int generators = 0;
+		int errors = 0;
+		string? first = null;
+		foreach (GeneratorRunResult result in run.Results)
+		{
+			// If it threw an exception, the only diagnostic is the one that Roslyn made from that.
+			if (result.Exception is not null || result.Diagnostics.IsDefaultOrEmpty)
+			{
+				continue;
+			}
+
+			int before = errors;
+			foreach (Diagnostic diagnostic in result.Diagnostics)
+			{
+				if (!IsError(diagnostic) || diagnostic.IsSuppressed)
+				{
+					continue;
+				}
+
+				if (compileErrors.Length > 0)
+				{
+					known ??= [.. compileErrors.Select(static error => (error.Id, error.Location.GetLineSpan()))];
+					if (known.Contains((diagnostic.Id, diagnostic.Location.GetLineSpan())))
+					{
+						continue;
+					}
+				}
+
+				errors++;
+				first ??= $"{result.Generator.GetGeneratorType()}: {this.Describe(diagnostic)}";
+			}
+
+			if (errors > before)
+			{
+				generators++;
+			}
+		}
+
+		if (errors > 0)
+		{
+			problems.Add(new LoadProblem(
+				"GeneratorError",
+				$"{this.GetIdentity(project)} has {generators} source generator(s) that reported {errors} error(s). Some of the source "
+					+ "that they should generate can be missing from results, but doesn't have to be. A build lists every error. Fix "
+					+ "them, build the solution if that changed a source generator in it, and then reload it. The first is "
+					+ first));
+		}
+	}
+
+	/// <summary>
+	/// Adds the problems of each project with source generators that were loaded but didn't finish, or that reported errors.
+	/// </summary>
+	/// <remarks>
+	/// <para>
+	/// An assembly that a source generator depends on is only loaded when its code needs it, so the lack of one also shows up
+	/// here. That is a different problem from an error in the source generator itself, because building the solution can be enough
+	/// to solve it.
+	/// </para>
+	/// <para>
+	/// The problems only contain text. Anything else from the result would keep the assemblies of the source generators in
+	/// memory for as long as someone keeps the problems.
+	/// </para>
+	/// <para>
+	/// The result comes from a part of Roslyn that isn't public. If a version of Roslyn doesn't have it, this method adds a
+	/// problem that says so instead, and the solution stays usable.
+	/// </para>
+	/// </remarks>
+	/// <param name="problems">The list to add to.</param>
+	/// <param name="compileErrors">The errors that <see cref="FindCompileErrorsAsync"/> found.</param>
+	/// <param name="internals">The access to the internals of Roslyn.</param>
+	/// <param name="cancellationToken">The token that cancels the check.</param>
+	/// <returns>The task that completes when every project has been checked.</returns>
+	private async Task AddGeneratorProblemsAsync(
+		List<LoadProblem> problems,
+		Dictionary<ProjectId, Diagnostic[]> compileErrors,
+		RoslynInternals internals,
+		CancellationToken cancellationToken)
+	{
+		try
+		{
+			foreach (Project project in _solution.Projects)
+			{
+				if (await internals.GetGeneratorRunAsync(project, cancellationToken).ConfigureAwait(false) is GeneratorDriverRunResult run)
+				{
+					this.AddFailedGeneratorProblems(problems, project, run);
+					this.AddGeneratorErrorProblem(problems, project, run, compileErrors.GetValueOrDefault(project.Id, []));
+				}
+			}
+		}
+		catch (RoslynIncompatibleException exception)
+		{
+			problems.Add(new LoadProblem(
+				"UnverifiedGenerator",
+				"SymNet can't check whether every source generator finished, or whether any reported an error. The solution can still be "
+					+ "analyzed, but if one did either, nothing else reports that the source that it should generate can be missing from "
+					+ $"results. Reloading doesn't bring the check back, only a new version of SymNet can. {exception.Message}"));
 		}
 	}
 
@@ -519,5 +937,20 @@ public sealed class LoadedSolution : IDisposable
 		return new ProjectIdentity(
 			this.GetRelativePath(project.FilePath ?? project.Name),
 			string.IsNullOrEmpty(targetFramework) ? null : targetFramework);
+	}
+
+	/// <summary>
+	/// Describes to a client what a source generator reported.
+	/// </summary>
+	/// <param name="diagnostic">The diagnostic.</param>
+	/// <returns>The ID, the file and line if there are any, and the message.</returns>
+	private string Describe(Diagnostic diagnostic)
+	{
+		FileLinePositionSpan span = diagnostic.Location.GetLineSpan();
+		string place = string.IsNullOrEmpty(span.Path)
+			? ""
+			: $" in '{this.GetRelativePath(span.Path)}' (line {span.StartLinePosition.Line + 1})";
+
+		return $"{diagnostic.Id}{place}: {diagnostic.GetMessage()}";
 	}
 }
