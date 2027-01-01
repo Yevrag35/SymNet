@@ -162,7 +162,8 @@ public sealed class ReferenceLocationTests
 
 					foreach (ISymbol symbol in symbols)
 					{
-						Add(symbol, place);
+						// A call to an extension method on a value has a symbol of its own, without the first parameter.
+						Add((symbol as IMethodSymbol)?.ReducedFrom ?? symbol, place);
 						if (symbol is IMethodSymbol { MethodKind: MethodKind.Constructor })
 						{
 							Add(symbol.ContainingType, place);

@@ -174,7 +174,10 @@ public static partial class SolutionQueries
 			if (IsPartOf(groups[group].Definition, symbol))
 			{
 				// This doesn't copy anything, because the locations already are an immutable array.
-				matches.Add((group, groups[group].Locations.ToImmutableArray()));
+				ImmutableArray<ReferenceLocation> locations = groups[group].Locations.ToImmutableArray();
+				matches.Add((
+					group,
+					symbol is IPropertySymbol { IsIndexer: true } ? RemoveMisplaced(locations, cancellationToken) : locations));
 			}
 		}
 
@@ -479,6 +482,35 @@ public static partial class SolutionQueries
 	{
 		// The compiler doesn't choose in nameof(Run) either, but that code is correct: it refers to every overload.
 		return reference.IsCandidateLocation && reference.CandidateReason != CandidateReason.MemberGroup;
+	}
+
+	/// <summary>
+	/// Removes the references to an indexer that aren't at its brackets.
+	/// </summary>
+	/// <remarks>
+	/// For a null-conditional access that ends in an indexer, Roslyn also returns the place after the question mark. In
+	/// <c>items?.First()[0]</c>, that is the period, so the same use would count twice. In <c>items?["a"][0]</c>, it is the
+	/// brackets of another indexer. The search in brackets finds the indexers that are really at such a place.
+	/// </remarks>
+	/// <param name="locations">The locations that Roslyn returned for an indexer.</param>
+	/// <param name="cancellationToken">The token that cancels parsing a file.</param>
+	/// <returns>The other locations, in the same order.</returns>
+	private static ImmutableArray<ReferenceLocation> RemoveMisplaced(
+		ImmutableArray<ReferenceLocation> locations,
+		CancellationToken cancellationToken)
+	{
+		return locations.RemoveAll(reference =>
+		{
+			SyntaxNode root = reference.Location.SourceTree!.GetRoot(cancellationToken);
+
+			return root.FindToken(reference.Location.SourceSpan.Start, findInsideTrivia: true).Parent switch
+			{
+				MemberBindingExpressionSyntax => true,
+				BracketedArgumentListSyntax { Parent: ElementBindingExpressionSyntax binding } =>
+					(binding.Parent as ConditionalAccessExpressionSyntax)?.WhenNotNull != binding,
+				_ => false,
+			};
+		});
 	}
 
 	/// <summary>

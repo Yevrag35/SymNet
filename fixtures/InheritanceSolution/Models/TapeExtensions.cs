@@ -21,5 +21,12 @@ public static class TapeExtensions
 		public Band<T> Slice(int start, int length) => band;
 	}
 
+	extension(Beam beam)
+	{
+		public int this[int index] => index;
+
+		public Beam Slice(int start, int length) => beam;
+	}
+
 	public static Ribbon Slice(this Ribbon ribbon, int start, int length) => ribbon;
 }

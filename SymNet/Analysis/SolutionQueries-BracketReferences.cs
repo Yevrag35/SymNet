@@ -10,14 +10,51 @@ namespace SymNet.Analysis;
 public static partial class SolutionQueries
 {
 	/// <summary>
+	/// Adds the members that a list pattern uses.
+	/// </summary>
+	/// <param name="found">The collection to add to.</param>
+	/// <param name="document">The document that contains the list pattern.</param>
+	/// <param name="list">The list pattern.</param>
+	private static void AddListPattern(ConcurrentBag<FoundBracket> found, Document document, IListPatternOperation list)
+	{
+		int start = list.Syntax.SpanStart;
+		if (list.LengthSymbol is not null && ListPatternUses.ReadsLength(list))
+		{
+			found.Add(new FoundBracket(document, start, list.LengthSymbol, ReferenceUsage.Read, IsImplicit: true));
+		}
+
+		if (list.IndexerSymbol is not null && ListPatternUses.ReadsElement(list))
+		{
+			found.Add(new FoundBracket(document, start, list.IndexerSymbol, ReferenceUsage.Read, IsImplicit: true));
+		}
+
+		foreach (IPatternOperation pattern in list.Patterns)
+		{
+			if (pattern is ISlicePatternOperation { SliceSymbol: ISymbol member } slice && ListPatternUses.TakesSlice(list, slice))
+			{
+				found.Add(new FoundBracket(
+					document,
+					slice.Syntax.SpanStart,
+					member,
+					member is IMethodSymbol ? ReferenceUsage.Call : ReferenceUsage.Read,
+					IsImplicit: true));
+			}
+		}
+	}
+
+	/// <summary>
 	/// Finds the references to all members of the solution in brackets that Roslyn's search doesn't find.
 	/// </summary>
 	/// <remarks>
 	/// <para>
 	/// When code puts an <see cref="Index"/> or a <see cref="Range"/> in the brackets, and the type has no indexer for it, the
 	/// compiler uses other members instead: an indexer that takes a number or a method named <c>Slice</c>, and a property named
-	/// <c>Length</c> or <c>Count</c>. Roslyn's search only finds the indexer. It also misses every indexer that isn't the last
-	/// part of a null-conditional access, such as the one in <c>items?[0].Name</c>.
+	/// <c>Length</c> or <c>Count</c>. Roslyn's search only finds the indexer. List patterns use the same members, and it finds
+	/// none of those.
+	/// </para>
+	/// <para>
+	/// Roslyn's search also misses an indexer that isn't the last part of a null-conditional access, such as the one in
+	/// <c>items?[0].Name</c>, and one that is used on its own result, such as the second one in <c>node["a"]["b"]</c>.
 	/// </para>
 	/// <para>
 	/// Which members those are is always the compiler's own answer. The text only shows where there are brackets, which takes
@@ -31,7 +68,7 @@ public static partial class SolutionQueries
 		LoadedSolution loaded,
 		CancellationToken cancellationToken)
 	{
-		ConcurrentBag<(Document Document, int Start, ISymbol Member, ReferenceUsage Usage)> found = [];
+		ConcurrentBag<FoundBracket> found = [];
 		ImmutableArray<SearchedDocument> documents = await loaded.GetDocumentsAsync(cancellationToken).ConfigureAwait(false);
 		await Parallel.ForEachAsync(documents, cancellationToken, async (source, token) =>
 		{
@@ -43,24 +80,35 @@ public static partial class SolutionQueries
 			{
 				root ??= (await document.GetSyntaxRootAsync(token).ConfigureAwait(false))!;
 				SyntaxToken bracket = root.FindToken(start);
-				if (bracket.SpanStart != start || bracket.Parent is not BracketedArgumentListSyntax brackets)
+				if (bracket.SpanStart != start || bracket.Parent is not (BracketedArgumentListSyntax or ListPatternSyntax))
 				{
 					continue;
 				}
 
-				bool isConditional = brackets.Parent is ElementBindingExpressionSyntax;
-				if (!isConditional && brackets.Arguments is not [{ Expression: not LiteralExpressionSyntax }])
+				BracketedArgumentListSyntax? arguments = bracket.Parent as BracketedArgumentListSyntax;
+				bool isIndexerMissed = arguments is not null && IsIndexerMissed(arguments);
+				if (arguments is not null && !isIndexerMissed && arguments.Arguments is not [{ Expression: not LiteralExpressionSyntax }])
 				{
 					continue;
 				}
 
 				model ??= GetModel((await document.Project.GetCompilationAsync(token).ConfigureAwait(false))!, root.SyntaxTree);
-				if (!isConditional && !IsIndexOrRange(model.GetTypeInfo(brackets.Arguments[0].Expression, token).Type))
+				if (arguments is null)
+				{
+					if (model.GetOperation(bracket.Parent, token) is IListPatternOperation list)
+					{
+						AddListPattern(found, document, list);
+					}
+
+					continue;
+				}
+
+				if (!isIndexerMissed && !IsIndexOrRange(model.GetTypeInfo(arguments.Arguments[0].Expression, token).Type))
 				{
 					continue;
 				}
 
-				IOperation? operation = model.GetOperation(brackets.Parent!, token);
+				IOperation? operation = model.GetOperation(arguments.Parent!, token);
 				ISymbol? indexer = operation switch
 				{
 					IImplicitIndexerReferenceOperation implicitIndexer => implicitIndexer.IndexerSymbol,
@@ -69,34 +117,35 @@ public static partial class SolutionQueries
 				};
 				if (indexer is IMethodSymbol)
 				{
-					found.Add((document, start, indexer, ReferenceUsage.Call));
+					found.Add(new FoundBracket(document, start, indexer, ReferenceUsage.Call, IsImplicit: true));
 				}
-				else if (indexer is not null && isConditional)
+				else if (indexer is not null && isIndexerMissed)
 				{
-					found.Add((document, start, indexer, GetIndexerUsage(brackets.Parent!)));
+					// The brackets are how code refers to an indexer, so this isn't implicit.
+					found.Add(new FoundBracket(document, start, indexer, UsageClassifier.GetIndexerUsage(arguments), IsImplicit: false));
 				}
 
 				if (operation is IImplicitIndexerReferenceOperation pattern && ReadsLength(pattern.Argument))
 				{
-					found.Add((document, start, pattern.LengthSymbol, ReferenceUsage.Read));
+					found.Add(new FoundBracket(document, start, pattern.LengthSymbol, ReferenceUsage.Read, IsImplicit: true));
 				}
 			}
 		}).ConfigureAwait(false);
 
 		MemberKeys keys = new(loaded, cancellationToken);
 		ImmutableArray<BracketReference>.Builder references = ImmutableArray.CreateBuilder<BracketReference>();
-		foreach ((Document document, int start, ISymbol member, ReferenceUsage usage) in found)
+		foreach (FoundBracket each in found)
 		{
 			// Most of these are members of .NET, such as the Slice method of a span.
-			MemberKey key = keys.Get(member);
+			MemberKey key = keys.Get(each.Member);
 			if (key.Project is not null)
 			{
 				references.Add(new BracketReference(
-					document,
-					start,
+					each.Document,
+					each.Start,
 					new SymbolIdentity(key.Project, key.DocumentationId, key.SourceFile),
-					usage,
-					IsImplicit: member is not IPropertySymbol { IsIndexer: true }));
+					each.Usage,
+					each.IsImplicit));
 			}
 		}
 
@@ -155,19 +204,30 @@ public static partial class SolutionQueries
 	}
 
 	/// <summary>
-	/// Gets what code does with an indexer in a null-conditional access.
+	/// Determines whether Roslyn's search can miss the indexer that brackets refer to.
 	/// </summary>
-	/// <param name="binding">The brackets, without what is in front of the question mark.</param>
-	/// <returns>The usage.</returns>
-	private static ReferenceUsage GetIndexerUsage(SyntaxNode binding)
+	/// <param name="arguments">The brackets.</param>
+	/// <returns>
+	/// <see langword="true"/> if the brackets follow a question mark or other brackets; otherwise, <see langword="false"/>.
+	/// </returns>
+	private static bool IsIndexerMissed(BracketedArgumentListSyntax arguments)
 	{
-		// C# doesn't allow anything else here that changes the element, such as ++ or the ref keyword.
-		if (binding.Parent is not AssignmentExpressionSyntax assignment || assignment.Left != binding)
+		if (arguments.Parent is not ElementAccessExpressionSyntax access)
 		{
-			return ReferenceUsage.Read;
+			return arguments.Parent is ElementBindingExpressionSyntax;
 		}
 
-		return assignment.IsKind(SyntaxKind.SimpleAssignmentExpression) ? ReferenceUsage.Write : ReferenceUsage.ReadWrite;
+		// Roslyn looks at what these are around, too.
+		ExpressionSyntax receiver = access.Expression;
+		while (receiver is ParenthesizedExpressionSyntax
+			|| receiver.IsKind(SyntaxKind.SuppressNullableWarningExpression))
+		{
+			receiver = receiver is ParenthesizedExpressionSyntax parenthesized
+				? parenthesized.Expression
+				: ((PostfixUnaryExpressionSyntax)receiver).Operand;
+		}
+
+		return receiver is ElementAccessExpressionSyntax or ElementBindingExpressionSyntax;
 	}
 
 	/// <summary>
@@ -213,4 +273,21 @@ public static partial class SolutionQueries
 				};
 		}
 	}
+
+	/// <summary>
+	/// Represents a reference in brackets to a member that might be declared outside the solution.
+	/// </summary>
+	/// <param name="Document">The document that contains the brackets.</param>
+	/// <param name="Start">The position of the reference in the text of the document.</param>
+	/// <param name="Member">The member.</param>
+	/// <param name="Usage">What the code does with the member.</param>
+	/// <param name="IsImplicit">
+	/// <see langword="true"/> if the source doesn't name the member; otherwise, <see langword="false"/>.
+	/// </param>
+	private readonly record struct FoundBracket(
+		Document Document,
+		int Start,
+		ISymbol Member,
+		ReferenceUsage Usage,
+		bool IsImplicit);
 }

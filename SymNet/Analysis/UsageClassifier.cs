@@ -12,6 +12,35 @@ namespace SymNet.Analysis;
 internal static class UsageClassifier
 {
 	/// <summary>
+	/// Gets the usage of an indexer at a reference to it that Roslyn didn't find.
+	/// </summary>
+	/// <param name="arguments">The brackets of the indexer.</param>
+	/// <returns>The usage.</returns>
+	public static ReferenceUsage GetIndexerUsage(BracketedArgumentListSyntax arguments)
+	{
+		SyntaxNode name = GetQualifiedName(arguments);
+		SyntaxNode target = name;
+		while (target.Parent is ArgumentSyntax { Parent: TupleExpressionSyntax tuple })
+		{
+			target = tuple;
+		}
+
+		// This is what Roslyn finds out about a reference of its own, as far as it is possible for an indexer.
+		bool isWritten = target.Parent switch
+		{
+			ArgumentSyntax argument => argument.RefKindKeyword.Kind() is SyntaxKind.OutKeyword or SyntaxKind.RefKeyword,
+			AssignmentExpressionSyntax assignment => assignment.Left == target,
+			PostfixUnaryExpressionSyntax or PrefixUnaryExpressionSyntax => target.Parent.Kind()
+				is SyntaxKind.PostDecrementExpression or SyntaxKind.PostIncrementExpression
+				or SyntaxKind.PreDecrementExpression or SyntaxKind.PreIncrementExpression,
+			RefExpressionSyntax => true,
+			_ => false,
+		};
+
+		return GetValueUsage(name, isWritten);
+	}
+
+	/// <summary>
 	/// Gets the usage of a type or a member at a reference to it.
 	/// </summary>
 	/// <param name="internals">The access to the internals of Roslyn.</param>
@@ -94,7 +123,8 @@ internal static class UsageClassifier
 		{
 			AliasQualifiedNameSyntax alias => alias.Name == node,
 			ElementAccessExpressionSyntax element => element.ArgumentList == node,
-			ElementBindingExpressionSyntax or MemberBindingExpressionSyntax or ParenthesizedExpressionSyntax => true,
+			ElementBindingExpressionSyntax or ImplicitElementAccessSyntax or MemberBindingExpressionSyntax
+				or ParenthesizedExpressionSyntax => true,
 			MemberAccessExpressionSyntax access => access.Name == node,
 			QualifiedNameSyntax qualified => qualified.Right == node,
 			_ => false,
@@ -168,6 +198,8 @@ internal static class UsageClassifier
 		{
 			_ when isWritten is null => ReferenceUsage.Unknown,
 			_ when !isWritten.Value => ReferenceUsage.Read,
+			// Braces in an object initializer, as in { Owner = { Name = "" } }, only change what the member already has.
+			AssignmentExpressionSyntax { Right: InitializerExpressionSyntax } => ReferenceUsage.Read,
 			// Without the ref keyword, it is an out argument or part of the tuple on the left of a deconstruction.
 			ArgumentSyntax argument when !argument.RefKindKeyword.IsKind(SyntaxKind.RefKeyword) => ReferenceUsage.Write,
 			AssignmentExpressionSyntax assignment when assignment.IsKind(SyntaxKind.SimpleAssignmentExpression) =>

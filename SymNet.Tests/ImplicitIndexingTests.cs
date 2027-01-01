@@ -67,7 +67,7 @@ public sealed class ImplicitIndexingTests
 				"Write: other?[8] = tape;",
 				"Read: _ = other?[9].Number;",
 				"Read: _ = other?[1..2][^1].Number;",
-				"ReadWrite: _ = new Tape { [^1] = tape };",
+				"Write: _ = new Tape { [^1] = tape };",
 			],
 			await this.DescribeAsync(s_contracts, "P:Contracts.Tape.Item(System.Int32)"));
 	}
@@ -100,20 +100,12 @@ public sealed class ImplicitIndexingTests
 	[Fact]
 	public async Task Length_is_read_exactly_where_running_the_code_reads_it()
 	{
-		// This doesn't rely on how SymNet or Roslyn's public model describe the code. It compiles it, and runs each method.
-		Project project = _loaded.Solution.Projects.Single(each => _loaded.GetIdentity(each) == s_contracts);
-		using MemoryStream assembly = new();
-		EmitResult emitted = (await project.GetCompilationAsync(CancellationToken))!.Emit(assembly, cancellationToken: CancellationToken);
-		Assert.True(emitted.Success, string.Join(Environment.NewLine, emitted.Diagnostics));
-		assembly.Position = 0;
-		AssemblyLoadContext context = new(name: null, isCollectible: true);
 		List<string> expected = [];
 		int uses = 0;
-		try
+		await RunContractsAsync(_loaded, contracts =>
 		{
-			Assembly contracts = context.LoadFromStream(assembly);
 			Type meterType = contracts.GetType("Contracts.Meter", throwOnError: true)!;
-			foreach (MethodInfo use in contracts.GetType("Contracts.MeterUses", throwOnError: true)!.GetMethods(BindingFlags.Public | BindingFlags.Static))
+			foreach (MethodInfo use in GetUses(contracts, "Contracts.MeterUses"))
 			{
 				object meter = Activator.CreateInstance(meterType)!;
 				_ = use.Invoke(null, [meter]);
@@ -123,11 +115,7 @@ public sealed class ImplicitIndexingTests
 					expected.Add($"M:Contracts.MeterUses.{use.Name}(Contracts.Meter)");
 				}
 			}
-		}
-		finally
-		{
-			context.Unload();
-		}
+		});
 
 		ReferencesResult result = await this.FindAsync(new SymbolIdentity(s_contracts, "P:Contracts.Meter.Length"));
 
@@ -151,6 +139,68 @@ public sealed class ImplicitIndexingTests
 		Assert.Empty(await this.DescribeAsync(s_contracts, "P:Contracts.Log.Item(System.Int32)"));
 		Assert.Empty(await this.DescribeAsync(s_contracts, "P:Contracts.Log.Length"));
 		Assert.Empty(await this.DescribeAsync(s_contracts, "M:Contracts.Log.Slice(System.Int32,System.Int32)"));
+	}
+
+	[Fact]
+	public async Task Indexers_after_a_question_mark_are_at_their_own_brackets()
+	{
+		// Each number is unique in its method, so the text at the place shows which brackets it is.
+		Assert.Equal(
+			["[1]", "[^2]", "[3]", "[4]", "[5]", "[6]", "[7]", "[8]", "[9]", "[10]", "[11]"],
+			await this.GetBracketsAsync("P:Contracts.Spindle.Item(System.Int32)", "M:Models.SpindleUses.Chain(Contracts.Spindle,Contracts.Spindle)"));
+		Assert.Equal(
+			["[\"a\"]"],
+			await this.GetBracketsAsync("P:Contracts.Spindle.Item(System.String)", "M:Models.SpindleUses.Chain(Contracts.Spindle,Contracts.Spindle)"));
+		Assert.Equal(
+			["[1..]"],
+			await this.GetBracketsAsync("M:Contracts.Spindle.Slice(System.Int32,System.Int32)", "M:Models.SpindleUses.Chain(Contracts.Spindle,Contracts.Spindle)"));
+	}
+
+	[Fact]
+	public async Task Indexers_on_the_result_of_the_same_indexer_are_found()
+	{
+		Assert.Equal(
+			[
+				"Read: _ = spindle[20][21][22];",
+				"Read: _ = spindle[20][21][22];",
+				"Read: _ = spindle[20][21][22];",
+				"Read: _ = (spindle[23])[^24];",
+				"Read: _ = (spindle[23])[^24];",
+				"Read: _ = spindle[25]![26];",
+				"Read: _ = spindle[25]![26];",
+				"Read: spindle[27][28] = spindle;",
+				"Write: spindle[27][28] = spindle;",
+				"Read: spindle[29][30] ??= spindle;",
+				"ReadWrite: spindle[29][30] ??= spindle;",
+				"Read: (spindle[31][32], _) = (spindle, 0);",
+				"Write: (spindle[31][32], _) = (spindle, 0);",
+				"Read: _ = spindle[\"b\"][\"c\"][33];",
+			],
+			(await this.DescribeAsync(s_contracts, "P:Contracts.Spindle.Item(System.Int32)"))[11..^5]);
+		Assert.Equal(
+			["Read: _ = spindle?[\"a\"][3];", "Read: _ = spindle[\"b\"][\"c\"][33];", "Read: _ = spindle[\"b\"][\"c\"][33];"],
+			await this.DescribeAsync(s_contracts, "P:Contracts.Spindle.Item(System.String)"));
+	}
+
+	[Fact]
+	public async Task Object_initializers_write_an_element_unless_they_only_change_what_is_in_it()
+	{
+		string[] uses = await this.DescribeAsync(s_contracts, "P:Contracts.Spindle.Item(System.Int32)");
+
+		Assert.Equal(
+			[
+				"Write: _ = new Spindle { [1] = other, [^2] = other };",
+				"Write: _ = new Spindle { [1] = other, [^2] = other };",
+				"Read: _ = new Spindle { [3] = { Number = 4 } };",
+				"Write: _ = new Spindle { Next = { [5] = other } };",
+				"Documentation: /// <summary>See <see cref=\"Spindle.this[int]\"/>.</summary>",
+			],
+			uses[^5..]);
+
+		// The same goes for a property, which this initializer can't set at all.
+		Assert.Contains(
+			"Read: _ = new Spindle { Next = { [5] = other } };",
+			await this.DescribeAsync(s_contracts, "P:Contracts.Spindle.Next"));
 	}
 
 	[Fact]
@@ -219,6 +269,8 @@ public sealed class ImplicitIndexingTests
 				"public int Length { get; } - Read (implicit): _ = band[1..];",
 				"public int this[int index] { get; } - Read: _ = band[^1];",
 				"public Contracts.Band<T> Slice(int start, int length) - Call (implicit): _ = band[1..];",
+				"public int this[int index] { get; } - Read (implicit): _ = beam is [5, .. var rest] && rest is not null;",
+				"public Contracts.Beam Slice(int start, int length) - Call (implicit): _ = beam is [5, .. var rest] && rest is not null;",
 				"public static Contracts.Ribbon Slice(this Contracts.Ribbon ribbon, int start, int length) - Call (implicit): _ = ribbon[1..];",
 			],
 			uses);
@@ -290,6 +342,37 @@ public sealed class ImplicitIndexingTests
 		}
 	}
 
+	/// <summary>
+	/// Compiles the project that declares the fixture's contracts, and runs code in it.
+	/// </summary>
+	/// <remarks>
+	/// What the code does when it runs doesn't depend on how SymNet or Roslyn's public model describe it.
+	/// </remarks>
+	internal static async Task RunContractsAsync(LoadedSolution loaded, Action<Assembly> run)
+	{
+		Project project = loaded.Solution.Projects.Single(each => loaded.GetIdentity(each) == s_contracts);
+		using MemoryStream assembly = new();
+		EmitResult emitted = (await project.GetCompilationAsync(CancellationToken))!.Emit(assembly, cancellationToken: CancellationToken);
+		Assert.True(emitted.Success, string.Join(Environment.NewLine, emitted.Diagnostics));
+		assembly.Position = 0;
+		AssemblyLoadContext context = new(name: null, isCollectible: true);
+		try
+		{
+			run(context.LoadFromStream(assembly));
+		}
+		finally
+		{
+			context.Unload();
+		}
+	}
+
+	internal static IEnumerable<MethodInfo> GetUses(Assembly assembly, string type)
+	{
+		return assembly.GetType(type, throwOnError: true)!
+			.GetMethods(BindingFlags.Public | BindingFlags.Static)
+			.Where(static method => !method.IsGenericMethod);
+	}
+
 	private static string[] Describe(ReferencesResult result)
 	{
 		return [
@@ -303,6 +386,23 @@ public sealed class ImplicitIndexingTests
 	private async Task<string[]> DescribeAsync(ProjectIdentity project, string documentationId)
 	{
 		return Describe(await this.FindAsync(new SymbolIdentity(project, documentationId)));
+	}
+
+	private async Task<string[]> GetBracketsAsync(string documentationId, string container)
+	{
+		ReferencesResult result = await this.FindAsync(new SymbolIdentity(s_contracts, documentationId));
+		string[] lines = await File.ReadAllLinesAsync(
+			Path.Combine(Path.GetDirectoryName(_loaded.FullPath)!, "Models", "Spindles.cs"),
+			CancellationToken);
+
+		return [
+			.. from project in result.Projects
+			   from file in project.Files
+			   from each in file.Containers
+			   where each.DocumentationId == container
+			   from reference in each.References
+			   let rest = lines[reference.Line - 1][(reference.Column - 1)..]
+			   select rest[..(rest.IndexOf(']') + 1)]];
 	}
 
 	private Task<ReferencesResult> FindAsync(SymbolIdentity id, int maxResults = int.MaxValue)

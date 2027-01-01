@@ -83,3 +83,8 @@ public class Ribbon
 {
 	public int Count => 10;
 }
+
+public class Beam
+{
+	public int Count => 10;
+}
