@@ -411,6 +411,32 @@ public sealed class ReferenceTests : IClassFixture<ReferenceTests.LoadedReferenc
 				.Select(static use => $"{use.Line}:{use.Column} {use.Reason}: {use.Text}"));
 	}
 
+	[Fact]
+	public async Task Unresolved_uses_are_found_at_the_end_of_a_large_file()
+	{
+		CancellationToken cancellationToken = TestContext.Current.CancellationToken;
+		string solutionPath = await FixtureSolutions.CopyAsync(FixtureSolutions.Reference, "LargeFile", cancellationToken);
+		string file = Path.Combine(Path.GetDirectoryName(solutionPath)!, "Broken", "Spellings.cs");
+
+		// Roslyn doesn't keep the text of a file in one string from 40,960 characters on, so those are read in another way.
+		string source = $"// {new string('-', 50_000)}\n{await File.ReadAllTextAsync(file, cancellationToken)}";
+		await File.WriteAllTextAsync(file, source, cancellationToken);
+
+		using LoadedSolution loaded = await LoadedSolution.LoadAsync(solutionPath, cancellationToken);
+		SymbolIdentity volume = new(s_library, "P:Library.Bell.Volume");
+		ReferencesResult large = await FindAsync(loaded, volume, includeUnresolved: true);
+		ReferencesResult normal = await FindAsync(_loaded, volume, includeUnresolved: true);
+
+		Assert.Equal(7, normal.Unresolved!.Single(static file => file.File == "Broken/Spellings.cs").Uses.Count);
+		Assert.Equal(Describe(normal, addedLines: 1), Describe(large, addedLines: 0));
+
+		static IEnumerable<string> Describe(ReferencesResult result, int addedLines)
+		{
+			return result.Unresolved!.Single(static file => file.File == "Broken/Spellings.cs").Uses
+				.Select(use => $"{use.Line + addedLines}:{use.Column} {use.Reason}: {use.Text}");
+		}
+	}
+
 	[Theory]
 	[InlineData("P:Broken.Gauge.Speed", "16:8 _ = 2Speed;", "17:15 _ = \"text\"u8Speed;", "18:11 _ = \\u12Speed;")]
 	[InlineData("P:Broken.Gauge.u8u", "19:15 _ = \"text\"u8u8u;")]
