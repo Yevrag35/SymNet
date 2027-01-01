@@ -90,6 +90,10 @@ public static partial class SolutionQueries
 		}
 
 		(Project project, ISymbol symbol) = await ResolveSymbolAsync(loaded, symbolId, cancellationToken).ConfigureAwait(false);
+		SymbolIdentity id = new(
+			loaded.GetIdentity(project),
+			symbol.GetDocumentationCommentId()!,
+			GetFileLocalSource(loaded, symbol));
 
 		HashSet<string> limitations = [];
 
@@ -103,6 +107,7 @@ public static partial class SolutionQueries
 			project,
 			symbol,
 			groups,
+			await FindBracketReferencesAsync(loaded, id, symbol, cancellationToken).ConfigureAwait(false),
 			maxResults,
 			cancellationToken).ConfigureAwait(false);
 
@@ -119,7 +124,7 @@ public static partial class SolutionQueries
 			cancellationToken).ConfigureAwait(false);
 
 		return new ReferencesResult(
-			new SymbolIdentity(loaded.GetIdentity(project), symbol.GetDocumentationCommentId()!, GetFileLocalSource(loaded, symbol)),
+			id,
 			total,
 			projects,
 			await GetRelatedMembersAsync(loaded, symbol, cancellationToken).ConfigureAwait(false),
@@ -130,7 +135,7 @@ public static partial class SolutionQueries
 	}
 
 	/// <summary>
-	/// Collects the references to a symbol from everything that Roslyn found.
+	/// Collects the references to a symbol from everything that was found.
 	/// </summary>
 	/// <remarks>
 	/// <para>
@@ -146,18 +151,20 @@ public static partial class SolutionQueries
 	/// <param name="owner">The project that declares the symbol.</param>
 	/// <param name="symbol">The type or the member.</param>
 	/// <param name="groups">What Roslyn found, which can include references to other symbols.</param>
+	/// <param name="brackets">The references in brackets to this symbol that Roslyn didn't find.</param>
 	/// <param name="maxResults">The highest number of references to return.</param>
 	/// <param name="cancellationToken">The token that cancels the lookup of the projects.</param>
 	/// <returns>
 	/// The number of references in the projects that can refer to the symbol, and the first of them, ordered by project,
-	/// file, and position. No two of them are at the same place. If Roslyn found several there, the one that is certain and
-	/// explicit is kept.
+	/// file, and position. No two of them are at the same place. If there are several, the one that is certain and explicit
+	/// is kept.
 	/// </returns>
 	private static async Task<(int Total, ReadOnlyMemory<FoundReference> References)> CollectAsync(
 		LoadedSolution loaded,
 		Project owner,
 		ISymbol symbol,
 		ImmutableArray<ReferencedSymbol> groups,
+		List<BracketReference> brackets,
 		int maxResults,
 		CancellationToken cancellationToken)
 	{
@@ -189,22 +196,7 @@ public static partial class SolutionQueries
 					document = current;
 					if (!filesById.TryGetValue(current.Id, out file))
 					{
-						// Roslyn treats the target frameworks of a project as one, so some projects have to be left out.
-						if (!projects.TryGetValue(current.Project.Id, out ProjectKey? key))
-						{
-							key = await FindAssemblyAsync(loaded, current.Project, owner, cancellationToken).ConfigureAwait(false) is null
-								? null
-								: new ProjectKey(loaded.GetIdentity(current.Project));
-							projects.Add(current.Project.Id, key);
-						}
-
-						if (key is not null)
-						{
-							file = new ReferencedFile(current, key, locations.ItemRef(i).Location.SourceTree!.FilePath);
-							files.Add(file);
-						}
-
-						filesById.Add(current.Id, file);
+						file = await AddFileAsync(current, locations.ItemRef(i).Location.SourceTree!.FilePath).ConfigureAwait(false);
 					}
 				}
 
@@ -212,7 +204,39 @@ public static partial class SolutionQueries
 			}
 		}
 
-		return files.Count == 0 ? default : SelectFirst(matches, files, filesById, maxResults);
+		foreach (BracketReference bracket in brackets)
+		{
+			if (!filesById.TryGetValue(bracket.Document.Id, out file))
+			{
+				file = await AddFileAsync(bracket.Document, bracket.Document.FilePath ?? "").ConfigureAwait(false);
+			}
+
+			file?.AddPosition(bracket.Start);
+		}
+
+		return files.Count == 0 ? default : SelectFirst(matches, brackets, files, filesById, maxResults);
+
+		async Task<ReferencedFile?> AddFileAsync(Document added, string path)
+		{
+			// Roslyn treats the target frameworks of a project as one, so some projects have to be left out.
+			if (!projects.TryGetValue(added.Project.Id, out ProjectKey? key))
+			{
+				key = await FindAssemblyAsync(loaded, added.Project, owner, cancellationToken).ConfigureAwait(false) is null
+					? null
+					: new ProjectKey(loaded.GetIdentity(added.Project));
+				projects.Add(added.Project.Id, key);
+			}
+
+			ReferencedFile? referenced = key is null ? null : new ReferencedFile(added, key, path);
+			if (referenced is not null)
+			{
+				files.Add(referenced);
+			}
+
+			filesById.Add(added.Id, referenced);
+
+			return referenced;
+		}
 	}
 
 	/// <summary>
@@ -267,7 +291,7 @@ public static partial class SolutionQueries
 				projectFiles.Add(new FileReferences(path, isSourceGenerated, fileContainers));
 			}
 
-			// Roslyn can only find a reference in a document that has both of these.
+			// Every document with a reference has both of these.
 			SyntaxNode root = (await file.Document.GetSyntaxRootAsync(cancellationToken).ConfigureAwait(false))!;
 			SemanticModel model = (await file.Document.GetSemanticModelAsync(cancellationToken).ConfigureAwait(false))!;
 			SourceText text = await file.Document.GetTextAsync(cancellationToken).ConfigureAwait(false);
@@ -292,10 +316,11 @@ public static partial class SolutionQueries
 				summaries.Add(new ReferenceSummary(
 					line.LineNumber + 1,
 					reference.Start - line.Start + 1,
-					UsageClassifier.GetUsage(internals, symbol, reference.Location, node, model, limitations, cancellationToken),
+					reference.Bracket?.Usage
+						?? UsageClassifier.GetUsage(internals, symbol, reference.Location, node, model, limitations, cancellationToken),
 					GetLine(text, line),
-					reference.Location.IsImplicit,
-					IsUncertain(reference.Location)));
+					reference.IsImplicit,
+					reference.IsUncertain));
 			}
 		}
 
@@ -467,19 +492,21 @@ public static partial class SolutionQueries
 	/// The locations of the references, in the same order as in the first pass, and the number of the group that each array
 	/// belongs to.
 	/// </param>
-	/// <param name="files">The files that contain them, which are put in order.</param>
+	/// <param name="brackets">The references in brackets that Roslyn didn't find, in the same order as in the first pass.</param>
+	/// <param name="files">The files that contain all of them, which are put in order.</param>
 	/// <param name="filesById">The same files by document, with <see langword="null"/> for one to leave out.</param>
 	/// <param name="maxResults">The highest number of references to return.</param>
 	/// <returns>The number of references at different places, and the first of them in order.</returns>
 	private static (int Total, ReadOnlyMemory<FoundReference> References) SelectFirst(
 		List<(int Group, ImmutableArray<ReferenceLocation> Locations)> matches,
+		List<BracketReference> brackets,
 		List<ReferencedFile> files,
 		Dictionary<DocumentId, ReferencedFile?> filesById,
 		int maxResults)
 	{
 		SetOrder(files);
 
-		long found = 0;
+		long found = brackets.Count;
 		foreach ((_, ImmutableArray<ReferenceLocation> locations) in matches)
 		{
 			found += locations.Length;
@@ -525,19 +552,20 @@ public static partial class SolutionQueries
 					continue;
 				}
 
-				FoundReference reference = new(file, locations, group, i);
-				if (isFull && reference.CompareTo(first[limit - 1]) > 0)
+				Add(new FoundReference(file, locations, group, i));
+			}
+		}
+
+		for (int i = 0; i < brackets.Count; i++)
+		{
+			if (filesById[brackets[i].Document.Id] is ReferencedFile bracketFile)
+			{
+				if (bracketFile.HasOutOfOrderPositions)
 				{
-					continue;
+					bracketFile.RemoveRepetition(brackets[i].Start);
 				}
 
-				if (count == first.Length)
-				{
-					count = Math.Min(SortAndDeduplicate(first), limit);
-					isFull = count == limit;
-				}
-
-				first[count++] = reference;
+				Add(new FoundReference(bracketFile, brackets[i], i));
 			}
 		}
 
@@ -548,6 +576,22 @@ public static partial class SolutionQueries
 		}
 
 		return (total, first.AsMemory(0, Math.Min(SortAndDeduplicate(first.AsSpan(0, count)), limit)));
+
+		void Add(in FoundReference reference)
+		{
+			if (isFull && reference.CompareTo(first[limit - 1]) > 0)
+			{
+				return;
+			}
+
+			if (count == first.Length)
+			{
+				count = Math.Min(SortAndDeduplicate(first), limit);
+				isFull = count == limit;
+			}
+
+			first[count++] = reference;
+		}
 	}
 
 	/// <summary>
@@ -592,14 +636,23 @@ public static partial class SolutionQueries
 	}
 
 	/// <summary>
-	/// Represents a reference that Roslyn found, with what decides its place in the results.
+	/// Represents a reference that Roslyn or the search in brackets found, with what decides its place in the results.
 	/// </summary>
 	private readonly struct FoundReference : IComparable<FoundReference>
 	{
+		private const int IMPLICIT = 1;
+		private const int UNCERTAIN = 2;
+
 		private readonly int _group;
 		private readonly int _index;
 		private readonly ImmutableArray<ReferenceLocation> _locations;
 		private readonly int _precedence;
+
+		/// <summary>
+		/// Gets what the search in brackets knows about the reference.
+		/// </summary>
+		/// <value>The reference in brackets, or <see langword="null"/> if Roslyn found this one.</value>
+		public BracketReference? Bracket { get; }
 
 		/// <summary>
 		/// Gets the file that contains the reference.
@@ -608,9 +661,23 @@ public static partial class SolutionQueries
 		public ReferencedFile File { get; }
 
 		/// <summary>
+		/// Gets a value that indicates whether the source doesn't name what it refers to.
+		/// </summary>
+		/// <value><see langword="true"/> if it doesn't; otherwise, <see langword="false"/>.</value>
+		public bool IsImplicit => (_precedence & IMPLICIT) != 0;
+
+		/// <summary>
+		/// Gets a value that indicates whether the reference might be to something else.
+		/// </summary>
+		/// <value><see langword="true"/> if it might be; otherwise, <see langword="false"/>.</value>
+		public bool IsUncertain => (_precedence & UNCERTAIN) != 0;
+
+		/// <summary>
 		/// Gets what Roslyn knows about the reference.
 		/// </summary>
-		/// <value>A reference to the location in the array that Roslyn returned.</value>
+		/// <value>
+		/// A reference to the location in the array that Roslyn returned. There is none if <see cref="Bracket"/> has a value.
+		/// </value>
 		public ref readonly ReferenceLocation Location => ref _locations.ItemRef(_index);
 
 		/// <summary>
@@ -634,8 +701,25 @@ public static partial class SolutionQueries
 			this.File = file;
 
 			ref readonly ReferenceLocation location = ref locations.ItemRef(index);
-			_precedence = (IsUncertain(location) ? 2 : 0) + (location.IsImplicit ? 1 : 0);
+			_precedence = (SolutionQueries.IsUncertain(location) ? UNCERTAIN : 0) | (location.IsImplicit ? IMPLICIT : 0);
 			this.Start = location.Location.SourceSpan.Start;
+		}
+
+		/// <summary>
+		/// Initializes a new <see cref="FoundReference"/> instance for a reference in brackets that Roslyn didn't find.
+		/// </summary>
+		/// <param name="file">The file that contains the reference.</param>
+		/// <param name="bracket">The reference in brackets.</param>
+		/// <param name="index">The number of the reference, in the order that they were found in.</param>
+		public FoundReference(ReferencedFile file, BracketReference bracket, int index)
+		{
+			// At the same place, what Roslyn found comes first.
+			_group = int.MaxValue;
+			_index = index;
+			_precedence = bracket.IsImplicit ? IMPLICIT : 0;
+			this.Bracket = bracket;
+			this.File = file;
+			this.Start = bracket.Start;
 		}
 
 		/// <summary>

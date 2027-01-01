@@ -142,8 +142,8 @@ public sealed class SolutionTools
 		is the member or type around them. To ask about a container or a related member, combine its project and
 		documentationId, and its sourceFile if it has one, into an id object. Each reference has the line of source and
 		its usage, such as Call, Read, Write, ReadWrite, Create, BaseType, or ParameterType. These appear only when they
-		are true: isImplicit marks a use that the source doesn't name, such as Dispose in a using statement, and
-		isCandidate marks code with an error that might refer to something else.
+		are true: isImplicit marks a use that the source doesn't name, such as Dispose in a using statement or Slice in
+		items[1..3], and isCandidate marks code with an error that might refer to something else.
 		Only references to exactly this symbol are included. For a member, relatedMembers lists what it implements or
 		overrides, and what implements or overrides it. Those without a project are declared outside the solution. A call
 		to a member that it implements or overrides can also run this one, so call this again with the ids of those members

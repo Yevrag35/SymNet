@@ -30,6 +30,15 @@ public sealed class LoadedSolution : IDisposable
 	private ImmutableArray<SearchedDocument> _documents;
 
 	/// <summary>
+	/// Gets or sets the references to members in brackets that Roslyn's search doesn't find.
+	/// </summary>
+	/// <remarks>
+	/// Several searches can set this at once. The solution never changes, so they can only find the same references.
+	/// </remarks>
+	/// <value>The references, or an uninitialized array if no search has looked for them yet.</value>
+	internal ImmutableArray<BracketReference> BracketReferences { get; set; }
+
+	/// <summary>
 	/// Gets the full path of the solution file.
 	/// </summary>
 	/// <value>The full path of the solution file.</value>

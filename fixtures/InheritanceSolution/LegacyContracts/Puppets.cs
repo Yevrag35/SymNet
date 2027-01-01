@@ -12,3 +12,8 @@ public class SharedPuppet : Shared
 {
 	public override void Work() => Create().Work();
 }
+
+public class SpoolUser
+{
+	public Plugins.Spool Use(Plugins.Spool spool) => spool[4..];
+}

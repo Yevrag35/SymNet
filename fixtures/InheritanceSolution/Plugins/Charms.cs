@@ -19,3 +19,11 @@ public class Scroll :
 #endif
 {
 }
+
+// Another file declares a class with the same name.
+file sealed class Clip
+{
+	public int Length => 10;
+
+	public Clip Slice(int start, int length) => this[2..];
+}
