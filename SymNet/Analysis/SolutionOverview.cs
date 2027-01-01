@@ -16,9 +16,19 @@ namespace SymNet.Analysis;
 /// The warnings that MSBuild and Roslyn gave, which by themselves don't make results incomplete, or an empty list if
 /// there are none.
 /// </param>
+/// <param name="Freshness">
+/// The reason that results can be outdated, or <see langword="null"/> if no changed file was detected, which doesn't mean that
+/// there is none.
+/// </param>
+/// <param name="FileChanges">
+/// The files that have changed since the solution was loaded, or <see langword="null"/> if <paramref name="Freshness"/> is
+/// <see langword="null"/>.
+/// </param>
 public sealed record SolutionOverview(
 	string SolutionPath,
 	DateTimeOffset LoadedAt,
 	IReadOnlyList<ProjectSummary> Projects,
 	IReadOnlyList<LoadProblem> LoadProblems,
-	IReadOnlyList<LoadWarning> LoadWarnings);
+	IReadOnlyList<LoadWarning> LoadWarnings,
+	Freshness? Freshness,
+	FileChanges? FileChanges);

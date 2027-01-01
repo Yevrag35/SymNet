@@ -11,10 +11,12 @@ namespace SymNet.Analysis;
 /// </summary>
 /// <remarks>
 /// <para>
-/// The content is a snapshot. It never changes after loading, even when the files on disk do.
+/// The content is a snapshot. It never changes after loading, even when the files on disk do. Only
+/// <see cref="Freshness"/> and <see cref="FileChanges"/> can, because they say whether the snapshot still matches the files.
 /// </para>
 /// <para>
-/// Reading from several threads at once is safe, but disposing the instance while a query is using it isn't.
+/// Reading from several threads at once is safe, but checking the files or disposing the instance while a query is using it
+/// isn't.
 /// </para>
 /// </remarks>
 public sealed class LoadedSolution : IDisposable
@@ -24,6 +26,7 @@ public sealed class LoadedSolution : IDisposable
 	private readonly string _directory;
 	private readonly ConcurrentDictionary<SyntaxTree, (string Path, bool IsSourceGenerated)> _files = [];
 	private readonly ConcurrentDictionary<ProjectId, ProjectIdentity> _identities = [];
+	private readonly SnapshotFiles _snapshotFiles;
 	private readonly Solution _solution;
 	private readonly MSBuildWorkspace _workspace;
 	private bool _disposed;
@@ -37,6 +40,28 @@ public sealed class LoadedSolution : IDisposable
 	/// </remarks>
 	/// <value>The references, or an uninitialized array if no search has looked for them yet.</value>
 	internal ImmutableArray<BracketReference> BracketReferences { get; set; }
+
+	/// <summary>
+	/// Gets the files that have changed since the solution was loaded, as far as the last check found out.
+	/// </summary>
+	/// <value>
+	/// The changes, or <see langword="null"/> if <see cref="Freshness"/> is <see langword="null"/>. Each call creates a new
+	/// instance.
+	/// </value>
+	public FileChanges? FileChanges => _snapshotFiles.GetChanges(this.GetRelativePath);
+
+	/// <summary>
+	/// Gets what the last check found out about whether the solution still matches the files on disk.
+	/// </summary>
+	/// <remarks>
+	/// This instance doesn't check the files on its own. A <see cref="SolutionHost"/> does that before it runs a query. This is
+	/// independent of <see cref="Problems"/>, which are about loading the solution and not about what happened afterwards.
+	/// </remarks>
+	/// <value>
+	/// The reason that results can be outdated, or <see langword="null"/> if no change was detected, which doesn't mean that
+	/// there is none.
+	/// </value>
+	public Freshness? Freshness => _snapshotFiles.Freshness;
 
 	/// <summary>
 	/// Gets the full path of the solution file.
@@ -92,14 +117,17 @@ public sealed class LoadedSolution : IDisposable
 	/// <param name="loadedAt">The time that loading started.</param>
 	/// <param name="problems">The problems found while loading.</param>
 	/// <param name="warnings">The warnings that MSBuild and Roslyn gave while loading.</param>
+	/// <param name="snapshotFiles">The state that the files had before Roslyn read them.</param>
 	private LoadedSolution(
 		MSBuildWorkspace workspace,
 		Solution solution,
 		string fullPath,
 		DateTimeOffset loadedAt,
 		IReadOnlyList<LoadProblem> problems,
-		IReadOnlyList<LoadWarning> warnings)
+		IReadOnlyList<LoadWarning> warnings,
+		SnapshotFiles snapshotFiles)
 	{
+		_snapshotFiles = snapshotFiles;
 		_workspace = workspace;
 		_solution = solution;
 		_directory = Path.GetDirectoryName(fullPath)!;
@@ -166,6 +194,10 @@ public sealed class LoadedSolution : IDisposable
 			log.Read(cancellationToken);
 			Solution solution = RemoveMissingAnalyzers(opened);
 
+			// Opening a solution doesn't read any source, and everything below does. Only in this order can a file that changes in
+			// the meantime be recognized later.
+			SnapshotFiles snapshotFiles = new(opened, solution, fullPath, log.ImportedFiles, loadedAt.UtcDateTime);
+
 			// Roslyn calls every MSBuild warning a Failure, so the log has to tell those apart.
 			List<LoadProblem> problems = [.. workspace.Diagnostics
 				.Where(diagnostic => diagnostic.Kind == WorkspaceDiagnosticKind.Failure && !log.IsWarning(diagnostic))
@@ -180,7 +212,7 @@ public sealed class LoadedSolution : IDisposable
 				? [.. notices.OfType<ProjectDiagnostic>().Select(static notice => notice.ProjectId)]
 				: [.. solution.ProjectIds];
 
-			LoadedSolution loaded = new(workspace, solution, fullPath, loadedAt, problems, warnings);
+			LoadedSolution loaded = new(workspace, solution, fullPath, loadedAt, problems, warnings, snapshotFiles);
 			loaded.AddMissingAnalyzerProblems(problems, opened);
 			await loaded.AddMissingSourceProblemsAsync(problems, internals, cancellationToken).ConfigureAwait(false);
 			await loaded.AddCompileProblemsAsync(problems, suspects, cancellationToken).ConfigureAwait(false);
@@ -255,6 +287,24 @@ public sealed class LoadedSolution : IDisposable
 		string relativePath = Path.IsPathFullyQualified(path) ? Path.GetRelativePath(_directory, path) : path;
 
 		return relativePath.Replace('\\', '/');
+	}
+
+	/// <summary>
+	/// Checks whether the files that the solution was loaded from have changed, and updates <see cref="Freshness"/>.
+	/// </summary>
+	/// <remarks>
+	/// This never changes the snapshot. Calls can't overlap with each other, or with a query.
+	/// </remarks>
+	/// <param name="findAll">
+	/// <see langword="true"/> to find every change; otherwise, <see langword="false"/> to stop once the solution is known to be
+	/// outdated.
+	/// </param>
+	/// <param name="cancellationToken">The token that cancels the check.</param>
+	/// <returns>The task that completes when the check is done.</returns>
+	/// <exception cref="OperationCanceledException">Thrown when the check is canceled.</exception>
+	internal Task CheckFilesAsync(bool findAll, CancellationToken cancellationToken)
+	{
+		return _snapshotFiles.CheckAsync(findAll, cancellationToken);
 	}
 
 	/// <summary>

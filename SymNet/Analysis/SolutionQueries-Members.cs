@@ -130,7 +130,7 @@ public static partial class SolutionQueries
 			members[i] = Describe(loaded, first.Dequeue());
 		}
 
-		return new MemberSearchResult(total, totalExact, members, loaded.Problems.Count);
+		return new MemberSearchResult(total, totalExact, members, loaded.Problems.Count, loaded.Freshness);
 	}
 
 	/// <summary>

@@ -121,7 +121,8 @@ internal static class SampleResults
 			TotalUnresolved: null,
 			Unresolved: null,
 			LoadProblemCount: 0,
-			Limitations: null);
+			Limitations: null,
+			Freshness: null);
 	}
 
 	/// <summary>

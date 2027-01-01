@@ -95,6 +95,166 @@ public sealed class SolutionHostTests
 	}
 
 	[Fact]
+	public async Task Staleness_lasts_until_a_reload_succeeds_and_never_changes_results()
+	{
+		string solutionPath = await FixtureSolutions.CopyAsync(FixtureSolutions.Changing, "Staleness", CancellationToken);
+		string folder = Path.GetDirectoryName(solutionPath)!;
+		string engine = Path.Combine(folder, "Core", "Engine.cs");
+		string content = await File.ReadAllTextAsync(engine, CancellationToken);
+		string solution = await File.ReadAllTextAsync(solutionPath, CancellationToken);
+		ManualTime time = new();
+		using SolutionHost host = new(solutionPath, time);
+
+		TypeSearchResult before = await FindEnginesAsync();
+		Assert.Null(before.Freshness);
+		Assert.Equal(2, before.TotalMatches);
+		Assert.Null((await host.GetOverviewAsync(CancellationToken)).FileChanges);
+
+		// The type has another name now, but queries still see the one that was loaded.
+		await File.WriteAllTextAsync(engine, content.Replace("class Engine", "class Motor"), CancellationToken);
+		time.Advance(SolutionHost.MaxDetectionDelay);
+		TypeSearchResult stale = await FindEnginesAsync();
+		Assert.Equal(Freshness.Stale, stale.Freshness);
+		Assert.Equal(before.Types.Select(static type => type.Id), stale.Types.Select(static type => type.Id));
+
+		// A question about something that is only in the new source fails, and says why.
+		AnalysisException missing = await Assert.ThrowsAsync<AnalysisException>(() => host.QueryAsync(
+			loaded => SolutionQueries.GetTypeMembersAsync(
+				loaded,
+				new SymbolIdentity(new ProjectIdentity("Core/Core.csproj", "net11.0"), "T:Core.Motor"),
+				CancellationToken),
+			CancellationToken));
+		Assert.Contains("doesn't declare a type with the ID 'T:Core.Motor'", missing.Message);
+		Assert.Contains("Files have changed since the solution was loaded", missing.Message);
+
+		// Undoing the change doesn't help, and the overview still adds what changes later.
+		await File.WriteAllTextAsync(engine, content, CancellationToken);
+		await File.AppendAllTextAsync(Path.Combine(folder, "App", "Screen.cs"), "\n", CancellationToken);
+		time.Advance(SolutionHost.MaxDetectionDelay);
+		Assert.Equal(Freshness.Stale, (await FindEnginesAsync()).Freshness);
+		Assert.Equal(
+			["App/Screen.cs", "Core/Engine.cs"],
+			(await host.GetOverviewAsync(CancellationToken)).FileChanges!.Changes.Select(static change => change.File));
+
+		// A reload that fails leaves nothing behind that could look up to date.
+		await File.WriteAllTextAsync(solutionPath, "<Solution><Unclosed", CancellationToken);
+		_ = await Assert.ThrowsAsync<AnalysisException>(() => host.ReloadAsync(CancellationToken));
+		AnalysisException failed = await Assert.ThrowsAsync<AnalysisException>(FindEnginesAsync);
+		Assert.Contains("couldn't be loaded", failed.Message);
+
+		await File.WriteAllTextAsync(engine, content.Replace("class Engine", "class Motor"), CancellationToken);
+		await File.WriteAllTextAsync(solutionPath, solution, CancellationToken);
+		TypeSearchResult after = await FindEnginesAsync();
+		Assert.Null(after.Freshness);
+		Assert.Equal(0, after.TotalMatches);
+
+		// What was known about the previous solution is gone, and the new one is checked against its own files.
+		Assert.Null((await host.GetOverviewAsync(CancellationToken)).FileChanges);
+		await File.WriteAllTextAsync(engine, content, CancellationToken);
+		time.Advance(SolutionHost.MaxDetectionDelay);
+		Assert.Equal(Freshness.Stale, (await FindEnginesAsync()).Freshness);
+
+		Task<TypeSearchResult> FindEnginesAsync()
+		{
+			return host.QueryAsync(
+				static loaded => SolutionQueries.FindTypesAsync(loaded, "Engine", exactOnly: true, 50, CancellationToken),
+				CancellationToken);
+		}
+	}
+
+	[Fact]
+	public async Task Queries_share_a_check_unless_they_were_requested_long_enough_after_it_started()
+	{
+		string solutionPath = await FixtureSolutions.CopyAsync(FixtureSolutions.Changing, "SharedCheck", CancellationToken);
+		string engine = Path.Combine(Path.GetDirectoryName(solutionPath)!, "Core", "Engine.cs");
+		ManualTime time = new();
+		using SolutionHost host = new(solutionPath, time);
+		TaskCompletionSource started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+		TaskCompletionSource finish = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+		// The first query checks the files, and keeps the others waiting while one of the files changes.
+		Task<Freshness?> first = host.QueryAsync(
+			async loaded =>
+			{
+				started.SetResult();
+				await finish.Task;
+
+				return loaded.Freshness;
+			},
+			CancellationToken);
+		await started.Task;
+		Task<Freshness?>[] together = [.. Enumerable.Range(0, 8).Select(_ => GetFreshnessAsync(host))];
+		await File.AppendAllTextAsync(engine, "\n", CancellationToken);
+		time.Advance(SolutionHost.MaxDetectionDelay - TimeSpan.FromTicks(1));
+		Task<Freshness?> soon = GetFreshnessAsync(host);
+		time.Advance(TimeSpan.FromHours(1));
+		finish.SetResult();
+
+		// They only ran an hour later, but were requested before the longest delay was over.
+		Assert.Null(await first);
+		Assert.All(await Task.WhenAll(together), static freshness => Assert.Null(freshness));
+		Assert.Null(await soon);
+
+		// Exactly at the limit, a query has to know about the change.
+		await host.ReloadAsync(CancellationToken);
+		Assert.Null(await GetFreshnessAsync(host));
+		await File.AppendAllTextAsync(engine, "\n", CancellationToken);
+		time.Advance(SolutionHost.MaxDetectionDelay);
+		Assert.Equal(Freshness.Stale, await GetFreshnessAsync(host));
+
+		// A check of the previous solution says nothing about the new one, however recent it is.
+		await host.ReloadAsync(CancellationToken);
+		await File.AppendAllTextAsync(engine, "\n", CancellationToken);
+		Assert.Equal(Freshness.Stale, await GetFreshnessAsync(host));
+	}
+
+	[Fact]
+	public async Task The_first_query_already_knows_what_changed_while_the_solution_was_loading()
+	{
+		string solutionPath = await FixtureSolutions.CopyAsync(FixtureSolutions.Changing, "ChangingLoad", CancellationToken);
+		string folder = Path.GetDirectoryName(solutionPath)!;
+
+		// Loading a project runs this target, which is after MSBuild read the files and before Roslyn reads the source.
+		await File.WriteAllTextAsync(
+			Path.Combine(folder, "Directory.Build.targets"),
+			"""
+			<Project>
+				<Target Name="ChangeFiles" BeforeTargets="CoreCompile" Condition="'$(MSBuildProjectName)' == 'App'">
+					<Touch Files="$(MSBuildThisFileDirectory)App.props" />
+					<WriteLinesToFile File="Late.cs" Lines="class Late;" />
+					<WriteLinesToFile File="Screen.cs" Lines="class Replaced;" Overwrite="true" />
+				</Target>
+			</Project>
+			""",
+			CancellationToken);
+		using SolutionHost host = new(solutionPath, new ManualTime());
+
+		// The snapshot has the new source, so that file isn't outdated.
+		Assert.Equal(1, await CountTypesAsync(host, "Replaced"));
+		Assert.Equal(0, await CountTypesAsync(host, "Late"));
+		SolutionOverview overview = await host.GetOverviewAsync(CancellationToken);
+		Assert.Equal(Freshness.PossiblyStale, overview.Freshness);
+		Assert.Equal(
+			[
+				new FileChange("App.props", FileChangeKind.Modified, IsPossible: true),
+				new FileChange("App/Late.cs", FileChangeKind.Added, IsPossible: true),
+			],
+			overview.FileChanges!.Changes);
+	}
+
+	[Fact]
+	public async Task Freshness_is_independent_of_load_problems()
+	{
+		using SolutionHost host = new(FixtureSolutions.Incomplete);
+
+		SolutionOverview overview = await host.GetOverviewAsync(CancellationToken);
+
+		Assert.NotEmpty(overview.LoadProblems);
+		Assert.Null(overview.Freshness);
+		Assert.Null(overview.FileChanges);
+	}
+
+	[Fact]
 	public async Task Disposing_the_host_disposes_the_loaded_solution()
 	{
 		SolutionHost host = new(FixtureSolutions.Incomplete);
@@ -110,6 +270,11 @@ public sealed class SolutionHostTests
 		return host.QueryAsync(
 			async loaded => (await SolutionQueries.FindTypesAsync(loaded, name, exactOnly: false, 50, CancellationToken)).TotalMatches,
 			CancellationToken);
+	}
+
+	private static Task<Freshness?> GetFreshnessAsync(SolutionHost host)
+	{
+		return host.QueryAsync(static loaded => Task.FromResult(loaded.Freshness), CancellationToken);
 	}
 
 	// Queries must not keep the solution that they receive. These tests do, to see what happens to it afterwards.

@@ -1,0 +1,8 @@
+<Project>
+
+	<!-- Core imports this through a property, so only the log of MSBuild says which file it is. -->
+	<PropertyGroup>
+		<Product>Changing</Product>
+	</PropertyGroup>
+
+</Project>

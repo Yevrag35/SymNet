@@ -1,0 +1,8 @@
+<Project>
+
+	<!-- Only App imports this, and no project refers to App, so the log of MSBuild doesn't mention it. -->
+	<PropertyGroup>
+		<Product>Changing</Product>
+	</PropertyGroup>
+
+</Project>

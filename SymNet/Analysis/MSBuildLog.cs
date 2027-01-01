@@ -1,3 +1,4 @@
+using System.Collections;
 using Microsoft.Build.Framework;
 using Microsoft.Build.Logging;
 using Microsoft.CodeAnalysis;
@@ -5,7 +6,8 @@ using Microsoft.CodeAnalysis;
 namespace SymNet.Analysis;
 
 /// <summary>
-/// Represents the log that MSBuild writes while a solution loads, which tells its warnings and errors apart.
+/// Represents the log that MSBuild writes while a solution loads, which tells its warnings and errors apart and names the
+/// files that it imported.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -21,7 +23,19 @@ public sealed class MSBuildLog : IDisposable
 {
 	private readonly DirectoryInfo _directory;
 	private readonly List<BuildErrorEventArgs> _errors = [];
+	private readonly HashSet<string> _importedFiles = new(StringComparer.OrdinalIgnoreCase);
 	private readonly List<BuildWarningEventArgs> _warnings = [];
+
+	/// <summary>
+	/// Gets the files that MSBuild imported, except for those of SDKs and NuGet packages.
+	/// </summary>
+	/// <remarks>
+	/// The log only has the imports of a project if another project refers to it, so some are usually missing.
+	/// </remarks>
+	/// <value>
+	/// The full paths, or an empty collection if <see cref="Read"/> hasn't been called or couldn't read the log.
+	/// </value>
+	public IReadOnlyCollection<string> ImportedFiles => _importedFiles;
 
 	/// <summary>
 	/// Gets the logger to load the solution with.
@@ -74,7 +88,7 @@ public sealed class MSBuildLog : IDisposable
 	}
 
 	/// <summary>
-	/// Reads the warnings and errors that were logged.
+	/// Reads the warnings, errors, and imports that were logged.
 	/// </summary>
 	/// <remarks>
 	/// Call this once, after the solution has loaded. If the log can't be read, this instance stays empty, so that
@@ -90,6 +104,22 @@ public sealed class MSBuildLog : IDisposable
 		source.RecoverableReadError += static _ => { };
 		source.ErrorRaised += (_, error) => _errors.Add(error);
 		source.WarningRaised += (_, warning) => _warnings.Add(warning);
+
+		HashSet<string> toolFolders = new(StringComparer.OrdinalIgnoreCase);
+		source.MessageRaised += (_, message) =>
+		{
+			if (message is ProjectImportedEventArgs { ImportIgnored: false, ImportedProjectFile: string path })
+			{
+				_ = _importedFiles.Add(path);
+			}
+		};
+		source.StatusEventRaised += (_, status) =>
+		{
+			if (status is ProjectEvaluationFinishedEventArgs { Properties: IEnumerable properties })
+			{
+				AddToolFolders(properties, toolFolders);
+			}
+		};
 
 		try
 		{
@@ -109,7 +139,43 @@ public sealed class MSBuildLog : IDisposable
 			or UnauthorizedAccessException)
 		{
 			_errors.Clear();
+			_importedFiles.Clear();
 			_warnings.Clear();
+		}
+
+		// The files of an SDK or a package never change. A new version has a folder of its own.
+		_ = _importedFiles.RemoveWhere(path =>
+		{
+			foreach (string folder in toolFolders)
+			{
+				if (path.StartsWith(folder, StringComparison.OrdinalIgnoreCase))
+				{
+					return true;
+				}
+			}
+
+			return false;
+		});
+	}
+
+	/// <summary>
+	/// Finds the folders of the SDKs, of MSBuild, and of NuGet packages in the properties of a project.
+	/// </summary>
+	/// <param name="properties">The properties, as the log has them.</param>
+	/// <param name="folders">The set to add the folders to.</param>
+	private static void AddToolFolders(IEnumerable properties, HashSet<string> folders)
+	{
+		foreach (object? property in properties)
+		{
+			if (property is DictionaryEntry
+				{
+					Key: "MSBuildExtensionsPath" or "NetCoreRoot" or "NuGetPackageRoot",
+					Value: string { Length: > 0 } folder,
+				}
+				&& Path.IsPathFullyQualified(folder))
+			{
+				_ = folders.Add(Path.TrimEndingDirectorySeparator(folder) + Path.DirectorySeparatorChar);
+			}
 		}
 	}
 

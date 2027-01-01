@@ -10,6 +10,8 @@ internal static class FixtureSolutions
 		.Single(static attribute => attribute.Key == "FixturesDirectory")
 		.Value!;
 
+	public static string Changing { get; } = Path.Combine(s_directory, "ChangingSolution", "ChangingSolution.slnx");
+
 	public static string Generator { get; } = Path.Combine(s_directory, "GeneratorSolution", "GeneratorSolution.slnx");
 
 	public static string Incomplete { get; } = Path.Combine(s_directory, "IncompleteSolution", "IncompleteSolution.slnx");
@@ -38,11 +40,11 @@ internal static class FixtureSolutions
 	}
 
 	/// <summary>
-	/// Copies the sample solution to the test output, so that a test can change it, and restores the copy.
+	/// Copies a solution to the test output, so that a test can change it, and restores the copy.
 	/// </summary>
-	public static async Task<string> CopySampleAsync(string name, CancellationToken cancellationToken)
+	public static async Task<string> CopyAsync(string solution, string name, CancellationToken cancellationToken)
 	{
-		string source = Path.GetDirectoryName(Sample)!;
+		string source = Path.GetDirectoryName(solution)!;
 		string target = Path.Combine(AppContext.BaseDirectory, "FixtureCopies", name);
 		if (Directory.Exists(target))
 		{
@@ -62,10 +64,15 @@ internal static class FixtureSolutions
 			File.Copy(file, copy);
 		}
 
-		string solutionPath = Path.Combine(target, Path.GetFileName(Sample));
+		string solutionPath = Path.Combine(target, Path.GetFileName(solution));
 		await RestoreAsync(solutionPath, cancellationToken);
 
 		return solutionPath;
+	}
+
+	public static Task<string> CopySampleAsync(string name, CancellationToken cancellationToken)
+	{
+		return CopyAsync(Sample, name, cancellationToken);
 	}
 
 	public static Task RestoreAsync(string solutionPath, CancellationToken cancellationToken)

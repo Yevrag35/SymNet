@@ -12,4 +12,12 @@ namespace SymNet.Analysis;
 /// The number of problems detected while loading the solution. When it isn't zero, some signatures can contain unresolved
 /// types. Zero doesn't mean that the solution compiles.
 /// </param>
-public sealed record TypeMembersResult(TypeSummary Type, IReadOnlyList<MemberSummary> Members, int LoadProblemCount);
+/// <param name="Freshness">
+/// The reason that the result can be outdated, or <see langword="null"/> if no changed file was detected, which doesn't mean
+/// that there is none.
+/// </param>
+public sealed record TypeMembersResult(
+	TypeSummary Type,
+	IReadOnlyList<MemberSummary> Members,
+	int LoadProblemCount,
+	Freshness? Freshness);

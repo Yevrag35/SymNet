@@ -154,11 +154,11 @@ public static partial class SolutionQueries
 			types[i] = Summarize(loaded, found.Project.Identity, found.Type, found.Name);
 		}
 
-		return new TypeSearchResult(total, totalExact, types, loaded.Problems.Count);
+		return new TypeSearchResult(total, totalExact, types, loaded.Problems.Count, loaded.Freshness);
 	}
 
 	/// <summary>
-	/// Gets the projects of a solution, and the problems and warnings found while loading it.
+	/// Gets the projects of a solution, the problems and warnings found while loading it, and the files that have changed since.
 	/// </summary>
 	/// <param name="loaded">The solution to describe.</param>
 	/// <returns>The overview, with one project entry for each target framework.</returns>
@@ -177,7 +177,14 @@ public static partial class SolutionQueries
 					.Select(loaded.GetIdentity)]))
 			.OrderBy(static project => project.Id.ToString(), StringComparer.Ordinal)];
 
-		return new SolutionOverview(loaded.FullPath, loaded.LoadedAt, projects, loaded.Problems, loaded.Warnings);
+		return new SolutionOverview(
+			loaded.FullPath,
+			loaded.LoadedAt,
+			projects,
+			loaded.Problems,
+			loaded.Warnings,
+			loaded.Freshness,
+			loaded.FileChanges);
 	}
 
 	/// <summary>
@@ -222,7 +229,8 @@ public static partial class SolutionQueries
 		return new TypeMembersResult(
 			Summarize(loaded, loaded.GetIdentity(project), type, type.ToDisplayString(s_typeFormat)),
 			members,
-			loaded.Problems.Count);
+			loaded.Problems.Count,
+			loaded.Freshness);
 	}
 
 	/// <summary>

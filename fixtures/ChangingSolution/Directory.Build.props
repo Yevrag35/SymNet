@@ -1,0 +1,13 @@
+<Project>
+
+	<!--
+		MSBuild and NuGet use the nearest file of each name above a project. This file and the two beside it
+		keep the fixture independent of any build configuration in the folders above it.
+	-->
+	<PropertyGroup>
+		<Nullable>enable</Nullable>
+		<ImplicitUsings>enable</ImplicitUsings>
+		<SolutionFolder>$(MSBuildThisFileDirectory)</SolutionFolder>
+	</PropertyGroup>
+
+</Project>
