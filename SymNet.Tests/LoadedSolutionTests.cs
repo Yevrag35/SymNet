@@ -164,7 +164,7 @@ public sealed class LoadedSolutionTests
 		Assert.Contains(cause, unverified.Message);
 
 		LoadProblem generators = Assert.Single(loaded.Problems, static problem => problem.Kind == "UnverifiedGenerator");
-		Assert.Contains("can't check whether every source generator finished", generators.Message);
+		Assert.Contains("can't check whether every source generator finished, or whether any reported an error", generators.Message);
 		Assert.Contains("isn't compatible with the version of Roslyn", generators.Message);
 		Assert.Contains(cause, generators.Message);
 

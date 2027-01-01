@@ -216,12 +216,13 @@ public sealed class AnalyzerLoadingTests
 		assemblies.CompileGeneratorThatRuns("System.IO.File.ReadAllText(\"NoSuchFile.txt\");");
 		Assert.Contains("Generators.NameGenerator: System.IO.FileNotFoundException: ", await ReloadAndGetFailureAsync());
 
-		// A generator can report an error on purpose, and still finish.
+		// What it reported before that makes no difference.
 		assemblies.CompileGeneratorThatRuns(
-			"output.ReportDiagnostic(Diagnostic.Create(new DiagnosticDescriptor(\"GEN001\", \"Title\", \"It says so itself.\", "
-				+ "\"Test\", DiagnosticSeverity.Error, true), Location.None));");
-		await ReloadAsync();
-		Assert.Equal(["FirstDraft", "FirstPhrase"], await FindGeneratedTypesAsync(host));
+			"""
+			output.ReportDiagnostic(Reports.Create("GEN001", DiagnosticSeverity.Error, Location.None));
+			throw new NotReadyException("It can't finish.");
+			""");
+		Assert.EndsWith("Generators.NameGenerator: Generators.NotReadyException: It can't finish.", await ReloadAndGetFailureAsync());
 
 		assemblies.CompileGenerator("SecondDraft");
 		await ReloadAsync();
@@ -235,7 +236,7 @@ public sealed class AnalyzerLoadingTests
 		}
 
 		Assert.True(contexts[^1].IsAlive);
-		Assert.Equal([2, 2, 2, 0, 0], allProblems.Select(static problems => problems.Count));
+		Assert.Equal([2, 2, 2, 2, 0], allProblems.Select(static problems => problems.Count));
 
 		async Task ReloadAsync()
 		{
@@ -253,6 +254,145 @@ public sealed class AnalyzerLoadingTests
 
 			return allProblems[^1][0].Message;
 		}
+	}
+
+	[Fact]
+	public async Task Errors_that_a_source_generator_reports_are_a_problem_until_a_rebuild_fixes_it()
+	{
+		RebuiltAssemblies assemblies = await RebuiltAssemblies.CreateAsync("GeneratorErrors");
+		using SolutionHost host = new(assemblies.SolutionPath);
+
+		// The generator finishes and generates everything, so nothing else is wrong.
+		assemblies.CompileGeneratorThatRuns(
+			"""
+			output.ReportDiagnostic(Reports.Create("GEN001", DiagnosticSeverity.Error, Reports.Find(compilation, "Catalog?")));
+			for (int i = 0; i < 999; i++)
+			{
+				output.ReportDiagnostic(Reports.Create("GEN002", DiagnosticSeverity.Error, Location.None));
+			}
+			""");
+		LoadProblem located = Assert.Single(await ReloadAsync(host));
+		WeakReference replaced = Assert.Single(FindContexts(assemblies));
+		Assert.Equal("GeneratorError", located.Kind);
+		Assert.Equal(
+			"App/App.csproj (net11.0) has 1 source generator(s) that reported 1000 error(s). Some of the source that they should generate "
+				+ "can be missing from results, but doesn't have to be. A build lists every error. Fix them, build the solution if that "
+				+ "changed a source generator in it, and then reload it. The first is Generators.NameGenerator: GEN001 in 'App/Reader.cs' "
+				+ "(line 8): It says so itself.",
+			located.Message);
+
+		assemblies.CompileGeneratorThatRuns("output.ReportDiagnostic(Reports.Create(\"GEN002\", DiagnosticSeverity.Error, Location.None));");
+		LoadProblem unlocated = Assert.Single(await ReloadAsync(host));
+		Assert.Equal("GeneratorError", unlocated.Kind);
+		Assert.Contains("that reported 1 error(s).", unlocated.Message);
+		Assert.EndsWith("The first is Generators.NameGenerator: GEN002: It says so itself.", unlocated.Message);
+
+		assemblies.CompileGenerator("SecondDraft");
+		Assert.Empty(await ReloadAsync(host));
+		Assert.Equal(["FirstPhrase", "SecondDraft"], await FindGeneratedTypesAsync(host));
+
+		// The problems don't keep anything of the generator in memory.
+		await WaitUntilUnloadedAsync(replaced);
+		GC.KeepAlive(located);
+	}
+
+	[Fact]
+	public async Task Only_errors_that_the_solution_does_not_turn_off_are_a_problem()
+	{
+		RebuiltAssemblies assemblies = await RebuiltAssemblies.CreateAsync("GeneratorSeverities");
+		using SolutionHost host = new(assemblies.SolutionPath);
+		string app = Path.Combine(assemblies.Folder, "App");
+		string project = Path.Combine(app, "App.csproj");
+		await File.WriteAllTextAsync(
+			project,
+			(await File.ReadAllTextAsync(project, CancellationToken)).Replace(
+				"<PropertyGroup>",
+				"<PropertyGroup><NoWarn>$(NoWarn);GEN002</NoWarn><WarningsAsErrors>$(WarningsAsErrors);GEN006</WarningsAsErrors>"),
+			CancellationToken);
+		await File.WriteAllTextAsync(
+			Path.Combine(app, ".editorconfig"),
+			"[*.cs]\ndotnet_diagnostic.GEN003.severity = none\ndotnet_diagnostic.GEN004.severity = warning\n",
+			CancellationToken);
+		assemblies.CompileGeneratorThatRuns(
+			"""
+			Location location = Reports.Find(compilation, "Catalog?");
+			output.ReportDiagnostic(Reports.Create("GEN001", DiagnosticSeverity.Error, location));
+			output.ReportDiagnostic(Reports.Create("GEN002", DiagnosticSeverity.Error, location));
+			output.ReportDiagnostic(Reports.Create("GEN003", DiagnosticSeverity.Error, location));
+			output.ReportDiagnostic(Reports.Create("GEN004", DiagnosticSeverity.Error, location));
+			output.ReportDiagnostic(Reports.Create("GEN005", DiagnosticSeverity.Warning, location));
+			output.ReportDiagnostic(Reports.Create("GEN006", DiagnosticSeverity.Warning, location));
+			output.ReportDiagnostic(Reports.Create("GEN007", DiagnosticSeverity.Info, location));
+			""");
+
+		LoadProblem problem = Assert.Single(await ReloadAsync(host));
+		Assert.Equal("GeneratorError", problem.Kind);
+		Assert.Contains("that reported 1 error(s).", problem.Message);
+		Assert.Contains("GEN001 in 'App/Reader.cs' (line 8)", problem.Message);
+
+		// Correcting the source is enough, because the generator itself is fine.
+		string reader = Path.Combine(app, "Reader.cs");
+		await File.WriteAllTextAsync(
+			reader,
+			"#pragma warning disable GEN001\n" + await File.ReadAllTextAsync(reader, CancellationToken),
+			CancellationToken);
+		Assert.Empty(await ReloadAsync(host));
+
+		// The generator still reports all of them, so it is their severity that makes the difference.
+		Assert.Equal(
+			[
+				("GEN001", DiagnosticSeverity.Error, true),
+				("GEN004", DiagnosticSeverity.Warning, false),
+				("GEN005", DiagnosticSeverity.Warning, false),
+				("GEN006", DiagnosticSeverity.Error, false),
+				("GEN007", DiagnosticSeverity.Info, false),
+			],
+			await host.QueryAsync(
+				static async loaded =>
+				{
+					Project app = Assert.Single(loaded.Solution.Projects, static project => project.Name == "App");
+					GeneratorDriverRunResult? run = await RoslynInternals.Default.GetGeneratorRunAsync(app, CancellationToken);
+
+					return run!.Diagnostics
+						.Select(static diagnostic => (diagnostic.Id, diagnostic.Severity, diagnostic.IsSuppressed))
+						.ToArray();
+				},
+				CancellationToken));
+	}
+
+	[Fact]
+	public async Task Compile_errors_that_a_source_generator_repeats_are_reported_once()
+	{
+		RebuiltAssemblies assemblies = await RebuiltAssemblies.CreateAsync("RepeatedErrors");
+		await File.WriteAllTextAsync(
+			Path.Combine(assemblies.Folder, "App", "Broken.cs"),
+			"namespace App;\n\npublic class Broken : NoSuchType\n{\n\tpublic int Get() => noSuchValue;\n}\n",
+			CancellationToken);
+
+		// It passes the errors of this file on as they are, and then again in the way of a generator that only keeps plain data.
+		assemblies.CompileGeneratorThatRuns(
+			"""
+			foreach (Diagnostic error in compilation.GetDiagnostics())
+			{
+				if (error.Location.SourceTree?.FilePath.EndsWith("Broken.cs") == true)
+				{
+					FileLinePositionSpan span = error.Location.GetLineSpan();
+					output.ReportDiagnostic(error);
+					output.ReportDiagnostic(Reports.Create(
+						error.Id,
+						DiagnosticSeverity.Error,
+						Location.Create(span.Path, error.Location.SourceSpan, span.Span)));
+				}
+			}
+			""");
+		using LoadedSolution loaded = await LoadedSolution.LoadAsync(assemblies.SolutionPath, CancellationToken);
+
+		// The check for compile errors doesn't look at method bodies here, so only the generator gives that error away.
+		Assert.Equal(["GeneratorError", "CompileErrors"], loaded.Problems.Select(static problem => problem.Kind));
+		Assert.Contains("that reported 2 error(s).", loaded.Problems[0].Message);
+		Assert.Contains("The first is Generators.NameGenerator: CS0103 in 'App/Broken.cs' (line 5): ", loaded.Problems[0].Message);
+		Assert.Contains("has 1 compile error(s) in its declarations", loaded.Problems[1].Message);
+		Assert.Contains("CS0246", loaded.Problems[1].Message);
 	}
 
 	[Fact]
@@ -330,6 +470,13 @@ public sealed class AnalyzerLoadingTests
 		return [.. loaded.Problems
 			.Where(static problem => problem.Kind == "FailedAnalyzer")
 			.Select(static problem => problem.Message)];
+	}
+
+	private static async Task<IReadOnlyList<LoadProblem>> ReloadAsync(SolutionHost host)
+	{
+		await host.ReloadAsync(CancellationToken);
+
+		return await host.QueryAsync(static loaded => Task.FromResult(loaded.Problems), CancellationToken);
 	}
 
 	private static async Task WaitUntilUnloadedAsync(WeakReference context)

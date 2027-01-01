@@ -236,8 +236,12 @@ public sealed class LoadedSolution : IDisposable
 
 			// Every project is compiled at this point, so every source generator has run.
 			loaded.AddFailedAnalyzerProblems(problems, analyzerErrors);
-			await loaded.AddFailedGeneratorProblemsAsync(problems, internals, cancellationToken).ConfigureAwait(false);
-			await loaded.AddCompileProblemsAsync(problems, suspects, cancellationToken).ConfigureAwait(false);
+			Dictionary<ProjectId, Diagnostic[]> compileErrors = await FindCompileErrorsAsync(
+				solution,
+				suspects,
+				cancellationToken).ConfigureAwait(false);
+			await loaded.AddGeneratorProblemsAsync(problems, compileErrors, internals, cancellationToken).ConfigureAwait(false);
+			loaded.AddCompileProblems(problems, suspects, compileErrors);
 
 			// A project that targets several frameworks gives the same warning once for each.
 			warnings.AddRange(log.Warnings
@@ -473,6 +477,57 @@ public sealed class LoadedSolution : IDisposable
 	}
 
 	/// <summary>
+	/// Finds the compile errors of each project.
+	/// </summary>
+	/// <remarks>
+	/// Roslyn doesn't report a missing NuGet package as a load problem. The project loads without the reference, and
+	/// each type that depends on it quietly becomes an error type. Declaration diagnostics expose that, and they cost
+	/// much less than a full set of diagnostics because the compiler doesn't bind any method bodies to find them. Only
+	/// the suspects get the full set, so an error that is in a method body of another project isn't found.
+	/// </remarks>
+	/// <param name="solution">The solution.</param>
+	/// <param name="suspects">The projects to check completely, because something was unusual about loading them.</param>
+	/// <param name="cancellationToken">The token that cancels the check.</param>
+	/// <returns>The errors of each project that has any.</returns>
+	private static async Task<Dictionary<ProjectId, Diagnostic[]>> FindCompileErrorsAsync(
+		Solution solution,
+		HashSet<ProjectId> suspects,
+		CancellationToken cancellationToken)
+	{
+		Dictionary<ProjectId, Diagnostic[]> result = [];
+		foreach (Project project in solution.Projects)
+		{
+			Compilation? compilation = await project.GetCompilationAsync(cancellationToken).ConfigureAwait(false);
+			if (compilation is null)
+			{
+				continue;
+			}
+
+			Diagnostic[] errors = [.. (suspects.Contains(project.Id)
+				? compilation.GetDiagnostics(cancellationToken)
+				: compilation.GetDeclarationDiagnostics(cancellationToken))
+				.Where(IsError)];
+
+			if (errors.Length > 0)
+			{
+				result.Add(project.Id, errors);
+			}
+		}
+
+		return result;
+	}
+
+	/// <summary>
+	/// Determines whether a diagnostic is an error, and not a warning that the project treats as one.
+	/// </summary>
+	/// <param name="diagnostic">The diagnostic, with the severity that the project gives it.</param>
+	/// <returns><see langword="true"/> if it is an error; otherwise, <see langword="false"/>.</returns>
+	private static bool IsError(Diagnostic diagnostic)
+	{
+		return diagnostic.Severity == DiagnosticSeverity.Error && !diagnostic.IsWarningAsError;
+	}
+
+	/// <summary>
 	/// Removes the analyzers that don't exist from every project of a solution.
 	/// </summary>
 	/// <remarks>
@@ -501,40 +556,22 @@ public sealed class LoadedSolution : IDisposable
 	/// <summary>
 	/// Adds a problem for each project that has compile errors.
 	/// </summary>
-	/// <remarks>
-	/// Roslyn doesn't report a missing NuGet package as a load problem. The project loads without the reference, and
-	/// each type that depends on it quietly becomes an error type. Declaration diagnostics expose that, and they cost
-	/// much less than a full set of diagnostics because the compiler doesn't bind any method bodies to find them. Only
-	/// the suspects get the full set, so an error that is in a method body of another project isn't found.
-	/// </remarks>
 	/// <param name="problems">The list to add to.</param>
-	/// <param name="suspects">The projects to check completely, because something was unusual about loading them.</param>
-	/// <param name="cancellationToken">The token that cancels the check.</param>
-	/// <returns>The task that completes when every project has been checked.</returns>
-	private async Task AddCompileProblemsAsync(
+	/// <param name="suspects">The projects that were checked completely, and not only their declarations.</param>
+	/// <param name="compileErrors">The errors that <see cref="FindCompileErrorsAsync"/> found.</param>
+	private void AddCompileProblems(
 		List<LoadProblem> problems,
 		HashSet<ProjectId> suspects,
-		CancellationToken cancellationToken)
+		Dictionary<ProjectId, Diagnostic[]> compileErrors)
 	{
 		foreach (Project project in _solution.Projects)
 		{
-			Compilation? compilation = await project.GetCompilationAsync(cancellationToken).ConfigureAwait(false);
-			if (compilation is null)
+			if (compileErrors.TryGetValue(project.Id, out Diagnostic[]? errors))
 			{
-				continue;
-			}
-
-			bool isSuspect = suspects.Contains(project.Id);
-			Diagnostic[] errors = [.. (isSuspect
-				? compilation.GetDiagnostics(cancellationToken)
-				: compilation.GetDeclarationDiagnostics(cancellationToken))
-				.Where(static diagnostic => diagnostic.Severity == DiagnosticSeverity.Error && !diagnostic.IsWarningAsError)];
-
-			if (errors.Length > 0)
-			{
+				string scope = suspects.Contains(project.Id) ? "" : " in its declarations";
 				problems.Add(new LoadProblem(
 					"CompileErrors",
-					$"{this.GetIdentity(project)} has {errors.Length} compile error(s){(isSuspect ? "" : " in its declarations")}, "
+					$"{this.GetIdentity(project)} has {errors.Length} compile error(s){scope}, "
 						+ $"so results that involve it can be incomplete. The first is {errors[0].Id}: {errors[0].GetMessage()} "
 						+ "If packages are missing, restore the solution and then reload it."));
 			}
@@ -574,54 +611,6 @@ public sealed class LoadedSolution : IDisposable
 						+ "generate is missing from results. If a project of the solution contains them, build the solution and then "
 						+ $"reload it. The first is {first}"));
 			}
-		}
-	}
-
-	/// <summary>
-	/// Adds a problem for each project with source generators that were loaded but didn't finish.
-	/// </summary>
-	/// <remarks>
-	/// <para>
-	/// An assembly that a source generator depends on is only loaded when its code needs it, so the lack of one also shows up
-	/// here. That is a different problem from an error in the source generator itself, because building the solution can be enough
-	/// to solve it. Diagnostics that a source generator reports on its own aren't a problem, whatever their severity is. It
-	/// finished, and decided what to generate.
-	/// </para>
-	/// <para>
-	/// The problems only contain text. Anything else from the result would keep the assemblies of the source generators in
-	/// memory for as long as someone keeps the problems.
-	/// </para>
-	/// <para>
-	/// The result comes from a part of Roslyn that isn't public. If a version of Roslyn doesn't have it, this method adds a
-	/// problem that says so instead, and the solution stays usable.
-	/// </para>
-	/// </remarks>
-	/// <param name="problems">The list to add to.</param>
-	/// <param name="internals">The access to the internals of Roslyn.</param>
-	/// <param name="cancellationToken">The token that cancels the check.</param>
-	/// <returns>The task that completes when every project has been checked.</returns>
-	private async Task AddFailedGeneratorProblemsAsync(
-		List<LoadProblem> problems,
-		RoslynInternals internals,
-		CancellationToken cancellationToken)
-	{
-		try
-		{
-			foreach (Project project in _solution.Projects)
-			{
-				if (await internals.GetGeneratorRunAsync(project, cancellationToken).ConfigureAwait(false) is GeneratorDriverRunResult run)
-				{
-					this.AddFailedGeneratorProblems(problems, project, run);
-				}
-			}
-		}
-		catch (RoslynIncompatibleException exception)
-		{
-			problems.Add(new LoadProblem(
-				"UnverifiedGenerator",
-				"SymNet can't check whether every source generator finished. The solution can still be analyzed, but if one threw an "
-					+ "exception, nothing else reports that the source that it should generate is missing from results. Reloading doesn't "
-					+ $"bring the check back, only a new version of SymNet can. {exception.Message}"));
 		}
 	}
 
@@ -680,6 +669,133 @@ public sealed class LoadedSolution : IDisposable
 				$"{this.GetIdentity(project)} has {failed} source generator(s) that threw an exception, so the source that they should "
 					+ "generate is missing from results. If a project of the solution contains them, fix them, build the solution, and "
 					+ $"then reload it. The first is {firstFailed}"));
+		}
+	}
+
+	/// <summary>
+	/// Adds a problem if source generators of a project finished but reported errors.
+	/// </summary>
+	/// <remarks>
+	/// <para>
+	/// Roslyn doesn't add these to the diagnostics of the compilation, so the check for compile errors can't find them. A source
+	/// generator can still pass on an error that the compiler found, in which case this leaves it out. Such an error has the same
+	/// ID and place, but isn't always the same instance, because many source generators only keep plain data.
+	/// </para>
+	/// <para>
+	/// Roslyn has already applied what the project says about severities. Nobody but the source generator knows whether an error
+	/// kept it from generating anything.
+	/// </para>
+	/// <para>
+	/// A source generator can report the same error for every type, so the problem only has their number and the first one.
+	/// </para>
+	/// </remarks>
+	/// <param name="problems">The list to add to.</param>
+	/// <param name="project">The project.</param>
+	/// <param name="run">What its source generators did.</param>
+	/// <param name="compileErrors">The errors that are reported as compile errors of the project.</param>
+	private void AddGeneratorErrorProblem(
+		List<LoadProblem> problems,
+		Project project,
+		GeneratorDriverRunResult run,
+		Diagnostic[] compileErrors)
+	{
+		HashSet<(string Id, FileLinePositionSpan Span)>? known = null;
+		int generators = 0;
+		int errors = 0;
+		string? first = null;
+		foreach (GeneratorRunResult result in run.Results)
+		{
+			// If it threw an exception, the only diagnostic is the one that Roslyn made from that.
+			if (result.Exception is not null || result.Diagnostics.IsDefaultOrEmpty)
+			{
+				continue;
+			}
+
+			int before = errors;
+			foreach (Diagnostic diagnostic in result.Diagnostics)
+			{
+				if (!IsError(diagnostic) || diagnostic.IsSuppressed)
+				{
+					continue;
+				}
+
+				if (compileErrors.Length > 0)
+				{
+					known ??= [.. compileErrors.Select(static error => (error.Id, error.Location.GetLineSpan()))];
+					if (known.Contains((diagnostic.Id, diagnostic.Location.GetLineSpan())))
+					{
+						continue;
+					}
+				}
+
+				errors++;
+				first ??= $"{result.Generator.GetGeneratorType()}: {this.Describe(diagnostic)}";
+			}
+
+			if (errors > before)
+			{
+				generators++;
+			}
+		}
+
+		if (errors > 0)
+		{
+			problems.Add(new LoadProblem(
+				"GeneratorError",
+				$"{this.GetIdentity(project)} has {generators} source generator(s) that reported {errors} error(s). Some of the source "
+					+ "that they should generate can be missing from results, but doesn't have to be. A build lists every error. Fix "
+					+ "them, build the solution if that changed a source generator in it, and then reload it. The first is "
+					+ first));
+		}
+	}
+
+	/// <summary>
+	/// Adds the problems of each project with source generators that were loaded but didn't finish, or that reported errors.
+	/// </summary>
+	/// <remarks>
+	/// <para>
+	/// An assembly that a source generator depends on is only loaded when its code needs it, so the lack of one also shows up
+	/// here. That is a different problem from an error in the source generator itself, because building the solution can be enough
+	/// to solve it.
+	/// </para>
+	/// <para>
+	/// The problems only contain text. Anything else from the result would keep the assemblies of the source generators in
+	/// memory for as long as someone keeps the problems.
+	/// </para>
+	/// <para>
+	/// The result comes from a part of Roslyn that isn't public. If a version of Roslyn doesn't have it, this method adds a
+	/// problem that says so instead, and the solution stays usable.
+	/// </para>
+	/// </remarks>
+	/// <param name="problems">The list to add to.</param>
+	/// <param name="compileErrors">The errors that <see cref="FindCompileErrorsAsync"/> found.</param>
+	/// <param name="internals">The access to the internals of Roslyn.</param>
+	/// <param name="cancellationToken">The token that cancels the check.</param>
+	/// <returns>The task that completes when every project has been checked.</returns>
+	private async Task AddGeneratorProblemsAsync(
+		List<LoadProblem> problems,
+		Dictionary<ProjectId, Diagnostic[]> compileErrors,
+		RoslynInternals internals,
+		CancellationToken cancellationToken)
+	{
+		try
+		{
+			foreach (Project project in _solution.Projects)
+			{
+				if (await internals.GetGeneratorRunAsync(project, cancellationToken).ConfigureAwait(false) is GeneratorDriverRunResult run)
+				{
+					this.AddFailedGeneratorProblems(problems, project, run);
+					this.AddGeneratorErrorProblem(problems, project, run, compileErrors.GetValueOrDefault(project.Id, []));
+				}
+			}
+		}
+		catch (RoslynIncompatibleException exception)
+		{
+			problems.Add(new LoadProblem(
+				"UnverifiedGenerator",
+				"SymNet can't check whether every source generator finished, or whether any reported an error. The solution can still be "
+					+ "analyzed, but if one did either, nothing else reports that the source that it should generate can be missing from "
+					+ $"results. Reloading doesn't bring the check back, only a new version of SymNet can. {exception.Message}"));
 		}
 	}
 
@@ -821,5 +937,20 @@ public sealed class LoadedSolution : IDisposable
 		return new ProjectIdentity(
 			this.GetRelativePath(project.FilePath ?? project.Name),
 			string.IsNullOrEmpty(targetFramework) ? null : targetFramework);
+	}
+
+	/// <summary>
+	/// Describes to a client what a source generator reported.
+	/// </summary>
+	/// <param name="diagnostic">The diagnostic.</param>
+	/// <returns>The ID, the file and line if there are any, and the message.</returns>
+	private string Describe(Diagnostic diagnostic)
+	{
+		FileLinePositionSpan span = diagnostic.Location.GetLineSpan();
+		string place = string.IsNullOrEmpty(span.Path)
+			? ""
+			: $" in '{this.GetRelativePath(span.Path)}' (line {span.StartLinePosition.Line + 1})";
+
+		return $"{diagnostic.Id}{place}: {diagnostic.GetMessage()}";
 	}
 }

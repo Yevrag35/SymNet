@@ -60,13 +60,26 @@ internal sealed class RebuiltAssemblies
 	/// <summary>
 	/// Compiles the source generator with a statement that it runs each time, before it generates anything.
 	/// </summary>
+	/// <remarks>
+	/// The statement can use <c>output</c>, <c>compilation</c>, and the members of <c>Reports</c>.
+	/// </remarks>
 	public void CompileGeneratorThatRuns(string statement)
 	{
 		this.CompileGenerator(source => source
-			.Replace("\"Names.g.cs\",", "GetName(output),")
+			.Replace("(output, _)", "(output, compilation)")
+			.Replace("\"Names.g.cs\",", "GetName(output, compilation),")
 			.Replace(
 				"public void Initialize",
-				$"private static string GetName(SourceProductionContext output) {{ {statement} return \"Names.g.cs\"; }}\n\n\tpublic void Initialize")
+				$$"""
+				private static string GetName(SourceProductionContext output, Compilation compilation)
+					{
+						{{statement}}
+
+						return "Names.g.cs";
+					}
+
+					public void Initialize
+				""")
 			+ """
 
 			public sealed class NotReadyException(string message) : System.Exception(message);
@@ -76,6 +89,28 @@ internal sealed class RebuiltAssemblies
 				static NotReady()
 				{
 					throw new NotReadyException("It can't start.");
+				}
+			}
+
+			public static class Reports
+			{
+				public static Diagnostic Create(string id, DiagnosticSeverity severity, Location location)
+				{
+					return Diagnostic.Create(new DiagnosticDescriptor(id, "Title", "It says so {0}.", "Test", severity, true), location, "itself");
+				}
+
+				public static Location Find(Compilation compilation, string text)
+				{
+					foreach (SyntaxTree tree in compilation.SyntaxTrees)
+					{
+						int start = tree.ToString().IndexOf(text, System.StringComparison.Ordinal);
+						if (start >= 0)
+						{
+							return Location.Create(tree, new Microsoft.CodeAnalysis.Text.TextSpan(start, text.Length));
+						}
+					}
+
+					return Location.None;
 				}
 			}
 			""");
