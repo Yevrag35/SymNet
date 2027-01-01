@@ -12,13 +12,13 @@ public static partial class SolutionQueries
 	/// <param name="relation">How the members are connected to the member that was asked about.</param>
 	/// <param name="members">The members.</param>
 	private static void AddInOrder(
-		List<(string Relation, MemberKey Member)> related,
+		List<(string Relation, SymbolKey Member)> related,
 		string relation,
-		Dictionary<MemberKey, ISymbol> members)
+		Dictionary<SymbolKey, ISymbol> members)
 	{
-		(string Name, MemberKey Key)[] order = new (string Name, MemberKey Key)[members.Count];
+		(string Name, SymbolKey Key)[] order = new (string Name, SymbolKey Key)[members.Count];
 		int count = 0;
-		foreach ((MemberKey key, ISymbol member) in members)
+		foreach ((SymbolKey key, ISymbol member) in members)
 		{
 			order[count++] = (members.Count == 1 ? "" : member.ToDisplayString(), key);
 		}
@@ -35,7 +35,7 @@ public static partial class SolutionQueries
 			return result != 0 ? result : string.CompareOrdinal(x.Key.SourceFile, y.Key.SourceFile);
 		});
 
-		foreach ((_, MemberKey key) in order)
+		foreach ((_, SymbolKey key) in order)
 		{
 			related.Add((relation, key));
 		}
@@ -66,15 +66,15 @@ public static partial class SolutionQueries
 	/// <param name="keys">The identities of the members that are already known.</param>
 	/// <param name="cancellationToken">The token that cancels the search.</param>
 	/// <returns>The interface members for each member of <paramref name="chain"/>, in the same order.</returns>
-	private static async Task<Dictionary<MemberKey, ISymbol>[]> FindImplementedMembersAsync(
+	private static async Task<Dictionary<SymbolKey, ISymbol>[]> FindImplementedMembersAsync(
 		LoadedSolution loaded,
 		List<ISymbol> chain,
-		MemberKeys keys,
+		SymbolKeys keys,
 		CancellationToken cancellationToken)
 	{
 		string name = chain[0].Name;
-		Dictionary<MemberKey, ISymbol>[] implemented = new Dictionary<MemberKey, ISymbol>[chain.Count];
-		Dictionary<MemberKey, int> positions = [];
+		Dictionary<SymbolKey, ISymbol>[] implemented = new Dictionary<SymbolKey, ISymbol>[chain.Count];
+		Dictionary<SymbolKey, int> positions = [];
 		ISymbol? topmost = null;
 		for (int i = 0; i < chain.Count; i++)
 		{
@@ -91,7 +91,7 @@ public static partial class SolutionQueries
 				continue;
 			}
 
-			MemberKey key = keys.Get(chain[i]);
+			SymbolKey key = keys.Get(chain[i]);
 			positions.Add(key, i);
 			if (key.Project is null)
 			{
@@ -165,13 +165,13 @@ public static partial class SolutionQueries
 	/// The members. One that a class inherits from outside the solution is included, but the interface member itself isn't, even
 	/// if it has an implementation that a class uses.
 	/// </returns>
-	private static async Task<Dictionary<MemberKey, ISymbol>> FindImplementingMembersAsync(
+	private static async Task<Dictionary<SymbolKey, ISymbol>> FindImplementingMembersAsync(
 		LoadedSolution loaded,
 		ISymbol member,
-		MemberKeys keys,
+		SymbolKeys keys,
 		CancellationToken cancellationToken)
 	{
-		Dictionary<MemberKey, ISymbol> implementations = [];
+		Dictionary<SymbolKey, ISymbol> implementations = [];
 		if (member.ContainingType.TypeKind != TypeKind.Interface
 			|| !(member.IsAbstract || member.IsVirtual)
 			|| !GetExplicitImplementations(member).IsEmpty)
@@ -179,7 +179,7 @@ public static partial class SolutionQueries
 			return implementations;
 		}
 
-		MemberKey requested = keys.Get(member);
+		SymbolKey requested = keys.Get(member);
 		List<(IAssemblySymbol Assembly, INamedTypeSymbol Requested)> assemblies = await FindDependentAssembliesAsync(
 			loaded,
 			loaded.Solution.GetProject(member.ContainingAssembly, cancellationToken)!,
@@ -221,18 +221,18 @@ public static partial class SolutionQueries
 	/// <param name="keys">The identities of the members that are already known.</param>
 	/// <param name="cancellationToken">The token that cancels the search.</param>
 	/// <returns>The members, including those that the compiler adds to a record.</returns>
-	private static async Task<Dictionary<MemberKey, ISymbol>> FindOverridingMembersAsync(
+	private static async Task<Dictionary<SymbolKey, ISymbol>> FindOverridingMembersAsync(
 		LoadedSolution loaded,
 		ISymbol member,
-		Dictionary<MemberKey, ISymbol> implementations,
-		MemberKeys keys,
+		Dictionary<SymbolKey, ISymbol> implementations,
+		SymbolKeys keys,
 		CancellationToken cancellationToken)
 	{
-		Dictionary<MemberKey, ISymbol> overrides = [];
-		HashSet<MemberKey> overridden = [];
+		Dictionary<SymbolKey, ISymbol> overrides = [];
+		HashSet<SymbolKey> overridden = [];
 		HashSet<ProjectId> projects = [];
 		AddOverridden(keys.Get(member), member);
-		foreach ((MemberKey key, ISymbol implementation) in implementations)
+		foreach ((SymbolKey key, ISymbol implementation) in implementations)
 		{
 			AddOverridden(key, implementation);
 		}
@@ -268,7 +268,7 @@ public static partial class SolutionQueries
 
 		// A class can override an implementation without having the interface, and its project doesn't have to know the interface
 		// either. That makes the project that declares the implementation the one to start from.
-		void AddOverridden(MemberKey key, ISymbol candidate)
+		void AddOverridden(SymbolKey key, ISymbol candidate)
 		{
 			if (!CanBeOverridden(candidate))
 			{
@@ -358,22 +358,22 @@ public static partial class SolutionQueries
 			return [];
 		}
 
-		MemberKeys keys = new(loaded, cancellationToken);
+		SymbolKeys keys = new(loaded, cancellationToken);
 		List<ISymbol> chain = [];
 		for (ISymbol? current = symbol; current is not null; current = GetOverriddenMember(current))
 		{
 			chain.Add(current);
 		}
 
-		Dictionary<MemberKey, ISymbol>[] implemented =
+		Dictionary<SymbolKey, ISymbol>[] implemented =
 			await FindImplementedMembersAsync(loaded, chain, keys, cancellationToken).ConfigureAwait(false);
-		Dictionary<MemberKey, ISymbol> implementations =
+		Dictionary<SymbolKey, ISymbol> implementations =
 			await FindImplementingMembersAsync(loaded, symbol, keys, cancellationToken).ConfigureAwait(false);
-		Dictionary<MemberKey, ISymbol> overrides =
+		Dictionary<SymbolKey, ISymbol> overrides =
 			await FindOverridingMembersAsync(loaded, symbol, implementations, keys, cancellationToken).ConfigureAwait(false);
 
 		// The nearest members come first above the member. There is no such order below it, where many can be equally near.
-		List<(string Relation, MemberKey Member)> related = [];
+		List<(string Relation, SymbolKey Member)> related = [];
 		for (int i = 0; i < chain.Count; i++)
 		{
 			if (i > 0)
@@ -395,7 +395,7 @@ public static partial class SolutionQueries
 	/// </summary>
 	/// <param name="related">The members, in the order to return them in. Repeated ones are left out.</param>
 	/// <returns>The groups, in the order of the first member of each.</returns>
-	private static IReadOnlyList<RelatedMembers> Group(List<(string Relation, MemberKey Member)> related)
+	private static IReadOnlyList<RelatedMembers> Group(List<(string Relation, SymbolKey Member)> related)
 	{
 		if (related.Count == 0)
 		{
@@ -404,8 +404,8 @@ public static partial class SolutionQueries
 
 		List<RelatedMembers> groups = [];
 		Dictionary<(string Relation, ProjectIdentity? Project, string? SourceFile), List<string>> idsByGroup = [];
-		HashSet<(string Relation, MemberKey Member)> added = [];
-		foreach ((string relation, MemberKey member) in related)
+		HashSet<(string Relation, SymbolKey Member)> added = [];
+		foreach ((string relation, SymbolKey member) in related)
 		{
 			if (!added.Add((relation, member)))
 			{
@@ -426,50 +426,52 @@ public static partial class SolutionQueries
 	}
 
 	/// <summary>
-	/// Represents what tells a member apart from every other one, in whichever compilation its symbol is from.
+	/// Represents what tells a type or a member apart from every other one, in whichever compilation its symbol is from.
 	/// </summary>
 	/// <param name="Project">
-	/// The project that declares the member, or <see langword="null"/> if it is declared outside the solution.
+	/// The project that declares the symbol, or <see langword="null"/> if it is declared outside the solution.
 	/// </param>
-	/// <param name="DocumentationId">The documentation comment ID of the member's definition.</param>
-	/// <param name="SourceFile">The source file if the member is in a file-local type.</param>
-	private readonly record struct MemberKey(ProjectIdentity? Project, string DocumentationId, string? SourceFile);
+	/// <param name="DocumentationId">The documentation comment ID of the symbol's definition.</param>
+	/// <param name="SourceFile">The source file if the symbol is a file-local type or is in one.</param>
+	private readonly record struct SymbolKey(ProjectIdentity? Project, string DocumentationId, string? SourceFile);
 
 	/// <summary>
-	/// Provides the identities of members, and remembers them for as long as a search takes.
+	/// Provides the identities of types and members, and remembers them for as long as a query takes.
 	/// </summary>
 	/// <remarks>
-	/// Projects can have different symbols for the same member, because Roslyn gives a project symbols of its own if it targets
-	/// another framework than the project that it references. Most searches come across the same few members many times.
+	/// Projects can have different symbols for the same type or member, because Roslyn gives a project symbols of its own if it
+	/// targets another framework than the project that it references. Most queries come across the same few symbols many times.
 	/// </remarks>
-	private sealed class MemberKeys
+	private sealed class SymbolKeys
 	{
 		private readonly CancellationToken _cancellationToken;
-		private readonly Dictionary<ISymbol, MemberKey> _keys = new(SymbolEqualityComparer.Default);
+		private readonly Dictionary<ISymbol, SymbolKey> _keys = new(SymbolEqualityComparer.Default);
 		private readonly LoadedSolution _loaded;
 
 		/// <summary>
-		/// Initializes a new <see cref="MemberKeys"/> instance for a search in a solution.
+		/// Initializes a new <see cref="SymbolKeys"/> instance for a query about a solution.
 		/// </summary>
 		/// <param name="loaded">The solution.</param>
-		/// <param name="cancellationToken">The token that cancels finding the projects of members.</param>
-		public MemberKeys(LoadedSolution loaded, CancellationToken cancellationToken)
+		/// <param name="cancellationToken">The token that cancels finding the projects of symbols.</param>
+		public SymbolKeys(LoadedSolution loaded, CancellationToken cancellationToken)
 		{
 			_cancellationToken = cancellationToken;
 			_loaded = loaded;
 		}
 
 		/// <summary>
-		/// Gets the identity of a member.
+		/// Gets the identity of a type or a member.
 		/// </summary>
-		/// <param name="member">The member. If it or its type has type arguments, this is the identity of its definition.</param>
+		/// <param name="symbol">
+		/// The type or the member. If it or the type around it has type arguments, this is the identity of its definition.
+		/// </param>
 		/// <returns>The identity.</returns>
-		public MemberKey Get(ISymbol member)
+		public SymbolKey Get(ISymbol symbol)
 		{
-			ISymbol definition = member.OriginalDefinition;
-			if (!_keys.TryGetValue(definition, out MemberKey key))
+			ISymbol definition = symbol.OriginalDefinition;
+			if (!_keys.TryGetValue(definition, out SymbolKey key))
 			{
-				key = new MemberKey(
+				key = new SymbolKey(
 					_loaded.Solution.GetProject(definition.ContainingAssembly, _cancellationToken) is Project project
 						? _loaded.GetIdentity(project)
 						: null,

@@ -6,8 +6,8 @@ namespace SymNet.Analysis;
 /// <remarks>
 /// <para>
 /// The text is light Markdown. Code is in backticks or in a fenced block, each item of a list has a line of its own, and a
-/// reference to a symbol is the symbol's short name. Anything that the comment doesn't have is <see langword="null"/>, which
-/// includes elements without any text.
+/// reference to a symbol is the symbol's short name, unless the author gave it a text of its own. Anything that the comment
+/// doesn't have is <see langword="null"/>, which includes elements without any text.
 /// </para>
 /// <para>
 /// The parts of a partial type can each have a comment. An element that appears in several of them is joined into one text,

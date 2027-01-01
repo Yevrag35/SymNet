@@ -24,8 +24,8 @@ public sealed class SolutionTools
 		SymNet answers questions about one .NET solution from the C# compiler's own view of the code. Prefer it to text
 		search for finding types, members, interface implementations, derived classes, and references. Start with
 		find_types, or with find_members when you know the name of a member but not its type, then pass the id of a result
-		to the other tools. get_documentation returns what the author wrote about a type or a member, so there is no need to
-		open its file for that.
+		to the other tools. get_documentation returns what the author wrote about a type or a member, with the ids of what that
+		refers to, so there is no need to open its file for that.
 		Results describe the source as it was when the solution was last loaded. It is never reloaded without a call to
 		reload_solution, which loads the current files. Every answer has a freshness when it can be outdated: Stale means that
 		files the solution was loaded from have changed, PossiblyStale that files have changed that might belong to it, such
@@ -223,9 +223,14 @@ public sealed class SolutionTools
 		block, extensionBlock has the comment of the block, which describes the receiver. other has custom elements and text
 		outside every element. Documentation that the comment includes from an XML file is part of the answer, and problems
 		says if it couldn't be included.
-		Inherited documentation isn't part of it. An inheritdoc in other means that the comment inherits. If it has a cref, that
-		is the documentationId to ask about next. Otherwise, relatedMembers from find_references lists what the member
-		overrides or implements.
+		references lists the types and members of the solution that the text names, each with an id that the other tools accept
+		unchanged. If a name is ambiguous, it has candidates instead of an id, because nothing says which one the author meant.
+		What .NET and NuGet packages declare, and members that the compiler adds, are only named in the text and never listed.
+		unresolvedReferences has names that the compiler can't resolve. They are usually mistakes in the comment, so don't
+		search for them.
+		Inherited documentation isn't part of it. An inheritdoc in other means that the comment inherits. If it has a cref, look
+		that name up in references for the id to ask about next. Otherwise, relatedMembers from find_references lists what the
+		member overrides or implements.
 		Documentation says what the author intended, and the code can differ from it.
 		""")]
 	public Task<DocumentationResult> GetDocumentationAsync(

@@ -7,8 +7,9 @@ namespace SymNet.Analysis;
 /// Provides the conversion of the XML that the compiler creates from a documentation comment to sections of plain text.
 /// </summary>
 /// <remarks>
-/// It only knows the XML and the type that the comment belongs to. The names of symbols therefore come from their documentation
-/// IDs, which don't have the names of type parameters: <c>Map&lt;TKey, TValue&gt;</c> becomes <c>Map&lt;,&gt;</c>.
+/// It only knows the XML and the type that the comment belongs to. What a cref refers to has to be an annotation of its
+/// attribute, as a <see cref="CrefTarget"/>. Without one, the name comes from the documentation ID, which doesn't have the names
+/// of type parameters: <c>Map&lt;TKey, TValue&gt;</c> becomes <c>Map&lt;,&gt;</c>.
 /// </remarks>
 internal struct DocumentationReader
 {
@@ -52,9 +53,23 @@ internal struct DocumentationReader
 	}
 
 	/// <summary>
+	/// Gets the elements of a comment.
+	/// </summary>
+	/// <param name="xml">What the compiler created from the comment, which isn't empty.</param>
+	/// <returns>
+	/// The element that contains the comment, or <see langword="null"/> if the compiler ignores the comment because its XML is
+	/// malformed.
+	/// </returns>
+	public static XElement? Parse(string xml)
+	{
+		// Without the whitespace, two elements with only a space between them would become one word.
+		return IsIgnored(xml) ? null : XElement.Parse(xml, LoadOptions.PreserveWhitespace);
+	}
+
+	/// <summary>
 	/// Reads the documentation of a symbol.
 	/// </summary>
-	/// <param name="xml">The XML that the compiler created, which is empty if the symbol has no comment.</param>
+	/// <param name="comment">The element that contains the comment.</param>
 	/// <param name="declaringTypeId">
 	/// The documentation ID of the type that declares the symbol, or of the symbol itself if it is a type. References to members
 	/// of this type don't repeat its name.
@@ -62,36 +77,14 @@ internal struct DocumentationReader
 	/// <param name="problems">
 	/// The list to add a description of each include to that the compiler left in the XML. It is created for the first one.
 	/// </param>
-	/// <param name="sections">
-	/// The content of the comment, or <see langword="null"/> if there is none or the compiler ignores the comment.
-	/// </param>
-	/// <returns>
-	/// <see langword="false"/> if the compiler ignores the comment because its XML is malformed; otherwise,
-	/// <see langword="true"/>, even if there is no comment.
-	/// </returns>
-	public static bool TryRead(
-		string? xml,
-		string declaringTypeId,
-		ref List<string>? problems,
-		out DocumentationSections? sections)
+	/// <returns>The content of the comment, or <see langword="null"/> if there is none.</returns>
+	public static DocumentationSections? Read(XElement comment, string declaringTypeId, ref List<string>? problems)
 	{
-		sections = null;
-		if (string.IsNullOrEmpty(xml))
-		{
-			return true;
-		}
-
-		if (IsIgnored(xml))
-		{
-			return false;
-		}
-
-		// Without the whitespace, two elements with only a space between them would become one word.
 		DocumentationReader reader = new(declaringTypeId) { _problems = problems };
-		sections = reader.Read(XElement.Parse(xml, LoadOptions.PreserveWhitespace));
+		DocumentationSections? sections = reader.Read(comment);
 		problems = reader._problems;
 
-		return true;
+		return sections;
 	}
 
 	/// <summary>
@@ -325,6 +318,31 @@ internal struct DocumentationReader
 	}
 
 	/// <summary>
+	/// Gets the value of an attribute of an element that has no field of its own.
+	/// </summary>
+	/// <param name="attribute">The attribute.</param>
+	/// <returns>
+	/// The value. If it refers to something that the answer lists, or to something ambiguous, this is the name of that and not the
+	/// ID that the compiler chose.
+	/// </returns>
+	private static string GetAttributeText(XAttribute attribute)
+	{
+		return attribute.Annotation<CrefTarget>() is CrefTarget target && (target.IsListed || target.IsAmbiguous)
+			? target.Name
+			: attribute.Value;
+	}
+
+	/// <summary>
+	/// Gets the name of the type of an exception.
+	/// </summary>
+	/// <param name="cref">The attribute that refers to the type.</param>
+	/// <returns>The name with its namespace, or the cref as it is written if it doesn't refer to anything.</returns>
+	private static string GetExceptionType(XAttribute cref)
+	{
+		return cref.Annotation<CrefTarget>()?.FullName ?? (cref.Value is [_, ':', _, ..] id ? id[2..] : cref.Value);
+	}
+
+	/// <summary>
 	/// Determines whether an element has anything in it that could become text.
 	/// </summary>
 	/// <param name="element">The element.</param>
@@ -437,7 +455,7 @@ internal struct DocumentationReader
 		for (XAttribute? attribute = element?.FirstAttribute; attribute is not null; attribute = attribute.NextAttribute)
 		{
 			attributes ??= new OrderedDictionary<string, string>(StringComparer.Ordinal);
-			attributes[attribute.Name.LocalName] = attribute.Value;
+			attributes[attribute.Name.LocalName] = GetAttributeText(attribute);
 		}
 
 		_other ??= [];
@@ -613,7 +631,7 @@ internal struct DocumentationReader
 	}
 
 	/// <summary>
-	/// Appends the short name of what a cref refers to.
+	/// Appends the short name from a documentation ID, for a cref that doesn't have a <see cref="CrefTarget"/>.
 	/// </summary>
 	/// <param name="text">The text to append to.</param>
 	/// <param name="id">The documentation ID that the compiler put in place of the cref.</param>
@@ -745,9 +763,16 @@ internal struct DocumentationReader
 	/// <param name="element">The element. Nothing is appended if it isn't a reference.</param>
 	private readonly void AppendReference(ref SpanStringBuilder text, XElement element)
 	{
-		if (element.Attribute("cref")?.Value is string id)
+		if (element.Attribute("cref") is XAttribute cref)
 		{
-			this.AppendName(ref text, id);
+			if (cref.Annotation<CrefTarget>() is CrefTarget target)
+			{
+				text.Append(target.Name);
+			}
+			else
+			{
+				this.AppendName(ref text, cref.Value);
+			}
 
 			return;
 		}
@@ -909,10 +934,9 @@ internal struct DocumentationReader
 				Add(ref _typeParameters, name, content);
 				break;
 
-			case "exception" when section.Attribute("cref")?.Value is string id:
-				this.AppendName(ref text, id);
+			case "exception" when section.Attribute("cref") is XAttribute cref:
 				_exceptions ??= [];
-				_exceptions.Add(new ExceptionDocumentation(Take(ref text) ?? id, content));
+				_exceptions.Add(new ExceptionDocumentation(GetExceptionType(cref), content));
 				break;
 
 			default:

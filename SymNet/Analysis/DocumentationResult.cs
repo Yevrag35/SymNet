@@ -12,6 +12,15 @@ namespace SymNet.Analysis;
 /// parameters of the block. It is <see langword="null"/> if the member isn't in an extension block or the block has no such
 /// content.
 /// </param>
+/// <param name="References">
+/// The types and members of the solution that the documentation refers to, in the order that it mentions them in, or
+/// <see langword="null"/> if there are none. Each is listed once. Those of .NET and packages are left out, and so are members
+/// that the compiler adds, because no query accepts them.
+/// </param>
+/// <param name="UnresolvedReferences">
+/// The references that the compiler can't resolve, which is usually a mistake in the documentation, or <see langword="null"/> if
+/// there are none. They are as the author wrote them.
+/// </param>
 /// <param name="Problems">
 /// The reasons that documentation is missing although it is in the source, such as malformed XML or a file that can't be
 /// included, or <see langword="null"/> if there are none.
@@ -24,8 +33,8 @@ namespace SymNet.Analysis;
 /// The same as <paramref name="Xml"/>, but for the comment on the extension block that declares the member.
 /// </param>
 /// <param name="LoadProblemCount">
-/// The number of problems detected while loading the solution. When it isn't zero, references in the text can be unresolved.
-/// Zero doesn't mean that the solution compiles.
+/// The number of problems detected while loading the solution. When it isn't zero, references can be unresolved although
+/// they are correct. Zero doesn't mean that the solution compiles.
 /// </param>
 /// <param name="Freshness">
 /// The reason that the result can be outdated, or <see langword="null"/> if no changed file was detected, which doesn't mean
@@ -34,6 +43,8 @@ namespace SymNet.Analysis;
 public sealed record DocumentationResult(
 	DocumentationSections? Documentation,
 	DocumentationSections? ExtensionBlock,
+	IReadOnlyList<DocumentationReference>? References,
+	IReadOnlyList<string>? UnresolvedReferences,
 	IReadOnlyList<string>? Problems,
 	string? Xml,
 	string? ExtensionBlockXml,

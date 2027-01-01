@@ -264,20 +264,27 @@ public static partial class SolutionQueries
 	/// </summary>
 	/// <param name="compilation">The project's compilation.</param>
 	/// <param name="documentationId">The documentation comment ID.</param>
+	/// <param name="includeReferences">
+	/// <see langword="true"/> to also search everything that the project refers to, where unrelated types can have the same ID;
+	/// otherwise, <see langword="false"/>.
+	/// </param>
 	/// <returns>
 	/// The types or members. In code that compiles, more than one can only have the same ID if they are in types with
 	/// <see langword="file"/> accessibility.
 	/// </returns>
-	private static OneOrListOf<ISymbol> FindDeclaredSymbols(Compilation compilation, string documentationId)
+	private static OneOrListOf<ISymbol> FindDeclaredSymbols(
+		Compilation compilation,
+		string documentationId,
+		bool includeReferences = false)
 	{
 		OneOrListOf<ISymbol> symbols = default;
 		if (documentationId.StartsWith("T:", StringComparison.Ordinal))
 		{
-			// The lookup also searches referenced assemblies, where an unrelated type can have the same ID.
+			// Roslyn's lookup always searches the referenced assemblies too.
 			foreach (ISymbol symbol in DocumentationCommentId.GetSymbolsForDeclarationId(documentationId, compilation))
 			{
 				if (symbol is INamedTypeSymbol
-					&& SymbolEqualityComparer.Default.Equals(symbol.ContainingAssembly, compilation.Assembly))
+					&& (includeReferences || SymbolEqualityComparer.Default.Equals(symbol.ContainingAssembly, compilation.Assembly)))
 				{
 					symbols = symbols.Add(symbol);
 				}
@@ -292,7 +299,7 @@ public static partial class SolutionQueries
 		ReadOnlySpan<char> name = documentationId.AsSpan(0, parameters < 0 ? documentationId.Length : parameters);
 		for (int end = name.LastIndexOf('.'); end > 2; end = name[..end].LastIndexOf('.'))
 		{
-			foreach (ISymbol type in FindDeclaredSymbols(compilation, $"T:{name[2..end]}"))
+			foreach (ISymbol type in FindDeclaredSymbols(compilation, $"T:{name[2..end]}", includeReferences))
 			{
 				foreach (ISymbol member in GetWrittenMembers((INamedTypeSymbol)type))
 				{

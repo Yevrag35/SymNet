@@ -9,8 +9,9 @@ namespace SymNet.Analysis;
 /// </param>
 /// <param name="Attributes">
 /// The attributes of the element by their names, in the order that they are written in, or <see langword="null"/> if it has
-/// none. A <c>cref</c> is the documentation comment ID of what it refers to, or starts with <c>!:</c> if that can't be
-/// resolved.
+/// none. A <c>cref</c> is the name that <see cref="DocumentationResult.References"/> lists. If nothing is listed for it, it is
+/// the documentation comment ID of what it refers to, the name that several candidates share, or the original text after
+/// <c>!:</c> if it doesn't refer to anything.
 /// </param>
 /// <param name="Text">The text of the element, or <see langword="null"/> if it has none.</param>
 public sealed record DocumentationElement(

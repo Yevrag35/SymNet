@@ -1,4 +1,6 @@
+using System.Xml.Linq;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
 using Microsoft.CodeAnalysis.CSharp.Syntax;
 
 namespace SymNet.Analysis;
@@ -29,7 +31,8 @@ public static partial class SolutionQueries
 		bool includeXml,
 		CancellationToken cancellationToken)
 	{
-		(_, ISymbol symbol) = await ResolveSymbolAsync(loaded, symbolId, cancellationToken).ConfigureAwait(false);
+		(Project project, ISymbol symbol) = await ResolveSymbolAsync(loaded, symbolId, cancellationToken).ConfigureAwait(false);
+		CSharpCompilation compilation = (CSharpCompilation)(await project.GetCompilationAsync(cancellationToken).ConfigureAwait(false))!;
 		INamedTypeSymbol type = symbol as INamedTypeSymbol ?? symbol.ContainingType;
 
 		// Roslyn models an extension block as a nested type. It has a comment of its own, but no ID that a tool returns.
@@ -40,38 +43,47 @@ public static partial class SolutionQueries
 			type = type.ContainingType;
 		}
 
+		// The names in the text depend on everything that the whole answer refers to, so that comes before reading any of it.
+		DocumentationComment comment = GetDocumentationComment(symbol, cancellationToken);
+		DocumentationComment blockComment = block is null ? default : GetDocumentationComment(block, cancellationToken);
+		CrefResolver crefs = new(loaded, compilation, type, cancellationToken);
+		if (comment.Content is not null)
+		{
+			crefs.Add(symbol, comment.Content);
+		}
+
+		if (blockComment.Content is not null)
+		{
+			crefs.Add(block!, blockComment.Content);
+		}
+
+		crefs.ChooseNames();
 		string typeId = type.GetDocumentationCommentId()!;
 		List<string>? problems = null;
-		(DocumentationSections? documentation, string? xml) = ReadDocumentation(
-			symbol,
+		DocumentationSections? documentation = ReadDocumentation(
+			comment,
 			typeId,
-			includeXml,
 			"The compiler ignores the documentation comment because its XML isn't well-formed. If this is a partial type or member, "
 				+ "one malformed part is enough for that.",
 			ref problems,
 			cancellationToken);
-
-		DocumentationSections? blockDocumentation = null;
-		string? blockXml = null;
-		if (block is not null)
-		{
-			(blockDocumentation, blockXml) = ReadDocumentation(
-				block,
-				typeId,
-				includeXml,
-				"The compiler ignores the documentation comment of the extension block around the member because its XML isn't "
-					+ "well-formed.",
-				ref problems,
-				cancellationToken);
-		}
+		DocumentationSections? blockDocumentation = ReadDocumentation(
+			blockComment,
+			typeId,
+			"The compiler ignores the documentation comment of the extension block around the member because its XML isn't "
+				+ "well-formed.",
+			ref problems,
+			cancellationToken);
 
 		// The freshness comes last, because reading an included file for the first time can show that the solution is outdated.
 		return new DocumentationResult(
 			documentation,
 			blockDocumentation,
+			crefs.GetReferences(),
+			crefs.Unresolved,
 			problems,
-			xml,
-			blockXml,
+			includeXml ? GetXml(comment, cancellationToken) : null,
+			includeXml ? GetXml(blockComment, cancellationToken) : null,
 			loaded.Problems.Count,
 			loaded.Freshness);
 	}
@@ -89,10 +101,7 @@ public static partial class SolutionQueries
 		{
 			foreach (SyntaxReference reference in part.DeclaringSyntaxReferences)
 			{
-				// Fields that share a declaration share its comment.
-				SyntaxNode node = reference.GetSyntax(cancellationToken);
-				node = node is VariableDeclaratorSyntax ? node.FirstAncestorOrSelf<BaseFieldDeclarationSyntax>() ?? node : node;
-				foreach (SyntaxTrivia trivia in node.GetLeadingTrivia())
+				foreach (SyntaxTrivia trivia in GetDocumentedNode(reference, cancellationToken).GetLeadingTrivia())
 				{
 					if (trivia.GetStructure() is DocumentationCommentTriviaSyntax comment)
 					{
@@ -103,6 +112,34 @@ public static partial class SolutionQueries
 		}
 
 		return string.Join("\n\n", comments);
+	}
+
+	/// <summary>
+	/// Gets the documentation comment of a symbol from the compiler.
+	/// </summary>
+	/// <param name="symbol">The symbol, which can be an extension block.</param>
+	/// <param name="cancellationToken">The token that cancels the query.</param>
+	/// <returns>The comment, or the <see langword="default"/> value if there is none.</returns>
+	private static DocumentationComment GetDocumentationComment(ISymbol symbol, CancellationToken cancellationToken)
+	{
+		string? xml = symbol.GetDocumentationCommentXml(expandIncludes: true, cancellationToken: cancellationToken);
+		if (!string.IsNullOrEmpty(xml))
+		{
+			return new DocumentationComment(symbol, xml, DocumentationReader.Parse(xml));
+		}
+
+		// The comment of a record also describes the properties that its parameters declare. If the compiler ignores that comment,
+		// it says so for the constructor, but returns nothing for the properties.
+		if (GetPositionalConstructor(symbol, cancellationToken) is IMethodSymbol constructor)
+		{
+			xml = constructor.GetDocumentationCommentXml(expandIncludes: true, cancellationToken: cancellationToken);
+			if (!string.IsNullOrEmpty(xml) && DocumentationReader.IsIgnored(xml))
+			{
+				return new DocumentationComment(constructor, xml, Content: null);
+			}
+		}
+
+		return default;
 	}
 
 	/// <summary>
@@ -127,6 +164,22 @@ public static partial class SolutionQueries
 		}
 
 		return null;
+	}
+
+	/// <summary>
+	/// Gets the XML of a comment in the form that results have it in.
+	/// </summary>
+	/// <param name="comment">The comment.</param>
+	/// <param name="cancellationToken">The token that cancels the query.</param>
+	/// <returns>
+	/// The XML, the source text of the comment if the compiler ignores it, or <see langword="null"/> if there is no comment.
+	/// </returns>
+	private static string? GetXml(DocumentationComment comment, CancellationToken cancellationToken)
+	{
+		// The compiler uses the line endings of the operating system for some of the lines, and those of the source for the others.
+		return comment.Xml is null ? null
+			: comment.Content is null ? GetCommentSource(comment.Symbol, cancellationToken)
+			: comment.Xml.ReplaceLineEndings("\n").TrimEnd();
 	}
 
 	/// <summary>
@@ -157,59 +210,54 @@ public static partial class SolutionQueries
 	}
 
 	/// <summary>
-	/// Reads the documentation comment of a symbol.
+	/// Reads a documentation comment.
 	/// </summary>
-	/// <param name="symbol">The symbol, which can be an extension block.</param>
-	/// <param name="typeId">The documentation ID of the type that declares the symbol, or of the symbol itself if it is a type.</param>
-	/// <param name="includeXml">Whether to also return the XML.</param>
+	/// <param name="comment">The comment, whose crefs already have the names to use.</param>
+	/// <param name="typeId">The documentation ID of the type that the comment belongs to.</param>
 	/// <param name="malformedProblem">The problem to add if the compiler ignores the comment.</param>
 	/// <param name="problems">The list to add problems to, which is created for the first one.</param>
 	/// <param name="cancellationToken">The token that cancels the query.</param>
-	/// <returns>
-	/// The content of the comment, if there is any that the compiler doesn't ignore, and the XML, if it is requested and there is a
-	/// comment.
-	/// </returns>
-	private static (DocumentationSections? Documentation, string? Xml) ReadDocumentation(
-		ISymbol symbol,
+	/// <returns>The content of the comment, if there is any that the compiler doesn't ignore.</returns>
+	private static DocumentationSections? ReadDocumentation(
+		DocumentationComment comment,
 		string typeId,
-		bool includeXml,
 		string malformedProblem,
 		ref List<string>? problems,
 		CancellationToken cancellationToken)
 	{
-		string? xml = symbol.GetDocumentationCommentXml(expandIncludes: true, cancellationToken: cancellationToken);
-		if (string.IsNullOrEmpty(xml))
+		if (comment.Xml is null)
 		{
-			// The comment of a record also describes the properties that its parameters declare. If the compiler ignores that comment,
-			// it says so for the constructor, but returns nothing for the properties.
-			if (GetPositionalConstructor(symbol, cancellationToken) is not IMethodSymbol constructor)
-			{
-				return default;
-			}
-
-			symbol = constructor;
-			xml = constructor.GetDocumentationCommentXml(expandIncludes: true, cancellationToken: cancellationToken);
-			if (string.IsNullOrEmpty(xml) || !DocumentationReader.IsIgnored(xml))
-			{
-				return default;
-			}
+			return null;
 		}
 
-		if (!DocumentationReader.TryRead(xml, typeId, ref problems, out DocumentationSections? documentation))
+		if (comment.Content is null)
 		{
 			problems ??= [];
 			problems.Add(malformedProblem);
 
-			return (null, includeXml ? GetCommentSource(symbol, cancellationToken) : null);
+			return null;
 		}
 
-		if (IsIncludeMissing(symbol, xml, cancellationToken))
+		DocumentationSections? documentation = DocumentationReader.Read(comment.Content, typeId, ref problems);
+		if (IsIncludeMissing(comment.Symbol, comment.Xml, cancellationToken))
 		{
 			problems ??= [];
 			problems.Add("The documentation that an include refers to is missing, because its path selects something other than elements.");
 		}
 
-		// The compiler uses the line endings of the operating system for some of the lines, and those of the source for the others.
-		return (documentation, includeXml ? xml.ReplaceLineEndings("\n").TrimEnd() : null);
+		return documentation;
 	}
+
+	/// <summary>
+	/// Represents what the compiler created from a documentation comment.
+	/// </summary>
+	/// <param name="Symbol">
+	/// The symbol that the comment is in front of. For a property that a parameter of a record declares, this is the constructor if
+	/// the compiler ignores the comment.
+	/// </param>
+	/// <param name="Xml">The XML, or <see langword="null"/> if there is no comment.</param>
+	/// <param name="Content">
+	/// The elements of the XML, or <see langword="null"/> if there is no comment or the compiler ignores it.
+	/// </param>
+	private readonly record struct DocumentationComment(ISymbol Symbol, string? Xml, XElement? Content);
 }

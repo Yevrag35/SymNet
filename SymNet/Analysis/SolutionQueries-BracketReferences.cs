@@ -139,12 +139,12 @@ public static partial class SolutionQueries
 			}
 		}).ConfigureAwait(false);
 
-		MemberKeys keys = new(loaded, cancellationToken);
+		SymbolKeys keys = new(loaded, cancellationToken);
 		ImmutableArray<BracketReference>.Builder references = ImmutableArray.CreateBuilder<BracketReference>();
 		foreach (FoundBracket each in found)
 		{
 			// Most of these are members of .NET, such as the Slice method of a span.
-			MemberKey key = keys.Get(each.Member);
+			SymbolKey key = keys.Get(each.Member);
 			if (key.Project is not null)
 			{
 				references.Add(new BracketReference(
