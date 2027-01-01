@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<TargetFramework>net10.0</TargetFramework>
+	</PropertyGroup>
+
+	<!-- The project that this one references compiles the same file. -->
+	<ItemGroup>
+		<Compile Include="../Contracts/Shared.cs" Link="Shared.cs" />
+	</ItemGroup>
+
+	<ItemGroup>
+		<ProjectReference Include="../Contracts/Contracts.csproj" />
+		<ProjectReference Include="../Plugins/Plugins.csproj" />
+	</ItemGroup>
+
+</Project>

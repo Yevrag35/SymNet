@@ -4,6 +4,12 @@
 		<TargetFramework>net11.0</TargetFramework>
 	</PropertyGroup>
 
+	<!-- Compiles this file after FileLocalB.cs, so that the order of the source files isn't the order of their paths. -->
+	<ItemGroup>
+		<Compile Remove="FileLocalA.cs" />
+		<Compile Include="FileLocalA.cs" />
+	</ItemGroup>
+
 	<ItemGroup>
 		<ProjectReference Include="..\Shapes\Shapes.csproj" />
 	</ItemGroup>

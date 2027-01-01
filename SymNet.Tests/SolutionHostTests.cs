@@ -108,7 +108,7 @@ public sealed class SolutionHostTests
 	private static Task<int> CountTypesAsync(SolutionHost host, string name)
 	{
 		return host.QueryAsync(
-			async loaded => (await SolutionQueries.FindTypesAsync(loaded, name, 50, CancellationToken)).TotalMatches,
+			async loaded => (await SolutionQueries.FindTypesAsync(loaded, name, exactOnly: false, 50, CancellationToken)).TotalMatches,
 			CancellationToken);
 	}
 

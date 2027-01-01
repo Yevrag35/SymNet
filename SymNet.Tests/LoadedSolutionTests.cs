@@ -80,14 +80,19 @@ public sealed class LoadedSolutionTests
 		SolutionOverview overview = SolutionQueries.GetOverview(loaded);
 		TypeSearchResult types = await FindWidgetsAsync(loaded);
 
-		Assert.Equal(3, overview.LoadProblems.Count);
-		Assert.Equal(3, types.LoadProblemCount);
+		Assert.Equal(4, overview.LoadProblems.Count);
+		Assert.Equal(4, types.LoadProblemCount);
 
 		LoadProblem failure = Assert.Single(overview.LoadProblems, static problem => problem.Kind == "Failure");
 		Assert.Contains("Failing.csproj", failure.Message);
 		Assert.Contains("The source couldn't be generated.", failure.Message);
 
-		// Roslyn says nothing at all about source files that don't exist.
+		// Roslyn says nothing about analyzers that don't exist.
+		LoadProblem analyzers = Assert.Single(overview.LoadProblems, static problem => problem.Kind == "MissingAnalyzer");
+		Assert.Contains("LostAnalyzer/LostAnalyzer.csproj (net11.0) uses 2 analyzer(s)", analyzers.Message);
+		Assert.Contains("'LostAnalyzer/Lost.Generator.dll'", analyzers.Message);
+
+		// It says nothing about source files that don't exist either.
 		LoadProblem missing = Assert.Single(overview.LoadProblems, static problem => problem.Kind == "MissingSource");
 		Assert.Contains("LostSource/LostSource.csproj (net11.0) lists 2 source file(s)", missing.Message);
 		Assert.Contains("'LostSource/Missing.cs'", missing.Message);
@@ -104,6 +109,118 @@ public sealed class LoadedSolutionTests
 			overview.LoadWarnings);
 		Assert.Contains(overview.LoadWarnings, static warning =>
 			warning.Project == "LostReference/LostReference.csproj" && warning.Message.Contains("Lost.dll"));
+	}
+
+	[Fact]
+	public async Task Load_reports_a_source_file_that_exists_but_can_not_be_read()
+	{
+		string solutionPath = await FixtureSolutions.CopySampleAsync("UnreadSource", TestContext.Current.CancellationToken);
+		string shapes = Path.Combine(Path.GetDirectoryName(solutionPath)!, "Shapes");
+		string held = Path.Combine(shapes, "Held.cs");
+		await File.WriteAllTextAsync(held, "namespace Shapes; public class Held;", TestContext.Current.CancellationToken);
+
+		// These have an empty syntax tree too, but nothing is wrong with them.
+		await File.WriteAllBytesAsync(Path.Combine(shapes, "Empty.cs"), [], TestContext.Current.CancellationToken);
+		await File.WriteAllBytesAsync(Path.Combine(shapes, "OnlyMark.cs"), [0xEF, 0xBB, 0xBF], TestContext.Current.CancellationToken);
+
+		using FileStream handle = new(held, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+		using LoadedSolution loaded = await LoadedSolution.LoadAsync(solutionPath, TestContext.Current.CancellationToken);
+		TypeSearchResult types = await SolutionQueries.FindTypesAsync(
+			loaded,
+			"Held",
+			exactOnly: false,
+			maxResults: 50,
+			TestContext.Current.CancellationToken);
+
+		// Nothing uses the type, so there is no compile error to give it away either.
+		Assert.Equal(0, types.TotalMatches);
+		Assert.Equal(2, types.LoadProblemCount);
+		Assert.All(loaded.Problems, static problem =>
+		{
+			Assert.Equal("MissingSource", problem.Kind);
+			Assert.Contains("lists 1 source file(s)", problem.Message);
+			Assert.Contains("'Shapes/Held.cs'", problem.Message);
+			Assert.Contains("being used by another process", problem.Message);
+		});
+	}
+
+	[Theory]
+	[InlineData(RoslynChange.LostMember, "get_LostMember")]
+	[InlineData(RoslynChange.LostType, "Microsoft.CodeAnalysis.LostType")]
+	[InlineData(RoslynChange.StructType, "ValueTypes are not supported")]
+	public async Task Load_says_when_Roslyn_no_longer_tells_which_files_it_could_not_read(RoslynChange change, string cause)
+	{
+		await FixtureSolutions.RestoreAsync(FixtureSolutions.Warning, TestContext.Current.CancellationToken);
+		using LoadedSolution loaded = await LoadedSolution.LoadAsync(
+			FixtureSolutions.Warning,
+			BrokenRoslyn.Create(change),
+			TestContext.Current.CancellationToken);
+
+		LoadProblem unverified = Assert.Single(loaded.Problems, static problem => problem.Kind == "UnverifiedSource");
+		Assert.Contains("can't check whether every source file was read", unverified.Message);
+		Assert.Contains("2 source file(s) look empty", unverified.Message);
+		Assert.Contains("'LostSource/Missing.cs'", unverified.Message);
+		Assert.Contains("isn't compatible with the version of Roslyn", unverified.Message);
+		Assert.Contains(cause, unverified.Message);
+
+		// Everything that doesn't need the lost part of Roslyn works as before.
+		Assert.Equal(["CompileErrors", "Failure", "MissingAnalyzer", "UnverifiedSource"], loaded.Problems.Select(static problem => problem.Kind).Order());
+		TypeSearchResult types = await FindWidgetsAsync(loaded);
+		Assert.NotEqual(0, types.TotalMatches);
+		Assert.Equal(4, types.LoadProblemCount);
+	}
+
+	[Fact]
+	public async Task Missing_analyzers_do_not_keep_searches_from_working()
+	{
+		await FixtureSolutions.RestoreAsync(FixtureSolutions.Warning, TestContext.Current.CancellationToken);
+		using LoadedSolution loaded = await LoadedSolution.LoadAsync(
+			FixtureSolutions.Warning,
+			TestContext.Current.CancellationToken);
+
+		// Roslyn only trips over a missing analyzer where it looks for derived types. Its search for the references to a member
+		// does that.
+		ProjectIdentity project = new("LostAnalyzer/LostAnalyzer.csproj", "net11.0");
+		ReferencesResult references = await SolutionQueries.FindReferencesAsync(
+			loaded,
+			new SymbolIdentity(project, "M:LostAnalyzer.IPart.Attach(LostAnalyzer.IPart)"),
+			maxResults: 50,
+			includeUnresolved: false,
+			TestContext.Current.CancellationToken);
+		ImplementationsResult implementations = await SolutionQueries.FindImplementationsAsync(
+			loaded,
+			new SymbolIdentity(project, "T:LostAnalyzer.IPart"),
+			directOnly: false,
+			maxResults: int.MaxValue,
+			TestContext.Current.CancellationToken);
+		ImplementationsResult derived = await SolutionQueries.FindImplementationsAsync(
+			loaded,
+			new SymbolIdentity(project, "T:LostAnalyzer.Widget"),
+			directOnly: false,
+			maxResults: int.MaxValue,
+			TestContext.Current.CancellationToken);
+
+		Assert.Equal(1, references.TotalReferences);
+		RelatedMembers related = Assert.Single(references.RelatedMembers!);
+		Assert.Equal(["M:LostAnalyzer.Widget.Attach(LostAnalyzer.IPart)"], related.DocumentationIds);
+		Assert.Equal("LostAnalyzer.Widget", Assert.Single(implementations.Implementations).Type.Name);
+
+		// None were found, but the count says that some can be missing.
+		Assert.Empty(derived.Implementations);
+		Assert.Equal(4, derived.LoadProblemCount);
+	}
+
+	[Fact]
+	public async Task Load_says_that_it_can_not_check_source_files_even_when_none_looks_empty()
+	{
+		using LoadedSolution loaded = await LoadedSolution.LoadAsync(
+			FixtureSolutions.Sample,
+			BrokenRoslyn.Create(RoslynChange.LostMember),
+			TestContext.Current.CancellationToken);
+
+		LoadProblem unverified = Assert.Single(loaded.Problems);
+		Assert.Equal("UnverifiedSource", unverified.Kind);
+		Assert.Contains("No source file looks empty", unverified.Message);
 	}
 
 	[Fact]
@@ -129,6 +246,6 @@ public sealed class LoadedSolutionTests
 
 	private static Task<TypeSearchResult> FindWidgetsAsync(LoadedSolution loaded)
 	{
-		return SolutionQueries.FindTypesAsync(loaded, "Widget", maxResults: 50, TestContext.Current.CancellationToken);
+		return SolutionQueries.FindTypesAsync(loaded, "Widget", exactOnly: false, maxResults: 50, TestContext.Current.CancellationToken);
 	}
 }

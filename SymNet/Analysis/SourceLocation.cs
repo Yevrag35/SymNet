@@ -1,3 +1,5 @@
+using System.Text.Json.Serialization;
+
 namespace SymNet.Analysis;
 
 /// <summary>
@@ -7,6 +9,9 @@ namespace SymNet.Analysis;
 /// <param name="Line">The line number, starting from one.</param>
 /// <param name="IsSourceGenerated">
 /// <see langword="true"/> if a source generator produced the file while the solution was compiled, in which case it
-/// usually doesn't exist on disk; otherwise, <see langword="false"/>.
+/// usually doesn't exist on disk; otherwise, <see langword="false"/>, which JSON leaves out.
 /// </param>
-public sealed record SourceLocation(string File, int Line, bool IsSourceGenerated);
+public sealed record SourceLocation(
+	string File,
+	int Line,
+	[property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool IsSourceGenerated);

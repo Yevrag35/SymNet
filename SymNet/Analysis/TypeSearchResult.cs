@@ -6,9 +6,17 @@ namespace SymNet.Analysis;
 /// <param name="TotalMatches">
 /// The number of types that match, which is higher than the number returned when the search reached its limit.
 /// </param>
+/// <param name="TotalExactMatches">
+/// The number of those types whose whole name is the search text. When it is zero, the name of every type returned only
+/// contains the text.
+/// </param>
 /// <param name="Types">The matching types, with exact name matches first.</param>
 /// <param name="LoadProblemCount">
 /// The number of problems detected while loading the solution. When it isn't zero, matches can be missing. Zero doesn't
 /// mean that the solution compiles.
 /// </param>
-public sealed record TypeSearchResult(int TotalMatches, IReadOnlyList<TypeSummary> Types, int LoadProblemCount);
+public sealed record TypeSearchResult(
+	int TotalMatches,
+	int TotalExactMatches,
+	IReadOnlyList<TypeSummary> Types,
+	int LoadProblemCount);

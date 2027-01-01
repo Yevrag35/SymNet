@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+	<PropertyGroup>
+		<TargetFramework>net11.0</TargetFramework>
+	</PropertyGroup>
+
+	<!-- Lists analyzers that don't exist. A project reference to a source generator that isn't built yet does the same. -->
+	<ItemGroup>
+		<Analyzer Include="Lost.Generator.dll" />
+		<Analyzer Include="Lost.Analyzers.dll" />
+	</ItemGroup>
+
+</Project>

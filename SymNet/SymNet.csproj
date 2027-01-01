@@ -3,6 +3,11 @@
 	<PropertyGroup>
 		<OutputType>Exe</OutputType>
 		<RootNamespace>SymNet</RootNamespace>
+		<!--
+			MCP002: tool descriptions are written for a model and XML documentation for maintainers, so the
+			descriptions aren't generated from the documentation.
+		-->
+		<NoWarn>$(NoWarn);MCP002</NoWarn>
 	</PropertyGroup>
 
 	<!--
@@ -22,6 +27,11 @@
 	<ItemGroup>
 		<PackageReference Include="Microsoft.Extensions.Hosting" />
 		<PackageReference Include="ModelContextProtocol" />
+	</ItemGroup>
+
+	<!-- Runs in the compiler, so the server doesn't need it. -->
+	<ItemGroup>
+		<ProjectReference Include="..\SymNet.Generators\SymNet.Generators.csproj" OutputItemType="Analyzer" ReferenceOutputAssembly="false" />
 	</ItemGroup>
 
 	<!-- Lets the tests check the Roslyn internals that this project depends on. -->

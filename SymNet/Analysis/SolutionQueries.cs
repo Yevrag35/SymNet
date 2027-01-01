@@ -1,5 +1,5 @@
+using System.Collections.Immutable;
 using Microsoft.CodeAnalysis;
-using Microsoft.CodeAnalysis.FindSymbols;
 
 namespace SymNet.Analysis;
 
@@ -44,12 +44,32 @@ public static partial class SolutionQueries
 			| SymbolDisplayMiscellaneousOptions.IncludeNullableReferenceTypeModifier
 			| SymbolDisplayMiscellaneousOptions.UseSpecialTypes);
 
+	private static readonly Comparer<TypeSummary> s_typeOrder = Comparer<TypeSummary>.Create(static (x, y) =>
+	{
+		int result = string.CompareOrdinal(x.Name, y.Name);
+		if (result == 0)
+		{
+			result = string.CompareOrdinal(x.Id.Project.ToString(), y.Id.Project.ToString());
+		}
+
+		// File-local types in the same project can share a name.
+		return result != 0 ? result : string.CompareOrdinal(x.Id.SourceFile, y.Id.SourceFile);
+	});
+
 	/// <summary>
-	/// Finds the types and nested types whose name contains the specified text.
+	/// Finds the types and nested types whose name contains the specified text, or is exactly that text.
 	/// </summary>
+	/// <remarks>
+	/// Exact matches come first. A search for only those returns the same types in the same order as the start of a search for
+	/// every match, and both of its totals are the number of exact matches.
+	/// </remarks>
 	/// <param name="loaded">The solution to search.</param>
 	/// <param name="name">
 	/// The text to look for in each type's simple name, ignoring case. Namespaces and type parameters aren't searched.
+	/// </param>
+	/// <param name="exactOnly">
+	/// <see langword="true"/> to find only the types whose whole simple name is the text, still ignoring case; otherwise,
+	/// <see langword="false"/>.
 	/// </param>
 	/// <param name="maxResults">The highest number of types to return.</param>
 	/// <param name="cancellationToken">The token that cancels the search.</param>
@@ -60,6 +80,7 @@ public static partial class SolutionQueries
 	public static async Task<TypeSearchResult> FindTypesAsync(
 		LoadedSolution loaded,
 		string name,
+		bool exactOnly,
 		int maxResults,
 		CancellationToken cancellationToken)
 	{
@@ -73,97 +94,67 @@ public static partial class SolutionQueries
 			throw new AnalysisException("The maximum number of results must be at least one.");
 		}
 
-		List<(Project Project, INamedTypeSymbol Type)> matches = [];
+		// The list never has more than twice as many types as there are to return. Each time it reaches that, only the first
+		// half stays, and from then on most of the other types are skipped by comparing them with the last one of that half.
+		List<FoundType> first = [];
+		int last = maxResults - 1;
+		int total = 0;
+		int totalExact = 0;
+		bool isFull = false;
+		Func<string, bool> isMatch = exactOnly
+			? candidate => candidate.Equals(name, StringComparison.OrdinalIgnoreCase)
+			: candidate => candidate.Contains(name, StringComparison.OrdinalIgnoreCase);
 		foreach (Project project in loaded.Solution.Projects)
 		{
-			Compilation? compilation = await project.GetCompilationAsync(cancellationToken);
+			Compilation? compilation = await project.GetCompilationAsync(cancellationToken).ConfigureAwait(false);
 			if (compilation is null)
 			{
 				continue;
 			}
 
-			matches.AddRange(compilation
-				.GetSymbolsWithName(
-					candidate => candidate.Contains(name, StringComparison.OrdinalIgnoreCase),
-					SymbolFilter.Type,
-					cancellationToken)
-				.OfType<INamedTypeSymbol>()
-				.Select(type => (project, type)));
-		}
-
-		TypeSummary[] types = [.. matches
-			.OrderByDescending(match => match.Type.Name.Equals(name, StringComparison.OrdinalIgnoreCase))
-			.ThenBy(static match => match.Type.ToDisplayString(s_typeFormat), StringComparer.Ordinal)
-			.ThenBy(match => loaded.GetIdentity(match.Project).ToString(), StringComparer.Ordinal)
-			.Take(maxResults)
-			.Select(match => Summarize(loaded, match.Project, match.Type))];
-
-		return new TypeSearchResult(matches.Count, types, loaded.Problems.Count);
-	}
-
-	/// <summary>
-	/// Finds the classes and structs that implement an interface.
-	/// </summary>
-	/// <remarks>
-	/// The search covers only the compilation that the identity names and the projects that reference it. Another target
-	/// framework of the same project has its own interface, with an identity and implementations of its own.
-	/// </remarks>
-	/// <param name="loaded">The solution to search.</param>
-	/// <param name="interfaceId">The interface's identity.</param>
-	/// <param name="cancellationToken">The token that cancels the search.</param>
-	/// <returns>The interface and the types that implement it, with how each type gets the interface.</returns>
-	/// <exception cref="AnalysisException">
-	/// Thrown when <paramref name="interfaceId"/> doesn't identify exactly one type, or identifies a type that isn't an
-	/// interface.
-	/// </exception>
-	public static async Task<ImplementationsResult> FindImplementationsAsync(
-		LoadedSolution loaded,
-		SymbolIdentity interfaceId,
-		CancellationToken cancellationToken)
-	{
-		(Project project, INamedTypeSymbol type) = await ResolveTypeAsync(loaded, interfaceId, cancellationToken);
-		if (type.TypeKind != TypeKind.Interface)
-		{
-			throw new AnalysisException(
-				$"'{type.ToDisplayString(s_typeFormat)}' isn't an interface. Its kind is {type.TypeKind}.");
-		}
-
-		IEnumerable<INamedTypeSymbol> implementations = await SymbolFinder.FindImplementationsAsync(
-			type,
-			loaded.Solution,
-			transitive: true,
-			cancellationToken: cancellationToken);
-
-		TypeSummary interfaceSummary = Summarize(loaded, project, type);
-		List<ImplementationSummary> summaries = [];
-		foreach (INamedTypeSymbol implementation in implementations)
-		{
-			if (TrySummarize(loaded, implementation, cancellationToken) is TypeSummary summary)
+			ProjectKey? key = null;
+			foreach (ISymbol symbol in compilation.GetSymbolsWithName(isMatch, SymbolFilter.Type, cancellationToken))
 			{
-				summaries.Add(new ImplementationSummary(
-					summary,
-					implementation.Interfaces.Any(IsRequestedInterface),
-					[.. GetDeclaredBaseTypes(implementation)
-						.Where(baseType => baseType.AllInterfaces.Any(IsRequestedInterface))
-						.Select(baseType => TrySummarize(loaded, baseType, cancellationToken))
-						.OfType<TypeSummary>()]));
+				if (symbol is not INamedTypeSymbol type)
+				{
+					continue;
+				}
+
+				total++;
+				bool isExact = type.Name.Equals(name, StringComparison.OrdinalIgnoreCase);
+				totalExact += isExact ? 1 : 0;
+				if (isFull && !isExact && first[last].ComesFirst)
+				{
+					continue;
+				}
+
+				key ??= new ProjectKey(loaded.GetIdentity(project));
+				FoundType found = new(key, type, type.ToDisplayString(s_typeFormat), isExact, GetFileLocalSource(loaded, type));
+				if (isFull && found.CompareTo(first[last]) > 0)
+				{
+					continue;
+				}
+
+				if (first.Count == 2L * maxResults)
+				{
+					first.Sort();
+					first.RemoveRange(maxResults, maxResults);
+					isFull = true;
+				}
+
+				first.Add(found);
 			}
 		}
 
-		return new ImplementationsResult(
-			interfaceSummary,
-			[.. summaries
-				.OrderBy(static summary => summary.Type.Name, StringComparer.Ordinal)
-				.ThenBy(static summary => summary.Type.Id.Project.ToString(), StringComparer.Ordinal)],
-			loaded.Problems.Count);
-
-		// Symbols can't be compared directly. When a project targets another framework than the project it references,
-		// Roslyn can give it symbols of its own for the types in that reference. The name only avoids needless summaries.
-		bool IsRequestedInterface(INamedTypeSymbol candidate)
+		first.Sort();
+		TypeSummary[] types = new TypeSummary[Math.Min(first.Count, maxResults)];
+		for (int i = 0; i < types.Length; i++)
 		{
-			return candidate.MetadataName == type.MetadataName
-				&& TrySummarize(loaded, candidate, cancellationToken)?.Id == interfaceSummary.Id;
+			FoundType found = first[i];
+			types[i] = Summarize(loaded, found.Project.Identity, found.Type, found.Name);
 		}
+
+		return new TypeSearchResult(total, totalExact, types, loaded.Problems.Count);
 	}
 
 	/// <summary>
@@ -204,12 +195,60 @@ public static partial class SolutionQueries
 		SymbolIdentity typeId,
 		CancellationToken cancellationToken)
 	{
-		(Project project, INamedTypeSymbol type) = await ResolveTypeAsync(loaded, typeId, cancellationToken);
+		(Project project, INamedTypeSymbol type) = await ResolveTypeAsync(loaded, typeId, cancellationToken).ConfigureAwait(false);
+
+		List<MemberSummary> members = [];
+		INamedTypeSymbol? block = null;
+		string? blockText = null;
+		foreach (ISymbol member in GetWrittenMembers(type))
+		{
+			// The members of an extension block follow each other, so its text is only created once.
+			if (!ReferenceEquals(member.ContainingType, block))
+			{
+				block = member.ContainingType;
+				blockText = block is { TypeKind: TypeKind.Extension } ? block.ToDisplayString(s_memberFormat) : null;
+			}
+
+			members.Add(Summarize(loaded, member, blockText));
+		}
+
+		// Roslyn puts the members from generated files last, but the files are in a different order each time that a solution is
+		// loaded. Unlike List<T>.Sort, OrderBy keeps the order of the members within a file.
+		if (members is [.., { Locations: [{ IsSourceGenerated: true }, ..] }])
+		{
+			members = [.. members.OrderBy(static member => GetGeneratedFile(member.Locations[0]), StringComparer.Ordinal)];
+		}
 
 		return new TypeMembersResult(
-			Summarize(loaded, project, type),
-			[.. GetWrittenMembers(type).Select(member => Summarize(loaded, member))],
+			Summarize(loaded, loaded.GetIdentity(project), type, type.ToDisplayString(s_typeFormat)),
+			members,
 			loaded.Problems.Count);
+	}
+
+	/// <summary>
+	/// Determines whether the documentation ID of a member can contain a name.
+	/// </summary>
+	/// <remarks>
+	/// Creating the ID itself takes much longer, so this rules out most of the other members of a type first.
+	/// </remarks>
+	/// <param name="member">The member.</param>
+	/// <param name="name">The part of a documentation ID between the type that declares a member and its parameters.</param>
+	/// <returns>
+	/// <see langword="false"/> if the name belongs to another member; otherwise, <see langword="true"/>, which doesn't mean
+	/// that it is the name of this one.
+	/// </returns>
+	private static bool CanBeNamed(ISymbol member, ReadOnlySpan<char> name)
+	{
+		if (member is INamedTypeSymbol)
+		{
+			return false;
+		}
+
+		// IDs replace these characters, which are in the names of explicit implementations, constructors, and the method that
+		// contains top-level statements. What follows the last one is the same in both.
+		ReadOnlySpan<char> metadataName = member.MetadataName;
+
+		return name.Contains(metadataName[(metadataName.LastIndexOfAny('.', '<', '>') + 1)..], StringComparison.Ordinal);
 	}
 
 	/// <summary>
@@ -221,42 +260,48 @@ public static partial class SolutionQueries
 	/// The types or members. In code that compiles, more than one can only have the same ID if they are in types with
 	/// <see langword="file"/> accessibility.
 	/// </returns>
-	private static ISymbol[] FindDeclaredSymbols(Compilation compilation, string documentationId)
+	private static OneOrListOf<ISymbol> FindDeclaredSymbols(Compilation compilation, string documentationId)
 	{
+		OneOrListOf<ISymbol> symbols = default;
 		if (documentationId.StartsWith("T:", StringComparison.Ordinal))
 		{
 			// The lookup also searches referenced assemblies, where an unrelated type can have the same ID.
-			return [.. DocumentationCommentId.GetSymbolsForDeclarationId(documentationId, compilation)
-				.OfType<INamedTypeSymbol>()
-				.Where(type => SymbolEqualityComparer.Default.Equals(type.ContainingAssembly, compilation.Assembly))];
+			foreach (ISymbol symbol in DocumentationCommentId.GetSymbolsForDeclarationId(documentationId, compilation))
+			{
+				if (symbol is INamedTypeSymbol
+					&& SymbolEqualityComparer.Default.Equals(symbol.ContainingAssembly, compilation.Assembly))
+				{
+					symbols = symbols.Add(symbol);
+				}
+			}
+
+			return symbols;
 		}
 
 		// Roslyn can't find every member by the ID that it gives it, such as a property named Item. The ID starts with the
 		// type that declares the member, but doesn't show where the name of that type ends.
-		string name = documentationId.Split('(')[0];
-		for (int end = name.LastIndexOf('.'); end > 2; end = name.LastIndexOf('.', end - 1))
+		int parameters = documentationId.IndexOf('(');
+		ReadOnlySpan<char> name = documentationId.AsSpan(0, parameters < 0 ? documentationId.Length : parameters);
+		for (int end = name.LastIndexOf('.'); end > 2; end = name[..end].LastIndexOf('.'))
 		{
-			ISymbol[] members = [.. FindDeclaredSymbols(compilation, $"T:{name.AsSpan(2, end - 2)}")
-				.Cast<INamedTypeSymbol>()
-				.SelectMany(GetWrittenMembers)
-				.Where(member => member.GetDocumentationCommentId() == documentationId)];
-			if (members.Length > 0)
+			foreach (ISymbol type in FindDeclaredSymbols(compilation, $"T:{name[2..end]}"))
 			{
-				return members;
+				foreach (ISymbol member in GetWrittenMembers((INamedTypeSymbol)type))
+				{
+					if (CanBeNamed(member, name[(end + 1)..]) && member.GetDocumentationCommentId() == documentationId)
+					{
+						symbols = symbols.Add(member);
+					}
+				}
+			}
+
+			if (symbols.Count > 0)
+			{
+				break;
 			}
 		}
 
-		return [];
-	}
-
-	/// <summary>
-	/// Gets the types that a type's own declaration derives from or implements.
-	/// </summary>
-	/// <param name="type">The type.</param>
-	/// <returns>The base class, if there is one, followed by the interfaces that the declaration names.</returns>
-	private static IEnumerable<INamedTypeSymbol> GetDeclaredBaseTypes(INamedTypeSymbol type)
-	{
-		return type.BaseType is null ? type.Interfaces : type.Interfaces.Prepend(type.BaseType);
+		return symbols;
 	}
 
 	/// <summary>
@@ -276,7 +321,49 @@ public static partial class SolutionQueries
 			outermost = outermost.ContainingType;
 		}
 
-		return outermost.IsFileLocal ? GetLocations(loaded, outermost)[0].File : null;
+		// The symbols that Roslyn gives a project for the types of another one don't say that they are file-local, but their names
+		// in metadata still start with the file. No other type that source can declare has such a name.
+		if (outermost.IsFileLocal || outermost.MetadataName is ['<', ..])
+		{
+			foreach (Location location in outermost.Locations)
+			{
+				if (location.SourceTree is SyntaxTree tree)
+				{
+					return loaded.GetFile(tree).Path;
+				}
+			}
+		}
+
+		return null;
+	}
+
+	/// <summary>
+	/// Gets what decides the place of something in a generated file among everything else that the same type declares.
+	/// </summary>
+	/// <param name="location">The place that declares it.</param>
+	/// <returns>
+	/// The path of the file if a source generator created it; otherwise, <see langword="null"/>, which comes before every
+	/// path.
+	/// </returns>
+	private static string? GetGeneratedFile(SourceLocation location)
+	{
+		return location.IsSourceGenerated ? location.File : null;
+	}
+
+	/// <summary>
+	/// Gets the kind of a member in the form used in results.
+	/// </summary>
+	/// <param name="member">The member.</param>
+	/// <returns>The kind, such as <c>Method</c>, <c>Constructor</c>, or <c>Property</c>.</returns>
+	private static string GetKindName(ISymbol member)
+	{
+		return member switch
+		{
+			INamedTypeSymbol type => type.TypeKind.ToString(),
+			IMethodSymbol { MethodKind: MethodKind.Ordinary } => "Method",
+			IMethodSymbol method => method.MethodKind.ToString(),
+			_ => member.Kind.ToString(),
+		};
 	}
 
 	/// <summary>
@@ -285,8 +372,8 @@ public static partial class SolutionQueries
 	/// <param name="loaded">The solution that contains the symbol.</param>
 	/// <param name="symbol">The symbol.</param>
 	/// <returns>
-	/// The locations, in the order that the compiler reports them. For a partial member, the part that declares it comes
-	/// before the part that implements it.
+	/// The locations, in the order that the compiler reports them, but with generated files last and ordered by their paths.
+	/// For a partial member, the part that declares it always comes before the part that implements it.
 	/// </returns>
 	private static SourceLocation[] GetLocations(LoadedSolution loaded, ISymbol symbol)
 	{
@@ -300,10 +387,32 @@ public static partial class SolutionQueries
 			_ => null,
 		};
 
-		return [.. symbol.Locations
-			.Concat(implementation?.Locations ?? [])
-			.Where(static location => location.IsInSource)
-			.Select(location => Summarize(loaded, location))];
+		ImmutableArray<Location> declared = symbol.Locations;
+		ImmutableArray<Location> implemented = implementation?.Locations ?? [];
+		SourceLocation[] locations = new SourceLocation[declared.Length + implemented.Length];
+		int count = 0;
+		for (int i = 0; i < locations.Length; i++)
+		{
+			Location location = i < declared.Length ? declared[i] : implemented[i - declared.Length];
+			if (location.SourceTree is SyntaxTree tree)
+			{
+				(string path, bool isSourceGenerated) = loaded.GetFile(tree);
+				locations[count++] = new SourceLocation(
+					path,
+					location.GetLineSpan().StartLinePosition.Line + 1,
+					isSourceGenerated);
+			}
+		}
+
+		if (count < locations.Length)
+		{
+			locations = locations[..count];
+		}
+
+		// Roslyn puts generated files last too, but in a different order each time that a solution is loaded.
+		return implementation is null && locations is [_, .., { IsSourceGenerated: true }]
+			? [.. locations.OrderBy(GetGeneratedFile, StringComparer.Ordinal)]
+			: locations;
 	}
 
 	/// <summary>
@@ -313,12 +422,24 @@ public static partial class SolutionQueries
 	/// <returns>The members, in the order that the compiler reports them.</returns>
 	private static IEnumerable<ISymbol> GetWrittenMembers(INamedTypeSymbol type)
 	{
-		// Roslyn models an extension block as a nested type. Its members belong in the list, not the block itself.
-		return type.GetMembers()
-			.SelectMany(static member => member is INamedTypeSymbol { TypeKind: TypeKind.Extension } block
-				? block.GetMembers()
-				: [member])
-			.Where(IsWrittenInSource);
+		foreach (ISymbol member in type.GetMembers())
+		{
+			// Roslyn models an extension block as a nested type. Its members belong in the list, not the block itself.
+			if (member is INamedTypeSymbol { TypeKind: TypeKind.Extension } block)
+			{
+				foreach (ISymbol extension in block.GetMembers())
+				{
+					if (IsWrittenInSource(extension))
+					{
+						yield return extension;
+					}
+				}
+			}
+			else if (IsWrittenInSource(member))
+			{
+				yield return member;
+			}
+		}
 	}
 
 	/// <summary>
@@ -374,14 +495,22 @@ public static partial class SolutionQueries
 		CancellationToken cancellationToken)
 	{
 		Project project = ResolveProject(loaded, id.Project);
-		Compilation? compilation = await project.GetCompilationAsync(cancellationToken);
-		ISymbol[] matches = compilation is null
-			? []
-			: [.. FindDeclaredSymbols(compilation, id.DocumentationId)
-				.Where(symbol => id.SourceFile is null || GetFileLocalSource(loaded, symbol) == id.SourceFile)];
-		if (matches is [ISymbol match])
+		Compilation? compilation = await project.GetCompilationAsync(cancellationToken).ConfigureAwait(false);
+		OneOrListOf<ISymbol> declared = compilation is null ? default : FindDeclaredSymbols(compilation, id.DocumentationId);
+		ISymbol? match = null;
+		int count = 0;
+		foreach (ISymbol symbol in declared)
 		{
-			return (project, match);
+			if (id.SourceFile is null || GetFileLocalSource(loaded, symbol) == id.SourceFile)
+			{
+				match ??= symbol;
+				count++;
+			}
+		}
+
+		if (count == 1)
+		{
+			return (project, match!);
 		}
 
 		string kind = id.DocumentationId switch
@@ -390,18 +519,28 @@ public static partial class SolutionQueries
 			[_, ':', ..] => "member",
 			_ => "type or member",
 		};
-		if (matches.Length == 0)
+		if (count == 0)
 		{
 			throw new AnalysisException($"The project '{id.Project}' doesn't declare a {kind} with the ID '{id.DocumentationId}'."
 				+ (kind == "member" ? " A member that a type inherits belongs to the type that declares it." : ""));
 		}
 
-		string[] files = [.. matches.Select(symbol => GetFileLocalSource(loaded, symbol)).OfType<string>().Distinct()];
+		// If the ID already has a source file, every match is in that file, so there is none to choose.
+		List<string> files = [];
+		foreach (ISymbol symbol in declared)
+		{
+			if (id.SourceFile is null && GetFileLocalSource(loaded, symbol) is string file && !files.Contains(file))
+			{
+				files.Add(file);
+			}
+		}
 
-		throw new AnalysisException(files.Length > 1
-			? $"The project '{id.Project}' declares {matches.Length} file-local {kind}s with the ID '{id.DocumentationId}'. "
+		files.Sort(StringComparer.Ordinal);
+
+		throw new AnalysisException(files.Count > 1
+			? $"The project '{id.Project}' declares {count} file-local {kind}s with the ID '{id.DocumentationId}'. "
 				+ $"Specify the source file, which is one of: {string.Join(", ", files)}."
-			: $"The project '{id.Project}' declares {matches.Length} {kind}s with the ID '{id.DocumentationId}', so its source has a "
+			: $"The project '{id.Project}' declares {count} {kind}s with the ID '{id.DocumentationId}', so its source has a "
 				+ "compile error.");
 	}
 
@@ -420,7 +559,7 @@ public static partial class SolutionQueries
 		SymbolIdentity id,
 		CancellationToken cancellationToken)
 	{
-		(Project project, ISymbol symbol) = await ResolveSymbolAsync(loaded, id, cancellationToken);
+		(Project project, ISymbol symbol) = await ResolveSymbolAsync(loaded, id, cancellationToken).ConfigureAwait(false);
 
 		return symbol is INamedTypeSymbol type
 			? (project, type)
@@ -432,61 +571,39 @@ public static partial class SolutionQueries
 	/// </summary>
 	/// <param name="loaded">The solution that contains the member.</param>
 	/// <param name="member">The member.</param>
+	/// <param name="extensionBlock">
+	/// The text of the extension block that declares the member, or <see langword="null"/> if there is none.
+	/// </param>
 	/// <returns>The summary.</returns>
-	private static MemberSummary Summarize(LoadedSolution loaded, ISymbol member)
+	private static MemberSummary Summarize(LoadedSolution loaded, ISymbol member, string? extensionBlock)
 	{
-		string kind = member switch
-		{
-			INamedTypeSymbol type => type.TypeKind.ToString(),
-			IMethodSymbol { MethodKind: MethodKind.Ordinary } => "Method",
-			IMethodSymbol method => method.MethodKind.ToString(),
-			_ => member.Kind.ToString(),
-		};
-
 		return new MemberSummary(
-			kind,
+			GetKindName(member),
 			member.ToDisplayString(s_memberFormat),
 			member.GetDocumentationCommentId(),
-			member.ContainingType is { TypeKind: TypeKind.Extension } block ? block.ToDisplayString(s_memberFormat) : null,
+			extensionBlock,
 			GetLocations(loaded, member));
-	}
-
-	/// <summary>
-	/// Creates the summary of a place in source.
-	/// </summary>
-	/// <param name="loaded">The solution that contains the source.</param>
-	/// <param name="location">The place, which must be in source.</param>
-	/// <returns>The summary.</returns>
-	private static SourceLocation Summarize(LoadedSolution loaded, Location location)
-	{
-		FileLinePositionSpan span = location.GetLineSpan();
-
-		// The path doesn't show whether the file exists. Roslyn puts source-generated files in the obj folder, where MSBuild
-		// also writes real ones.
-		return new SourceLocation(
-			loaded.GetRelativePath(span.Path),
-			span.StartLinePosition.Line + 1,
-			loaded.Solution.GetDocument(location.SourceTree) is SourceGeneratedDocument);
 	}
 
 	/// <summary>
 	/// Creates the summary of a type.
 	/// </summary>
 	/// <param name="loaded">The solution that contains the type.</param>
-	/// <param name="project">The project that declares the type.</param>
+	/// <param name="project">The identity of the project that declares the type.</param>
 	/// <param name="type">The type.</param>
+	/// <param name="name">The type's name in the format of results.</param>
 	/// <returns>The summary.</returns>
-	private static TypeSummary Summarize(LoadedSolution loaded, Project project, INamedTypeSymbol type)
+	private static TypeSummary Summarize(LoadedSolution loaded, ProjectIdentity project, INamedTypeSymbol type, string name)
 	{
 		// The ID is only null for symbols that source can't declare, such as an array type.
 		SymbolIdentity id = new(
-			loaded.GetIdentity(project),
+			project,
 			type.GetDocumentationCommentId()!,
 			GetFileLocalSource(loaded, type));
 
 		return new TypeSummary(
 			id,
-			type.ToDisplayString(s_typeFormat),
+			name,
 			type.TypeKind.ToString(),
 			type.DeclaredAccessibility.ToString(),
 			GetLocations(loaded, type));
@@ -504,8 +621,87 @@ public static partial class SolutionQueries
 		INamedTypeSymbol type,
 		CancellationToken cancellationToken)
 	{
-		return loaded.Solution.GetProject(type.ContainingAssembly, cancellationToken) is Project owner
-			? Summarize(loaded, owner, type.OriginalDefinition)
-			: null;
+		if (loaded.Solution.GetProject(type.ContainingAssembly, cancellationToken) is not Project owner)
+		{
+			return null;
+		}
+
+		INamedTypeSymbol definition = type.OriginalDefinition;
+
+		return Summarize(loaded, loaded.GetIdentity(owner), definition, definition.ToDisplayString(s_typeFormat));
+	}
+
+	/// <summary>
+	/// Represents a type that matches a search, with what decides its place in the results.
+	/// </summary>
+	private readonly struct FoundType : IComparable<FoundType>
+	{
+		private readonly string? _sourceFile;
+
+		/// <summary>
+		/// Gets a value that indicates whether the type is a better match than those that this is <see langword="false"/> for.
+		/// </summary>
+		/// <value>
+		/// <see langword="true"/> if the type comes before all of those, whatever its name is; otherwise,
+		/// <see langword="false"/>.
+		/// </value>
+		public bool ComesFirst { get; }
+
+		/// <summary>
+		/// Gets the type's name in the format of results.
+		/// </summary>
+		/// <value>The name.</value>
+		public string Name { get; }
+
+		/// <summary>
+		/// Gets the project that declares the type.
+		/// </summary>
+		/// <value>The project.</value>
+		public ProjectKey Project { get; }
+
+		/// <summary>
+		/// Gets the type.
+		/// </summary>
+		/// <value>The type.</value>
+		public INamedTypeSymbol Type { get; }
+
+		/// <summary>
+		/// Initializes a new <see cref="FoundType"/> instance for a type that Roslyn found.
+		/// </summary>
+		/// <param name="project">The project that declares the type.</param>
+		/// <param name="type">The type.</param>
+		/// <param name="name">The type's name in the format of results.</param>
+		/// <param name="comesFirst">Whether the type is a better match than those that this is false for.</param>
+		/// <param name="sourceFile">The source file that the type's identity needs, if any.</param>
+		public FoundType(ProjectKey project, INamedTypeSymbol type, string name, bool comesFirst, string? sourceFile)
+		{
+			_sourceFile = sourceFile;
+			this.ComesFirst = comesFirst;
+			this.Name = name;
+			this.Project = project;
+			this.Type = type;
+		}
+
+		/// <summary>
+		/// Compares this type with another one by their places in the results.
+		/// </summary>
+		/// <param name="other">The other type.</param>
+		/// <returns>A negative number if this type comes first, a positive number if it comes last, or zero.</returns>
+		public int CompareTo(FoundType other)
+		{
+			int result = other.ComesFirst.CompareTo(this.ComesFirst);
+			if (result == 0)
+			{
+				result = string.CompareOrdinal(this.Name, other.Name);
+			}
+
+			if (result == 0)
+			{
+				result = this.Project.CompareTo(other.Project);
+			}
+
+			// File-local types in the same project can share a name.
+			return result != 0 ? result : string.CompareOrdinal(_sourceFile, other._sourceFile);
+		}
 	}
 }

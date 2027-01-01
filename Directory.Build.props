@@ -7,9 +7,19 @@
 	<PropertyGroup>
 		<Version>0.1.0</Version>
 		<TargetFramework>net11.0</TargetFramework>
-		<LangVersion>15</LangVersion>
+		<!-- The updated memory-safety rules below need preview for the safe modifier and for unsafe(expression). -->
+		<LangVersion>preview</LangVersion>
 		<Nullable>enable</Nullable>
 		<ImplicitUsings>enable</ImplicitUsings>
+	</PropertyGroup>
+
+	<!--
+		updated-memory-safety-rules is a compiler feature, not an MSBuild property. Under it, unsafe on a member
+		obliges its callers to use an unsafe context, and every extern member has to say whether it is safe or unsafe.
+	-->
+	<PropertyGroup>
+		<AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+		<Features>$(Features);updated-memory-safety-rules</Features>
 	</PropertyGroup>
 
 	<!--

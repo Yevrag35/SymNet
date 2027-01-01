@@ -1,4 +1,7 @@
+using System.Collections.Concurrent;
+using System.Collections.Immutable;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.Diagnostics;
 using Microsoft.CodeAnalysis.MSBuild;
 
 namespace SymNet.Analysis;
@@ -19,9 +22,21 @@ public sealed class LoadedSolution : IDisposable
 	private const string TARGET_FRAMEWORK_OPTION = "build_property.TargetFramework";
 
 	private readonly string _directory;
+	private readonly ConcurrentDictionary<SyntaxTree, (string Path, bool IsSourceGenerated)> _files = [];
+	private readonly ConcurrentDictionary<ProjectId, ProjectIdentity> _identities = [];
 	private readonly Solution _solution;
 	private readonly MSBuildWorkspace _workspace;
 	private bool _disposed;
+	private ImmutableArray<SearchedDocument> _documents;
+
+	/// <summary>
+	/// Gets or sets the references to members in brackets that Roslyn's search doesn't find.
+	/// </summary>
+	/// <remarks>
+	/// Several searches can set this at once. The solution never changes, so they can only find the same references.
+	/// </remarks>
+	/// <value>The references, or an uninitialized array if no search has looked for them yet.</value>
+	internal ImmutableArray<BracketReference> BracketReferences { get; set; }
 
 	/// <summary>
 	/// Gets the full path of the solution file.
@@ -39,8 +54,9 @@ public sealed class LoadedSolution : IDisposable
 	/// Gets the reasons that results from this solution can be incomplete.
 	/// </summary>
 	/// <remarks>
-	/// An empty list doesn't mean that the solution compiles. Loading checks that the source files of every project exist
-	/// and that their declarations compile, but it only checks the method bodies of a project that Roslyn warned about.
+	/// An empty list doesn't mean that the solution compiles. Loading checks that the source files of every project could
+	/// be read and that their declarations compile, but it only checks the method bodies of a project that Roslyn warned
+	/// about.
 	/// </remarks>
 	/// <value>The problems detected while loading, or an empty list if there are none.</value>
 	public IReadOnlyList<LoadProblem> Problems { get; }
@@ -107,7 +123,30 @@ public sealed class LoadedSolution : IDisposable
 	/// Thrown when the solution file doesn't exist or can't be read as a solution.
 	/// </exception>
 	/// <exception cref="OperationCanceledException">Thrown when loading is canceled.</exception>
-	public static async Task<LoadedSolution> LoadAsync(string solutionPath, CancellationToken cancellationToken)
+	public static Task<LoadedSolution> LoadAsync(string solutionPath, CancellationToken cancellationToken)
+	{
+		return LoadAsync(solutionPath, RoslynInternals.Default, cancellationToken);
+	}
+
+	/// <summary>
+	/// Loads a solution from disk, with specific access to the internals of Roslyn.
+	/// </summary>
+	/// <remarks>
+	/// Tests use this to load a solution as if Roslyn no longer had one of the internals. The solution still loads then, and
+	/// <see cref="Problems"/> says what couldn't be checked.
+	/// </remarks>
+	/// <param name="solutionPath">The path of the solution file, absolute or relative to the current directory.</param>
+	/// <param name="internals">The access to the internals of Roslyn.</param>
+	/// <param name="cancellationToken">The token that cancels loading.</param>
+	/// <returns>The loaded solution, which the caller must dispose.</returns>
+	/// <exception cref="AnalysisException">
+	/// Thrown when the solution file doesn't exist or can't be read as a solution.
+	/// </exception>
+	/// <exception cref="OperationCanceledException">Thrown when loading is canceled.</exception>
+	internal static async Task<LoadedSolution> LoadAsync(
+		string solutionPath,
+		RoslynInternals internals,
+		CancellationToken cancellationToken)
 	{
 		string fullPath = Path.GetFullPath(solutionPath);
 		if (!File.Exists(fullPath))
@@ -120,11 +159,12 @@ public sealed class LoadedSolution : IDisposable
 		try
 		{
 			using MSBuildLog log = new();
-			Solution solution = await workspace.OpenSolutionAsync(
+			Solution opened = await workspace.OpenSolutionAsync(
 				fullPath,
 				log.Logger,
-				cancellationToken: cancellationToken);
+				cancellationToken: cancellationToken).ConfigureAwait(false);
 			log.Read(cancellationToken);
+			Solution solution = RemoveMissingAnalyzers(opened);
 
 			// Roslyn calls every MSBuild warning a Failure, so the log has to tell those apart.
 			List<LoadProblem> problems = [.. workspace.Diagnostics
@@ -141,8 +181,9 @@ public sealed class LoadedSolution : IDisposable
 				: [.. solution.ProjectIds];
 
 			LoadedSolution loaded = new(workspace, solution, fullPath, loadedAt, problems, warnings);
-			loaded.AddMissingSourceProblems(problems);
-			await loaded.AddCompileProblemsAsync(problems, suspects, cancellationToken);
+			loaded.AddMissingAnalyzerProblems(problems, opened);
+			await loaded.AddMissingSourceProblemsAsync(problems, internals, cancellationToken).ConfigureAwait(false);
+			await loaded.AddCompileProblemsAsync(problems, suspects, cancellationToken).ConfigureAwait(false);
 
 			// A project that targets several frameworks gives the same warning once for each.
 			warnings.AddRange(log.Warnings
@@ -194,14 +235,11 @@ public sealed class LoadedSolution : IDisposable
 	/// <returns>The project's identity.</returns>
 	public ProjectIdentity GetIdentity(Project project)
 	{
-		// The SDK passes the target framework to the compiler as an analyzer option. Project.Name also contains it,
-		// but only as display text, and only when the project targets more than one framework.
-		_ = project.AnalyzerOptions.AnalyzerConfigOptionsProvider.GlobalOptions
-			.TryGetValue(TARGET_FRAMEWORK_OPTION, out string? targetFramework);
-
-		return new ProjectIdentity(
-			this.GetRelativePath(project.FilePath ?? project.Name),
-			string.IsNullOrEmpty(targetFramework) ? null : targetFramework);
+		// The snapshot never changes, and every query needs the identities of most projects.
+		return _identities.GetOrAdd(
+			project.Id,
+			static (_, source) => source.Loaded.CreateIdentity(source.Project),
+			(Loaded: this, Project: project));
 	}
 
 	/// <summary>
@@ -217,6 +255,87 @@ public sealed class LoadedSolution : IDisposable
 		string relativePath = Path.IsPathFullyQualified(path) ? Path.GetRelativePath(_directory, path) : path;
 
 		return relativePath.Replace('\\', '/');
+	}
+
+	/// <summary>
+	/// Gets the C# documents of every project, including those that source generators created.
+	/// </summary>
+	/// <remarks>
+	/// This is safe to call from several threads at once. Only the first call takes time.
+	/// </remarks>
+	/// <param name="cancellationToken">The token that cancels running the source generators.</param>
+	/// <returns>The documents, with one entry for each project and target framework that contains a file.</returns>
+	/// <exception cref="ObjectDisposedException">Thrown when this instance has been disposed.</exception>
+	internal async ValueTask<ImmutableArray<SearchedDocument>> GetDocumentsAsync(CancellationToken cancellationToken)
+	{
+		Solution solution = this.Solution;
+		if (_documents.IsDefault)
+		{
+			ImmutableArray<SearchedDocument>.Builder documents = ImmutableArray.CreateBuilder<SearchedDocument>();
+			foreach (Project project in solution.Projects)
+			{
+				if (project.Language == LanguageNames.CSharp)
+				{
+					foreach (Document document in project.Documents)
+					{
+						documents.Add(new SearchedDocument(document));
+					}
+
+					foreach (Document document in await project.GetSourceGeneratedDocumentsAsync(cancellationToken).ConfigureAwait(false))
+					{
+						documents.Add(new SearchedDocument(document));
+					}
+				}
+			}
+
+			_ = ImmutableInterlocked.InterlockedInitialize(ref _documents, documents.ToImmutable());
+		}
+
+		return _documents;
+	}
+
+	/// <summary>
+	/// Gets what results say about the file of a syntax tree in this solution.
+	/// </summary>
+	/// <remarks>
+	/// This is safe to call from several threads at once. Later calls for the same tree return the same path instance.
+	/// </remarks>
+	/// <param name="tree">The syntax tree.</param>
+	/// <returns>The path in the form used in results, and whether a source generator created the file.</returns>
+	internal (string Path, bool IsSourceGenerated) GetFile(SyntaxTree tree)
+	{
+		// The path doesn't show whether the file exists. Roslyn puts source-generated files in the obj folder, where MSBuild
+		// also writes real ones.
+		return _files.GetOrAdd(
+			tree,
+			static (key, loaded) => (loaded.GetRelativePath(key.FilePath), loaded._solution.GetDocument(key) is SourceGeneratedDocument),
+			this);
+	}
+
+	/// <summary>
+	/// Removes the analyzers that don't exist from every project of a solution.
+	/// </summary>
+	/// <remarks>
+	/// Roslyn only keeps them to report them. When a search looks for derived types in a project that has one, Roslyn throws
+	/// an exception. An analyzer that doesn't exist can't generate any source, so nothing else changes without it.
+	/// </remarks>
+	/// <param name="solution">The solution, as Roslyn loaded it.</param>
+	/// <returns>The solution without them, which is the same instance if every analyzer exists.</returns>
+	private static Solution RemoveMissingAnalyzers(Solution solution)
+	{
+		Solution result = solution;
+		foreach (Project project in solution.Projects)
+		{
+			foreach (AnalyzerReference analyzer in project.AnalyzerReferences)
+			{
+				if (analyzer is UnresolvedAnalyzerReference)
+				{
+					result = result.RemoveAnalyzerReference(project.Id, analyzer);
+				}
+			}
+		}
+
+		return result;
 	}
 
 	/// <summary>
@@ -239,7 +358,7 @@ public sealed class LoadedSolution : IDisposable
 	{
 		foreach (Project project in _solution.Projects)
 		{
-			Compilation? compilation = await project.GetCompilationAsync(cancellationToken);
+			Compilation? compilation = await project.GetCompilationAsync(cancellationToken).ConfigureAwait(false);
 			if (compilation is null)
 			{
 				continue;
@@ -263,31 +382,142 @@ public sealed class LoadedSolution : IDisposable
 	}
 
 	/// <summary>
-	/// Adds a problem for each project that lists source files that don't exist.
+	/// Adds a problem for each project that uses analyzers that don't exist.
 	/// </summary>
 	/// <remarks>
-	/// The compiler refuses to build such a project, but Roslyn treats each of the files as an empty one and doesn't report
-	/// anything. Files that the build generates aren't a false alarm, because loading a solution generates them too.
+	/// Source generators are analyzers too, and Roslyn can't tell which of the missing ones would generate source. The usual
+	/// reason is a project of the solution that contains the analyzer and isn't built yet.
 	/// </remarks>
 	/// <param name="problems">The list to add to.</param>
-	private void AddMissingSourceProblems(List<LoadProblem> problems)
+	/// <param name="opened">The solution as Roslyn loaded it, which still has the missing analyzers.</param>
+	private void AddMissingAnalyzerProblems(List<LoadProblem> problems, Solution opened)
 	{
-		foreach (Project project in _solution.Projects)
+		foreach (Project project in opened.Projects)
 		{
-			string[] missing = [.. project.Documents
-				.Select(static document => document.FilePath)
-				.OfType<string>()
-				.Where(static path => !File.Exists(path))
-				.Select(this.GetRelativePath)];
+			int count = 0;
+			string? first = null;
+			foreach (AnalyzerReference analyzer in project.AnalyzerReferences)
+			{
+				if (analyzer is UnresolvedAnalyzerReference { FullPath: string path })
+				{
+					// The project can list a path that is relative to its own folder.
+					count++;
+					first ??= this.GetRelativePath(Path.Combine(Path.GetDirectoryName(project.FilePath) ?? "", path));
+				}
+			}
 
-			if (missing.Length > 0)
+			if (count > 0)
 			{
 				problems.Add(new LoadProblem(
-					"MissingSource",
-					$"{this.GetIdentity(project)} lists {missing.Length} source file(s) that don't exist, so whatever they should "
-						+ $"declare or use is missing from results. The first is '{missing[0]}'. If a build creates them, build the "
-						+ "solution and then reload it."));
+					"MissingAnalyzer",
+					$"{this.GetIdentity(project)} uses {count} analyzer(s) that don't exist. If any of them is a source generator, the "
+						+ "source that it should generate is missing from results. If a project of the solution contains them, build "
+						+ $"the solution and then reload it. The first is '{first}'."));
 			}
 		}
+	}
+
+	/// <summary>
+	/// Adds a problem for each project that lists source files that Roslyn couldn't read.
+	/// </summary>
+	/// <remarks>
+	/// <para>
+	/// The compiler refuses to build such a project, but Roslyn treats each of the files as an empty one and doesn't report
+	/// anything. That is why only the documents with an empty syntax tree are checked. Most projects have none, so this
+	/// costs almost nothing once the project is compiled.
+	/// </para>
+	/// <para>
+	/// The errors are those from when Roslyn read the files, so it makes no difference what happened to a file since then.
+	/// Files that the build generates aren't a false alarm, because loading a solution generates them too.
+	/// </para>
+	/// <para>
+	/// The errors come from a part of Roslyn that isn't public. If a version of Roslyn doesn't have it, this method adds a
+	/// problem that says so instead, whether or not any document is empty, and the solution stays usable.
+	/// </para>
+	/// </remarks>
+	/// <param name="problems">The list to add to.</param>
+	/// <param name="internals">The access to the internals of Roslyn.</param>
+	/// <param name="cancellationToken">The token that cancels the check.</param>
+	/// <returns>The task that completes when every project has been checked.</returns>
+	private async Task AddMissingSourceProblemsAsync(
+		List<LoadProblem> problems,
+		RoslynInternals internals,
+		CancellationToken cancellationToken)
+	{
+		List<Document> empty = [];
+		foreach (Project project in _solution.Projects)
+		{
+			// Compiling makes Roslyn read the files.
+			Compilation? compilation = await project.GetCompilationAsync(cancellationToken).ConfigureAwait(false);
+			empty.AddRange((compilation?.SyntaxTrees ?? [])
+				.Where(static tree => tree.Length == 0)
+				.Select(project.GetDocument)
+				.OfType<Document>()
+				.Where(static document => document is not SourceGeneratedDocument));
+		}
+
+		try
+		{
+			// Asking about any document shows whether Roslyn supports this, even when there is no empty one to ask about.
+			if (_solution.Projects.SelectMany(static project => project.Documents).FirstOrDefault() is Document any)
+			{
+				_ = await internals.GetReadErrorAsync(any, cancellationToken).ConfigureAwait(false);
+			}
+
+			foreach (IGrouping<Project, Document> group in empty.GroupBy(static document => document.Project))
+			{
+				int count = 0;
+				string? first = null;
+				foreach (Document document in group)
+				{
+					if (await internals.GetReadErrorAsync(document, cancellationToken).ConfigureAwait(false) is string error)
+					{
+						count++;
+						first ??= $"'{this.GetRelativePath(document.FilePath ?? document.Name)}': {error}";
+					}
+				}
+
+				if (count > 0)
+				{
+					problems.Add(new LoadProblem(
+						"MissingSource",
+						$"{this.GetIdentity(group.Key)} lists {count} source file(s) that couldn't be read, so whatever they should "
+							+ "declare or use is missing from results. If a build creates them, build the solution. Reload the "
+							+ $"solution once they can be read. The first is {first}"));
+				}
+			}
+		}
+		catch (RoslynIncompatibleException exception)
+		{
+			string[] paths = [.. empty
+				.Select(document => this.GetRelativePath(document.FilePath ?? document.Name))
+				.Distinct()];
+			string affected = paths.Length == 0
+				? "No source file looks empty, so this load probably isn't affected."
+				: $"{paths.Length} source file(s) look empty, but could be missing or unreadable instead. The first is '{paths[0]}'.";
+
+			problems.Add(new LoadProblem(
+				"UnverifiedSource",
+				"SymNet can't check whether every source file was read. The solution can still be analyzed, but a file that couldn't "
+					+ "be read looks empty, and nothing else reports that whatever it should declare or use is missing from results. "
+					+ $"{affected} Reloading doesn't bring the check back, only a new version of SymNet can. {exception.Message}"));
+		}
+	}
+
+	/// <summary>
+	/// Creates the identity of a project in this solution.
+	/// </summary>
+	/// <param name="project">The Roslyn project.</param>
+	/// <returns>The project's identity.</returns>
+	private ProjectIdentity CreateIdentity(Project project)
+	{
+		// The SDK passes the target framework to the compiler as an analyzer option. Project.Name also contains it,
+		// but only as display text, and only when the project targets more than one framework.
+		_ = project.AnalyzerOptions.AnalyzerConfigOptionsProvider.GlobalOptions
+			.TryGetValue(TARGET_FRAMEWORK_OPTION, out string? targetFramework);
+
+		return new ProjectIdentity(
+			this.GetRelativePath(project.FilePath ?? project.Name),
+			string.IsNullOrEmpty(targetFramework) ? null : targetFramework);
 	}
 }

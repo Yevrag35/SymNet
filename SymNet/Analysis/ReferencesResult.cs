@@ -28,6 +28,10 @@ namespace SymNet.Analysis;
 /// The number of problems detected while loading the solution. When it isn't zero, references can be missing. Zero doesn't
 /// mean that the solution compiles.
 /// </param>
+/// <param name="Limitations">
+/// The descriptions of what couldn't be done as usual for this result, and what that means for it. It is
+/// <see langword="null"/> unless SymNet isn't compatible with the version of Roslyn that it uses.
+/// </param>
 public sealed record ReferencesResult(
 	SymbolIdentity Symbol,
 	int TotalReferences,
@@ -35,4 +39,5 @@ public sealed record ReferencesResult(
 	IReadOnlyList<RelatedMembers>? RelatedMembers,
 	int? TotalUnresolved,
 	IReadOnlyList<UnresolvedFile>? Unresolved,
-	int LoadProblemCount);
+	int LoadProblemCount,
+	IReadOnlyList<string>? Limitations);

@@ -37,13 +37,105 @@ public sealed class McpServerTests : IClassFixture<McpServerTests.ConnectedClien
 				&& id.GetProperty("project").GetProperty("targetFramework").GetString() == "net10.0");
 
 		using JsonDocument members = await this.CallAsync("get_type_members", new() { ["typeId"] = id });
-		using JsonDocument implementations = await this.CallAsync("find_implementations", new() { ["interfaceId"] = id });
+		using JsonDocument implementations = await this.CallAsync("find_implementations", new() { ["typeId"] = id });
 
 		Assert.Equal(1, members.RootElement.GetProperty("members").GetArrayLength());
 		JsonElement implementation = Assert.Single(implementations.RootElement.GetProperty("implementations").EnumerateArray());
 		Assert.Equal("Shapes.Circle", implementation.GetProperty("type").GetProperty("name").GetString());
 		Assert.True(implementation.GetProperty("isDirect").GetBoolean());
 		Assert.Equal(0, implementation.GetProperty("inheritedFrom").GetArrayLength());
+	}
+
+	[Fact]
+	public async Task Client_can_find_derived_classes_and_pass_their_ids_on_unchanged()
+	{
+		using JsonDocument types = await this.CallAsync("find_types", new() { ["name"] = "Brush", ["exactOnly"] = true });
+		JsonElement id = Assert.Single(types.RootElement.GetProperty("types").EnumerateArray()).GetProperty("id");
+
+		using JsonDocument derived = await this.CallAsync("find_implementations", new() { ["typeId"] = id });
+
+		// An agent pays for every character, so this fails when an answer gets longer without a decision to do that.
+		Assert.Equal(
+			"""
+			{"type":{"id":{"project":{"path":"Rendering/Rendering.csproj","targetFramework":"net11.0"},
+			"documentationId":"T:Rendering.Brush"},"name":"Rendering.Brush","kind":"Class","accessibility":"Public",
+			"locations":[{"file":"Rendering/Brushes.cs","line":3}]},"totalImplementations":2,"totalDirect":1,"implementations":[
+			{"type":{"id":{"project":{"path":"Rendering/Rendering.csproj","targetFramework":"net11.0"},
+			"documentationId":"T:Rendering.Pencil"},"name":"Rendering.Pencil","kind":"Class","accessibility":"Public",
+			"locations":[{"file":"Rendering/Brushes.cs","line":7}]},"isDirect":true,"inheritedFrom":[]},
+			{"type":{"id":{"project":{"path":"Rendering/Rendering.csproj","targetFramework":"net11.0"},
+			"documentationId":"T:Rendering.Crayon"},"name":"Rendering.Crayon","kind":"Class","accessibility":"Public",
+			"locations":[{"file":"Rendering/Brushes.cs","line":11}]},"isDirect":false,"inheritedFrom":[
+			{"id":{"project":{"path":"Rendering/Rendering.csproj","targetFramework":"net11.0"},
+			"documentationId":"T:Rendering.Pencil"},"name":"Rendering.Pencil","kind":"Class","accessibility":"Public",
+			"locations":[{"file":"Rendering/Brushes.cs","line":7}]}]}],"loadProblemCount":0}
+			""".ReplaceLineEndings(""),
+			derived.RootElement.GetRawText());
+
+		// The class that an indirect one comes through is where to continue, and other tools accept it too.
+		JsonElement parentId = derived.RootElement.GetProperty("implementations")[1].GetProperty("inheritedFrom")[0].GetProperty("id");
+		using JsonDocument children = await this.CallAsync("find_implementations", new() { ["typeId"] = parentId });
+		using JsonDocument members = await this.CallAsync("get_type_members", new() { ["typeId"] = parentId });
+		using JsonDocument references = await this.CallAsync("find_references", new() { ["symbolId"] = parentId });
+		JsonElement child = Assert.Single(children.RootElement.GetProperty("implementations").EnumerateArray());
+		Assert.Equal("Rendering.Crayon", child.GetProperty("type").GetProperty("name").GetString());
+		Assert.True(child.GetProperty("isDirect").GetBoolean());
+		Assert.Equal(parentId.GetRawText(), members.RootElement.GetProperty("type").GetProperty("id").GetRawText());
+		Assert.Equal(1, references.RootElement.GetProperty("totalReferences").GetInt32());
+	}
+
+	[Fact]
+	public async Task Client_can_limit_implementations_without_losing_count_of_them()
+	{
+		SymbolIdentity id = new(new ProjectIdentity("Rendering/Rendering.csproj", "net11.0"), "T:Rendering.Brush");
+
+		using JsonDocument first = await this.CallAsync("find_implementations", new() { ["typeId"] = id, ["maxResults"] = 1 });
+		using JsonDocument direct = await this.CallAsync("find_implementations", new() { ["typeId"] = id, ["directOnly"] = true });
+		CallToolResult failed = await _client.CallToolAsync(
+			"find_implementations",
+			new Dictionary<string, object?> { ["typeId"] = id, ["maxResults"] = 0 },
+			cancellationToken: TestContext.Current.CancellationToken);
+
+		// The direct class comes first, so both ways leave out the other one.
+		Assert.Equal(first.RootElement.GetRawText(), direct.RootElement.GetRawText());
+		JsonElement only = Assert.Single(direct.RootElement.GetProperty("implementations").EnumerateArray());
+		Assert.Equal("Rendering.Pencil", only.GetProperty("type").GetProperty("name").GetString());
+		Assert.Equal(2, direct.RootElement.GetProperty("totalImplementations").GetInt32());
+		Assert.Equal(1, direct.RootElement.GetProperty("totalDirect").GetInt32());
+		Assert.True(failed.IsError);
+		Assert.Contains("must be at least one", Assert.IsType<TextContentBlock>(Assert.Single(failed.Content)).Text);
+	}
+
+	[Fact]
+	public async Task Client_sees_that_implementations_need_the_id_of_an_interface_or_a_class()
+	{
+		IList<McpClientTool> tools = await _client.ListToolsAsync(
+			cancellationToken: TestContext.Current.CancellationToken);
+		McpClientTool tool = tools.Single(static tool => tool.Name == "find_implementations");
+		JsonElement typeId = tool.JsonSchema.GetProperty("properties").GetProperty("typeId");
+		CallToolResult failed = await _client.CallToolAsync(
+			"find_implementations",
+			new Dictionary<string, object?>
+			{
+				["typeId"] = new SymbolIdentity(new ProjectIdentity("Rendering/Rendering.csproj", "net11.0"), "T:Rendering.Size"),
+			},
+			cancellationToken: TestContext.Current.CancellationToken);
+
+		Assert.Equal(["typeId"], tool.JsonSchema.GetProperty("required").EnumerateArray().Select(static name => name.GetString()));
+		JsonElement properties = tool.JsonSchema.GetProperty("properties");
+		Assert.Equal(
+			["typeId", "directOnly", "maxResults"],
+			properties.EnumerateObject().Select(static property => property.Name));
+		Assert.False(properties.GetProperty("directOnly").GetProperty("default").GetBoolean());
+		Assert.Equal(50, properties.GetProperty("maxResults").GetProperty("default").GetInt32());
+		Assert.Contains("whatever directOnly and maxResults", tool.Description);
+		Assert.Contains("an interface or a class", typeId.GetProperty("description").GetString());
+		Assert.Contains("derive from a class", tool.Description);
+		Assert.Contains("derived classes", _client.ServerInstructions);
+		Assert.True(failed.IsError);
+		Assert.Contains(
+			"'Rendering.Size' is neither an interface nor a class",
+			Assert.IsType<TextContentBlock>(Assert.Single(failed.Content)).Text);
 	}
 
 	[Fact]
@@ -79,11 +171,14 @@ public sealed class McpServerTests : IClassFixture<McpServerTests.ConnectedClien
 		using JsonDocument types = await this.CallAsync("find_types", new() { ["name"] = "LabelParser" });
 		JsonElement type = Assert.Single(types.RootElement.GetProperty("types").EnumerateArray());
 
+		// A location only says this when it is true, as every other answer does.
 		Assert.Equal(
-			[false, true],
+			["none", "True"],
 			type.GetProperty("locations").EnumerateArray()
-				.Select(static location => location.GetProperty("isSourceGenerated").GetBoolean())
-				.Order());
+				.Select(static location => location.TryGetProperty("isSourceGenerated", out JsonElement value)
+					? value.GetBoolean().ToString()
+					: "none")
+				.OrderByDescending(static value => value, StringComparer.Ordinal));
 		Assert.Contains("isSourceGenerated", _client.ServerInstructions);
 	}
 
@@ -117,6 +212,146 @@ public sealed class McpServerTests : IClassFixture<McpServerTests.ConnectedClien
 	}
 
 	[Fact]
+	public async Task Client_gets_partial_matches_of_a_type_unless_it_asks_for_exact_ones()
+	{
+		using JsonDocument all = await this.CallAsync("find_types", new() { ["name"] = "Circle" });
+		using JsonDocument exact = await this.CallAsync("find_types", new() { ["name"] = "circle", ["exactOnly"] = true });
+		JsonElement[] types = [.. exact.RootElement.GetProperty("types").EnumerateArray()];
+
+		Assert.Equal(5, all.RootElement.GetProperty("totalMatches").GetInt32());
+		Assert.Equal(3, all.RootElement.GetProperty("totalExactMatches").GetInt32());
+		Assert.Equal(5, all.RootElement.GetProperty("types").GetArrayLength());
+		Assert.Equal(3, exact.RootElement.GetProperty("totalMatches").GetInt32());
+		Assert.Equal(3, exact.RootElement.GetProperty("totalExactMatches").GetInt32());
+		Assert.Equal(
+			all.RootElement.GetProperty("types").EnumerateArray().Take(3).Select(static type => type.GetRawText()),
+			types.Select(static type => type.GetRawText()));
+
+		// Each of them has the same name, so only its own ID leads back to it.
+		foreach (JsonElement type in types)
+		{
+			using JsonDocument members = await this.CallAsync("get_type_members", new() { ["typeId"] = type.GetProperty("id") });
+			Assert.Equal(type.GetRawText(), members.RootElement.GetProperty("type").GetRawText());
+		}
+	}
+
+	[Fact]
+	public async Task Client_sees_how_many_types_the_limit_left_out()
+	{
+		using JsonDocument all = await this.CallAsync("find_types", new() { ["name"] = "Circle", ["maxResults"] = 1 });
+		using JsonDocument exact = await this.CallAsync(
+			"find_types",
+			new() { ["name"] = "Circle", ["exactOnly"] = true, ["maxResults"] = 1 });
+
+		Assert.Equal((5, 3, 1), Count(all));
+		Assert.Equal((3, 3, 1), Count(exact));
+
+		static (int Matches, int ExactMatches, int Returned) Count(JsonDocument result)
+		{
+			return (
+				result.RootElement.GetProperty("totalMatches").GetInt32(),
+				result.RootElement.GetProperty("totalExactMatches").GetInt32(),
+				result.RootElement.GetProperty("types").GetArrayLength());
+		}
+	}
+
+	[Fact]
+	public async Task Client_sees_that_a_search_for_types_only_needs_a_name()
+	{
+		IList<McpClientTool> tools = await _client.ListToolsAsync(
+			cancellationToken: TestContext.Current.CancellationToken);
+		McpClientTool tool = tools.Single(static tool => tool.Name == "find_types");
+		JsonElement properties = tool.JsonSchema.GetProperty("properties");
+
+		Assert.Equal(["name"], tool.JsonSchema.GetProperty("required").EnumerateArray().Select(static name => name.GetString()));
+		Assert.Equal("boolean", properties.GetProperty("exactOnly").GetProperty("type").GetString());
+		Assert.False(properties.GetProperty("exactOnly").GetProperty("default").GetBoolean());
+		Assert.Equal(50, properties.GetProperty("maxResults").GetProperty("default").GetInt32());
+		Assert.Contains("totalExactMatches", tool.Description);
+	}
+
+	[Fact]
+	public async Task Types_leave_out_what_does_not_apply()
+	{
+		using JsonDocument result = await this.CallAsync("find_types", new() { ["name"] = "Layer" });
+
+		// An agent pays for every character, so this fails when an answer gets longer without a decision to do that.
+		Assert.Equal(
+			"""
+			{"totalMatches":1,"totalExactMatches":1,"types":[{"id":{"project":{"path":"Rendering/Rendering.csproj",
+			"targetFramework":"net11.0"},"documentationId":"T:Rendering.Canvas.Layer`1"},
+			"name":"Rendering.Canvas.Layer<TShape>","kind":"Class","accessibility":"Public",
+			"locations":[{"file":"Rendering/Canvas.cs","line":11}]}],"loadProblemCount":0}
+			""".ReplaceLineEndings(""),
+			result.RootElement.GetRawText());
+	}
+
+	[Fact]
+	public async Task Client_can_find_a_member_by_name_and_pass_its_id_on_unchanged()
+	{
+		using JsonDocument members = await this.CallAsync("find_members", new() { ["name"] = "Level", ["kind"] = "Property" });
+		JsonElement member = Assert.Single(members.RootElement.GetProperty("members").EnumerateArray());
+
+		using JsonDocument references = await this.CallAsync(
+			"find_references",
+			new() { ["symbolId"] = member.GetProperty("id") });
+
+		Assert.Equal(member.GetProperty("id").GetRawText(), references.RootElement.GetProperty("symbol").GetRawText());
+		Assert.Equal(1, references.RootElement.GetProperty("totalReferences").GetInt32());
+	}
+
+	[Fact]
+	public async Task Client_can_tell_members_of_file_local_types_apart()
+	{
+		using JsonDocument members = await this.CallAsync("find_members", new() { ["name"] = "FromB" });
+		JsonElement member = Assert.Single(members.RootElement.GetProperty("members").EnumerateArray());
+
+		Assert.Equal("Rendering/FileLocalB.cs", member.GetProperty("id").GetProperty("sourceFile").GetString());
+	}
+
+	[Fact]
+	public async Task Client_sees_how_many_members_the_limit_left_out()
+	{
+		using JsonDocument result = await this.CallAsync("find_members", new() { ["name"] = "Describe", ["maxResults"] = 2 });
+
+		Assert.Equal(8, result.RootElement.GetProperty("totalMatches").GetInt32());
+		Assert.Equal(8, result.RootElement.GetProperty("totalExactMatches").GetInt32());
+		Assert.Equal(2, result.RootElement.GetProperty("members").GetArrayLength());
+	}
+
+	[Fact]
+	public async Task Client_sees_the_kinds_that_a_search_for_members_accepts()
+	{
+		IList<McpClientTool> tools = await _client.ListToolsAsync(
+			cancellationToken: TestContext.Current.CancellationToken);
+		JsonElement schema = tools.Single(static tool => tool.Name == "find_members").JsonSchema;
+
+		Assert.Equal(
+			["Constructor", "Event", "Field", "Method", "Operator", "Property"],
+			schema.GetProperty("properties").GetProperty("kind").GetProperty("enum").EnumerateArray()
+				.Where(static kind => kind.ValueKind == JsonValueKind.String)
+				.Select(static kind => kind.GetString()));
+		Assert.Equal(["name"], schema.GetProperty("required").EnumerateArray().Select(static name => name.GetString()));
+		Assert.Contains("find_members when you know the name of a member but not its type", _client.ServerInstructions);
+	}
+
+	[Fact]
+	public async Task Members_leave_out_what_does_not_apply()
+	{
+		using JsonDocument result = await this.CallAsync("find_members", new() { ["name"] = "_limit" });
+
+		// An agent pays for every character, so this fails when an answer gets longer without a decision to do that.
+		Assert.Equal(
+			"""
+			{"totalMatches":1,"totalExactMatches":1,"members":[{"id":{"project":{"path":"Rendering/Rendering.csproj",
+			"targetFramework":"net11.0"},"documentationId":"F:Rendering.Gauge._limit"},"containingType":"Rendering.Gauge",
+			"kind":"Field","signature":"private readonly double _limit",
+			"locations":[{"file":"Rendering/Gauge-Implementation.cs","line":5}]}],"loadProblemCount":0}
+			""".ReplaceLineEndings(""),
+			result.RootElement.GetRawText());
+	}
+
+	[Fact]
 	public async Task References_say_everything_once_and_leave_out_what_does_not_apply()
 	{
 		using JsonDocument types = await this.CallAsync("find_types", new() { ["name"] = "Gauge" });
@@ -142,12 +377,26 @@ public sealed class McpServerTests : IClassFixture<McpServerTests.ConnectedClien
 	}
 
 	[Fact]
+	public async Task Client_is_told_that_a_pattern_dependency_is_not_a_call()
+	{
+		IList<McpClientTool> tools = await _client.ListToolsAsync(
+			cancellationToken: TestContext.Current.CancellationToken);
+		string description = tools.Single(static tool => tool.Name == "find_references").Description.ReplaceLineEndings(" ");
+
+		Assert.Contains($"{nameof(ReferenceUsage.PatternDependency)} is neither a read nor a call", description);
+
+		// Removing the member doesn't have to break the code.
+		Assert.Contains("can stop compiling, or use another member that fits", description);
+	}
+
+	[Fact]
 	public async Task Client_is_told_that_no_load_problems_does_not_mean_that_the_solution_compiles()
 	{
 		IList<McpClientTool> tools = await _client.ListToolsAsync(
 			cancellationToken: TestContext.Current.CancellationToken);
 
 		Assert.Contains("doesn't mean that the solution compiles", _client.ServerInstructions);
+		Assert.Contains("list_projects says why", _client.ServerInstructions);
 		Assert.Contains("can still have compile errors", tools.Single(static tool => tool.Name == "list_projects").Description);
 	}
 
@@ -177,6 +426,7 @@ public sealed class McpServerTests : IClassFixture<McpServerTests.ConnectedClien
 		Assert.Equal(
 			[
 				("find_implementations", true),
+				("find_members", true),
 				("find_references", true),
 				("find_types", true),
 				("get_type_members", true),

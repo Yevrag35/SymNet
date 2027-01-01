@@ -22,11 +22,14 @@ public sealed class SolutionTools
 	/// </summary>
 	public const string ServerInstructions = """
 		SymNet answers questions about one .NET solution from the C# compiler's own view of the code. Prefer it to text
-		search for finding types, members, interface implementations, and references. Start with find_types, then pass the
-		id of a result to the other tools. Results describe the source as it was when the solution was last loaded, so call
-		reload_solution after files change. A location whose isSourceGenerated is true was written by a source generator:
-		its file usually isn't on disk, so don't try to open or edit it. A loadProblemCount of zero means that no problem
-		was detected while loading. It doesn't mean that the solution compiles, so build it to find that out.
+		search for finding types, members, interface implementations, derived classes, and references. Start with
+		find_types, or with find_members when you know the name of a member but not its type, then pass the id of a result
+		to the other tools.
+		Results describe the source as it was when the solution was last loaded, so call reload_solution after files change.
+		A location whose isSourceGenerated is true was written by a source generator: its file usually isn't on disk, so
+		don't try to open or edit it. When loadProblemCount isn't zero, results can be incomplete, and list_projects says why.
+		Zero means that no problem was detected while loading. It doesn't mean that the solution compiles, so build it to
+		find that out.
 		""";
 
 	private readonly SolutionHost _host;
@@ -39,11 +42,7 @@ public sealed class SolutionTools
 	/// and IDs hard to copy. That only protects JSON embedded in HTML, and results are never used that way.
 	/// </remarks>
 	/// <value>The options to register the tools with.</value>
-	public static JsonSerializerOptions SerializerOptions { get; } = new(McpJsonUtilities.DefaultOptions)
-	{
-		DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
-		Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
-	};
+	public static JsonSerializerOptions SerializerOptions { get; } = CreateSerializerOptions();
 
 	/// <summary>
 	/// Initializes a new <see cref="SolutionTools"/> instance that queries the specified host.
@@ -55,28 +54,70 @@ public sealed class SolutionTools
 	}
 
 	/// <summary>
-	/// Finds the types that implement an interface.
+	/// Finds the types that implement an interface or derive from a class.
 	/// </summary>
-	/// <param name="interfaceId">The interface's identity.</param>
+	/// <param name="typeId">The identity of the interface or the class.</param>
+	/// <param name="directOnly">
+	/// <see langword="true"/> to return only the types whose own declaration names the interface or the class; otherwise,
+	/// <see langword="false"/>.
+	/// </param>
+	/// <param name="maxResults">The highest number of types to return.</param>
 	/// <param name="cancellationToken">The token that cancels the call.</param>
-	/// <returns>The interface and the types that implement it, with how each type gets the interface.</returns>
+	/// <returns>
+	/// The interface or the class, and the types that implement it or derive from it, with how each of them does.
+	/// </returns>
 	/// <exception cref="McpException">
-	/// Thrown when the solution can't be loaded, or the identity isn't that of an interface.
+	/// Thrown when the solution can't be loaded, the identity isn't that of an interface or a class in it, or an argument isn't
+	/// valid.
 	/// </exception>
 	[McpServerTool(Name = "find_implementations", ReadOnly = true, OpenWorld = false)]
 	[Description("""
-		Finds the classes and structs that implement an interface declared in the solution, including those that get it
-		from a base class or a derived interface. For each one, isDirect says whether its own declaration names the
-		interface, and inheritedFrom lists the base class and interfaces in that declaration that also bring it in. The
-		search covers one target framework of the interface's project and the projects that reference it. For another
-		target framework, call this again with that framework's id.
+		Finds the classes and structs that implement an interface, or the classes that derive from a class, at any depth.
+		The solution has to declare the interface or class. For each result, isDirect says whether its own declaration
+		names the requested type, and inheritedFrom lists the base class and interfaces in that declaration that also
+		bring it in. A derived class that isn't direct has only its immediate base class there. Direct results come first.
+		totalImplementations and totalDirect always count everything in the solution, whatever directOnly and maxResults
+		are. The search covers one target framework of the requested type's project and the projects that reference it.
+		For another target framework, call this again with that framework's id.
 		""")]
 	public Task<ImplementationsResult> FindImplementationsAsync(
-		[Description("The interface's id object, copied unchanged from a find_types result.")] SymbolIdentity interfaceId,
-		CancellationToken cancellationToken)
+		[Description("The id object of an interface or a class, copied unchanged from a find_types or find_implementations result.")] SymbolIdentity typeId,
+		CancellationToken cancellationToken,
+		[Description("Whether to return only the types whose own declaration names the requested type. This leaves out types that get it from a base class or through another interface, which totalImplementations still counts.")] bool directOnly = false,
+		[Description("The highest number of types to return. Compare totalImplementations, or totalDirect if directOnly is true, to see whether any were left out.")] int maxResults = 50)
 	{
 		return this.QueryAsync(
-			loaded => SolutionQueries.FindImplementationsAsync(loaded, interfaceId, cancellationToken),
+			loaded => SolutionQueries.FindImplementationsAsync(loaded, typeId, directOnly, maxResults, cancellationToken),
+			cancellationToken);
+	}
+
+	/// <summary>
+	/// Finds members by name, whatever type declares them.
+	/// </summary>
+	/// <param name="name">The text that the member's name must contain.</param>
+	/// <param name="kind">The only kind of member to find, or <see langword="null"/> to find every kind.</param>
+	/// <param name="maxResults">The highest number of members to return.</param>
+	/// <param name="cancellationToken">The token that cancels the call.</param>
+	/// <returns>The matching members.</returns>
+	/// <exception cref="McpException">Thrown when the solution can't be loaded or an argument isn't valid.</exception>
+	[McpServerTool(Name = "find_members", ReadOnly = true, OpenWorld = false)]
+	[Description("""
+		Finds the members declared in the solution whose name contains the given text, ignoring case, when you don't know
+		which type declares them. Exact matches come first, and totalExactMatches says how many there are. Unrelated types
+		can declare the same name, and a type can have several overloads, so choose by containingType and signature. Each
+		result has an id that find_references accepts unchanged. A member in a project that targets several frameworks
+		appears once for each. Constructors have the name of their type. Indexers are found as this or Item, and operators
+		by symbol or metadata name, such as + or op_Addition. Inherited members, members that the compiler adds, and members
+		of NuGet packages and the .NET libraries aren't included. For nested types, use find_types.
+		""")]
+	public Task<MemberSearchResult> FindMembersAsync(
+		[Description("All or part of the member's simple name, without its type, interface, parameters, or type parameters.")] string name,
+		CancellationToken cancellationToken,
+		[Description("The only kind of member to find. Method includes explicit interface implementations and finalizers, Property includes indexers, Operator includes conversions, and Field includes constants and enum members.")] MemberKind? kind = null,
+		[Description("The highest number of members to return. Compare totalMatches to see whether any were left out.")] int maxResults = 50)
+	{
+		return this.QueryAsync(
+			loaded => SolutionQueries.FindMembersAsync(loaded, name, kind, maxResults, cancellationToken),
 			cancellationToken);
 	}
 
@@ -101,8 +142,11 @@ public sealed class SolutionTools
 		is the member or type around them. To ask about a container or a related member, combine its project and
 		documentationId, and its sourceFile if it has one, into an id object. Each reference has the line of source and
 		its usage, such as Call, Read, Write, ReadWrite, Create, BaseType, or ParameterType. These appear only when they
-		are true: isImplicit marks a use that the source doesn't name, such as Dispose in a using statement, and
-		isCandidate marks code with an error that might refer to something else.
+		are true: isImplicit marks a use that the source doesn't name, such as Dispose in a using statement or Slice in
+		items[1..3], and isCandidate marks code with an error that might refer to something else.
+		The usage PatternDependency is neither a read nor a call. The compiler chose the member so that an index, a range, or
+		a list pattern works there, but the code doesn't call it, such as Length in items[1..3]. Look at these places before
+		you remove or change the member. They can stop compiling, or use another member that fits, such as Count, instead.
 		Only references to exactly this symbol are included. For a member, relatedMembers lists what it implements or
 		overrides, and what implements or overrides it. Those without a project are declared outside the solution. A call
 		to a member that it implements or overrides can also run this one, so call this again with the ids of those members
@@ -113,7 +157,7 @@ public sealed class SolutionTools
 		found.
 		""")]
 	public Task<ReferencesResult> FindReferencesAsync(
-		[Description("The id object of a type, copied unchanged from another result. For a member, replace the documentationId in the id object of its type with that of the member.")] SymbolIdentity symbolId,
+		[Description("The id object of a type or a member, copied unchanged from another result. For a member from get_type_members, replace the documentationId in the id object of its type with that of the member.")] SymbolIdentity symbolId,
 		CancellationToken cancellationToken,
 		[Description("The highest number of references, and of unresolved uses, to return. Compare the totals to see whether any were left out.")] int maxResults = 50,
 		[Description("Whether to also look for uses of the name that the compiler can't resolve. This takes longer.")] bool includeUnresolved = false)
@@ -127,24 +171,29 @@ public sealed class SolutionTools
 	/// Finds types by name.
 	/// </summary>
 	/// <param name="name">The text that the type's name must contain.</param>
+	/// <param name="exactOnly">
+	/// <see langword="true"/> to find only the types whose whole name is the text; otherwise, <see langword="false"/>.
+	/// </param>
 	/// <param name="maxResults">The highest number of types to return.</param>
 	/// <param name="cancellationToken">The token that cancels the call.</param>
 	/// <returns>The matching types.</returns>
 	/// <exception cref="McpException">Thrown when the solution can't be loaded or an argument isn't valid.</exception>
 	[McpServerTool(Name = "find_types", ReadOnly = true, OpenWorld = false)]
 	[Description("""
-		Finds the types declared in the solution whose name contains the given text, ignoring case. Each result has an
-		id that the other tools accept. A type in a project that targets several frameworks appears once for each,
-		because conditional compilation can give each one different members. Types from NuGet packages and the .NET
-		libraries aren't included.
+		Finds the types declared in the solution whose name contains the given text, ignoring case. Exact matches come
+		first, and totalExactMatches says how many there are. If you know the whole name, set exactOnly to true to leave
+		out the longer names that contain it. Each result has an id that the other tools accept. A type in a project that
+		targets several frameworks appears once for each, because conditional compilation can give each one different
+		members. Types from NuGet packages and the .NET libraries aren't included.
 		""")]
 	public Task<TypeSearchResult> FindTypesAsync(
 		[Description("All or part of the type's simple name, without its namespace or type parameters.")] string name,
 		CancellationToken cancellationToken,
+		[Description("Whether to find only the types whose whole simple name is the given text, still ignoring case. The totals then count only those.")] bool exactOnly = false,
 		[Description("The highest number of types to return. Compare totalMatches to see whether any were left out.")] int maxResults = 50)
 	{
 		return this.QueryAsync(
-			loaded => SolutionQueries.FindTypesAsync(loaded, name, maxResults, cancellationToken),
+			loaded => SolutionQueries.FindTypesAsync(loaded, name, exactOnly, maxResults, cancellationToken),
 			cancellationToken);
 	}
 
@@ -207,12 +256,31 @@ public sealed class SolutionTools
 	{
 		return TranslateFailuresAsync(async () =>
 		{
-			await _host.ReloadAsync(cancellationToken);
+			await _host.ReloadAsync(cancellationToken).ConfigureAwait(false);
 
 			return await _host.QueryAsync(
 				static loaded => Task.FromResult(SolutionQueries.GetOverview(loaded)),
-				cancellationToken);
+				cancellationToken).ConfigureAwait(false);
 		});
+	}
+
+	/// <summary>
+	/// Creates the options that convert arguments and results to and from JSON.
+	/// </summary>
+	/// <returns>The options.</returns>
+	private static JsonSerializerOptions CreateSerializerOptions()
+	{
+		JsonSerializerOptions options = new(McpJsonUtilities.DefaultOptions)
+		{
+			DefaultIgnoreCondition = JsonIgnoreCondition.WhenWritingNull,
+			Encoder = JavaScriptEncoder.UnsafeRelaxedJsonEscaping,
+		};
+
+		// The SDK's options have a converter for every enum, which replaces the one that an enum names in its attribute.
+		// The first converter that fits is used.
+		options.Converters.Insert(0, new ReferenceUsageConverter());
+
+		return options;
 	}
 
 	/// <summary>
@@ -245,7 +313,7 @@ public sealed class SolutionTools
 	{
 		try
 		{
-			return await operation();
+			return await operation().ConfigureAwait(false);
 		}
 		catch (AnalysisException exception)
 		{

@@ -4,8 +4,16 @@
 		<TargetFramework>net11.0</TargetFramework>
 	</PropertyGroup>
 
+	<!-- MSBuild writes these to a file in the obj folder. -->
+	<ItemGroup>
+		<Using Include="Contracts.Gear" Alias="Cog" />
+		<Using Include="Contracts.Tools" Static="true" />
+	</ItemGroup>
+
 	<ItemGroup>
 		<ProjectReference Include="../Contracts/Contracts.csproj" />
+		<ProjectReference Include="../LegacyContracts/LegacyContracts.csproj" Aliases="Legacy" />
+		<ProjectReference Include="../Plugins/Plugins.csproj" />
 	</ItemGroup>
 
 </Project>

@@ -12,23 +12,57 @@ namespace SymNet.Analysis;
 internal static class UsageClassifier
 {
 	/// <summary>
+	/// Gets the usage of an indexer at a reference to it that Roslyn didn't find.
+	/// </summary>
+	/// <param name="arguments">The brackets of the indexer.</param>
+	/// <returns>The usage.</returns>
+	public static ReferenceUsage GetIndexerUsage(BracketedArgumentListSyntax arguments)
+	{
+		SyntaxNode name = GetQualifiedName(arguments);
+		SyntaxNode target = name;
+		while (target.Parent is ArgumentSyntax { Parent: TupleExpressionSyntax tuple })
+		{
+			target = tuple;
+		}
+
+		// This is what Roslyn finds out about a reference of its own, as far as it is possible for an indexer.
+		bool isWritten = target.Parent switch
+		{
+			ArgumentSyntax argument => argument.RefKindKeyword.Kind() is SyntaxKind.OutKeyword or SyntaxKind.RefKeyword,
+			AssignmentExpressionSyntax assignment => assignment.Left == target,
+			PostfixUnaryExpressionSyntax or PrefixUnaryExpressionSyntax => target.Parent.Kind()
+				is SyntaxKind.PostDecrementExpression or SyntaxKind.PostIncrementExpression
+				or SyntaxKind.PreDecrementExpression or SyntaxKind.PreIncrementExpression,
+			RefExpressionSyntax => true,
+			_ => false,
+		};
+
+		return GetValueUsage(name, isWritten);
+	}
+
+	/// <summary>
 	/// Gets the usage of a type or a member at a reference to it.
 	/// </summary>
+	/// <param name="internals">The access to the internals of Roslyn.</param>
 	/// <param name="symbol">The type or the member that was searched for.</param>
 	/// <param name="reference">The reference that Roslyn found.</param>
-	/// <param name="root">The root of the source file that contains the reference.</param>
-	/// <param name="model">The semantic model of that file.</param>
+	/// <param name="node">
+	/// The syntax that the token at the reference belongs to, which can be inside a documentation comment.
+	/// </param>
+	/// <param name="model">The semantic model of the source file that contains the reference.</param>
+	/// <param name="limitations">The set to add a description to if there is no way to know the usage.</param>
 	/// <param name="cancellationToken">The token that cancels the lookup.</param>
-	/// <returns>The usage.</returns>
+	/// <returns>The usage, or <see cref="ReferenceUsage.Unknown"/> if there is no way to know it.</returns>
 	public static ReferenceUsage GetUsage(
+		RoslynInternals internals,
 		ISymbol symbol,
 		ReferenceLocation reference,
-		SyntaxNode root,
+		SyntaxNode? node,
 		SemanticModel model,
+		ISet<string> limitations,
 		CancellationToken cancellationToken)
 	{
 		// Roslyn also finds the documentation IDs in the strings of SuppressMessage attributes.
-		SyntaxNode? node = root.FindToken(reference.Location.SourceSpan.Start, findInsideTrivia: true).Parent;
 		if (node is not CSharpSyntaxNode or LiteralExpressionSyntax)
 		{
 			return ReferenceUsage.Other;
@@ -57,7 +91,7 @@ internal static class UsageClassifier
 					: ReferenceUsage.MethodGroup,
 			IEventSymbol when name.Parent is AssignmentExpressionSyntax assignment && assignment.Left == name =>
 				GetEventUsage(assignment),
-			_ => GetValueUsage(name, RoslynInternals.IsWrittenTo(reference)),
+			_ => GetValueUsage(name, internals.IsWrittenTo(reference, limitations)),
 		};
 	}
 
@@ -89,7 +123,8 @@ internal static class UsageClassifier
 		{
 			AliasQualifiedNameSyntax alias => alias.Name == node,
 			ElementAccessExpressionSyntax element => element.ArgumentList == node,
-			ElementBindingExpressionSyntax or MemberBindingExpressionSyntax or ParenthesizedExpressionSyntax => true,
+			ElementBindingExpressionSyntax or ImplicitElementAccessSyntax or MemberBindingExpressionSyntax
+				or ParenthesizedExpressionSyntax => true,
 			MemberAccessExpressionSyntax access => access.Name == node,
 			QualifiedNameSyntax qualified => qualified.Right == node,
 			_ => false,
@@ -153,13 +188,18 @@ internal static class UsageClassifier
 	/// Gets the usage of a field, a property, or an event.
 	/// </summary>
 	/// <param name="name">The name of the member, with everything in front of it.</param>
-	/// <param name="isWritten">Whether the code changes the member.</param>
+	/// <param name="isWritten">
+	/// Whether the code changes the member, or <see langword="null"/> if there is no way to know.
+	/// </param>
 	/// <returns>The usage.</returns>
-	private static ReferenceUsage GetValueUsage(SyntaxNode name, bool isWritten)
+	private static ReferenceUsage GetValueUsage(SyntaxNode name, bool? isWritten)
 	{
 		return name.Parent switch
 		{
-			_ when !isWritten => ReferenceUsage.Read,
+			_ when isWritten is null => ReferenceUsage.Unknown,
+			_ when !isWritten.Value => ReferenceUsage.Read,
+			// Braces in an object initializer, as in { Owner = { Name = "" } }, only change what the member already has.
+			AssignmentExpressionSyntax { Right: InitializerExpressionSyntax } => ReferenceUsage.Read,
 			// Without the ref keyword, it is an out argument or part of the tuple on the left of a deconstruction.
 			ArgumentSyntax argument when !argument.RefKindKeyword.IsKind(SyntaxKind.RefKeyword) => ReferenceUsage.Write,
 			AssignmentExpressionSyntax assignment when assignment.IsKind(SyntaxKind.SimpleAssignmentExpression) =>
