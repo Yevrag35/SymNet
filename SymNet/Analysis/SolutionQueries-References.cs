@@ -130,43 +130,6 @@ public static partial class SolutionQueries
 	}
 
 	/// <summary>
-	/// Adds members to a list in the order of their display names.
-	/// </summary>
-	/// <param name="related">The list to add to.</param>
-	/// <param name="relation">How the members are connected to the member that was asked about.</param>
-	/// <param name="members">The members. Those with the same display name stay in this order.</param>
-	private static void AddInOrder(List<(string Relation, ISymbol Member)> related, string relation, List<ISymbol> members)
-	{
-		if (members.Count < 2)
-		{
-			foreach (ISymbol member in members)
-			{
-				related.Add((relation, member));
-			}
-
-			return;
-		}
-
-		(string Name, int Index)[] order = new (string Name, int Index)[members.Count];
-		for (int i = 0; i < order.Length; i++)
-		{
-			order[i] = (members[i].ToDisplayString(), i);
-		}
-
-		Array.Sort(order, static (x, y) =>
-		{
-			int result = string.CompareOrdinal(x.Name, y.Name);
-
-			return result != 0 ? result : x.Index.CompareTo(y.Index);
-		});
-
-		foreach ((_, int index) in order)
-		{
-			related.Add((relation, members[index]));
-		}
-	}
-
-	/// <summary>
 	/// Collects the references to a symbol from everything that Roslyn found.
 	/// </summary>
 	/// <remarks>
@@ -448,175 +411,6 @@ public static partial class SolutionQueries
 	}
 
 	/// <summary>
-	/// Gets the members that are connected to a member through inheritance.
-	/// </summary>
-	/// <param name="loaded">The solution that contains the member.</param>
-	/// <param name="symbol">The member.</param>
-	/// <param name="cancellationToken">The token that cancels the lookup.</param>
-	/// <returns>
-	/// The members that this one implements or overrides, followed by those that implement or override it, or
-	/// <see langword="null"/> for a type or a field.
-	/// </returns>
-	private static async Task<IReadOnlyList<RelatedMembers>?> GetRelatedMembersAsync(
-		LoadedSolution loaded,
-		ISymbol symbol,
-		CancellationToken cancellationToken)
-	{
-		if (symbol is not (IMethodSymbol or IPropertySymbol or IEventSymbol))
-		{
-			return null;
-		}
-
-		Solution solution = loaded.Solution;
-		List<(string Relation, ISymbol Member)> related = [];
-		for (ISymbol? current = symbol; current is not null; current = GetOverriddenMember(current))
-		{
-			if (!ReferenceEquals(current, symbol))
-			{
-				related.Add(("Overrides", current));
-			}
-
-			// Roslyn also finds an interface that only a derived type names. For a member from outside the solution, it would
-			// go through every type in .NET to do that.
-			IEnumerable<ISymbol> interfaceMembers = IsInSource(current)
-				? await SymbolFinder.FindImplementedInterfaceMembersAsync(
-					current,
-					solution,
-					cancellationToken: cancellationToken).ConfigureAwait(false)
-				: GetImplementedInterfaceMembers(current);
-			foreach (ISymbol member in interfaceMembers)
-			{
-				related.Add(("Implements", member));
-			}
-		}
-
-		List<ISymbol> implementations = [.. await SymbolFinder.FindImplementationsAsync(
-			symbol,
-			solution,
-			cancellationToken: cancellationToken).ConfigureAwait(false)];
-		List<ISymbol> overrides = [.. await SymbolFinder.FindOverridesAsync(
-			symbol,
-			solution,
-			cancellationToken: cancellationToken).ConfigureAwait(false)];
-		foreach (ISymbol implementation in implementations)
-		{
-			overrides.AddRange(await SymbolFinder.FindOverridesAsync(
-				implementation,
-				solution,
-				cancellationToken: cancellationToken).ConfigureAwait(false));
-		}
-
-		// The nearest members come first above the member. There is no such order below it, where many can be equally near.
-		AddInOrder(related, "ImplementedBy", implementations);
-		AddInOrder(related, "OverriddenBy", overrides);
-
-		return Group(loaded, related, cancellationToken);
-	}
-
-	/// <summary>
-	/// Gets the interface members that a member implements for its own type.
-	/// </summary>
-	/// <param name="member">The member.</param>
-	/// <returns>The interface members, or an empty list if there are none.</returns>
-	private static List<ISymbol> GetImplementedInterfaceMembers(ISymbol member)
-	{
-		INamedTypeSymbol type = member.ContainingType;
-		List<ISymbol> implemented = [];
-		foreach (INamedTypeSymbol candidateType in type.AllInterfaces)
-		{
-			foreach (ISymbol candidate in candidateType.GetMembers())
-			{
-				if (candidate.Kind == member.Kind
-					&& SymbolEqualityComparer.Default.Equals(type.FindImplementationForInterfaceMember(candidate), member))
-				{
-					implemented.Add(candidate);
-				}
-			}
-		}
-
-		return implemented;
-	}
-
-	/// <summary>
-	/// Gets the member that another member overrides.
-	/// </summary>
-	/// <param name="member">The member.</param>
-	/// <returns>The overridden member, or <see langword="null"/> if there is none.</returns>
-	private static ISymbol? GetOverriddenMember(ISymbol member)
-	{
-		return member switch
-		{
-			IMethodSymbol method => method.OverriddenMethod,
-			IPropertySymbol property => property.OverriddenProperty,
-			IEventSymbol @event => @event.OverriddenEvent,
-			_ => null,
-		};
-	}
-
-	/// <summary>
-	/// Groups members by their relation, the project that declares them, and the source file that their identity needs.
-	/// </summary>
-	/// <param name="loaded">The solution that contains the members.</param>
-	/// <param name="related">The members, in the order to return them in. Repeated ones are left out.</param>
-	/// <param name="cancellationToken">The token that cancels finding the projects.</param>
-	/// <returns>The groups, in the order of the first member of each.</returns>
-	private static IReadOnlyList<RelatedMembers> Group(
-		LoadedSolution loaded,
-		List<(string Relation, ISymbol Member)> related,
-		CancellationToken cancellationToken)
-	{
-		if (related.Count == 0)
-		{
-			return [];
-		}
-
-		List<RelatedMembers> groups = [];
-		Dictionary<(string Relation, ProjectIdentity? Project, string? SourceFile), List<string>> idsByGroup = [];
-		HashSet<(List<string> Group, string DocumentationId)> added = [];
-		foreach ((string relation, ISymbol member) in related)
-		{
-			ProjectIdentity? project = loaded.Solution.GetProject(member.ContainingAssembly, cancellationToken) is Project declaring
-				? loaded.GetIdentity(declaring)
-				: null;
-			string? sourceFile = GetFileLocalSource(loaded, member);
-			if (!idsByGroup.TryGetValue((relation, project, sourceFile), out List<string>? ids))
-			{
-				ids = [];
-				idsByGroup.Add((relation, project, sourceFile), ids);
-				groups.Add(new RelatedMembers(relation, project, sourceFile, ids));
-			}
-
-			string documentationId = member.OriginalDefinition.GetDocumentationCommentId()!;
-			if (added.Add((ids, documentationId)))
-			{
-				ids.Add(documentationId);
-			}
-		}
-
-		return groups;
-	}
-
-	/// <summary>
-	/// Determines whether a symbol is declared in the source of the solution.
-	/// </summary>
-	/// <param name="symbol">The symbol.</param>
-	/// <returns>
-	/// <see langword="true"/> if at least one of its locations is in source; otherwise, <see langword="false"/>.
-	/// </returns>
-	private static bool IsInSource(ISymbol symbol)
-	{
-		foreach (Location location in symbol.Locations)
-		{
-			if (location.IsInSource)
-			{
-				return true;
-			}
-		}
-
-		return false;
-	}
-
-	/// <summary>
 	/// Determines whether a reference to one symbol counts as a reference to another.
 	/// </summary>
 	/// <param name="definition">The symbol that Roslyn found references to.</param>
@@ -632,11 +426,19 @@ public static partial class SolutionQueries
 			&& ((method.MethodKind == MethodKind.Constructor && IsRequested(method.ContainingType))
 				|| IsRequested(method.AssociatedSymbol)
 				|| IsRequested(method.PartialDefinitionPart)
-				|| SymbolEqualityComparer.Default.Equals((requested as IMethodSymbol)?.AssociatedExtensionImplementation, method)));
+				|| IsStaticForm(method)));
 
 		bool IsRequested(ISymbol? symbol)
 		{
 			return SymbolEqualityComparer.Default.Equals(symbol, requested);
+		}
+
+		// For a member of a generic extension block, the compiler gives the static form the type parameters of the block as its
+		// type arguments.
+		bool IsStaticForm(IMethodSymbol method)
+		{
+			return requested is IMethodSymbol { AssociatedExtensionImplementation: IMethodSymbol staticForm }
+				&& SymbolEqualityComparer.Default.Equals(staticForm.OriginalDefinition, method);
 		}
 	}
 

@@ -40,3 +40,16 @@ public class IntGlyph : Rune<int>.IGlyph
 public class NestedGlyph<T> : Rune<Rune<T>>.IGlyph
 {
 }
+
+public interface IPower
+{
+}
+
+public interface IAura : IPower
+{
+}
+
+// Nothing names the first interface itself, except for the interface that extends it.
+public class Halo : IAura
+{
+}

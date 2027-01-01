@@ -123,7 +123,7 @@ public static partial class SolutionQueries
 				total++;
 				bool isExact = type.Name.Equals(name, StringComparison.OrdinalIgnoreCase);
 				totalExact += isExact ? 1 : 0;
-				if (isFull && !isExact && first[last].IsExact)
+				if (isFull && !isExact && first[last].ComesFirst)
 				{
 					continue;
 				}
@@ -155,53 +155,6 @@ public static partial class SolutionQueries
 		}
 
 		return new TypeSearchResult(total, totalExact, types, loaded.Problems.Count);
-	}
-
-	/// <summary>
-	/// Finds the classes and structs that implement an interface, or the classes that derive from a class.
-	/// </summary>
-	/// <remarks>
-	/// <para>
-	/// The search covers only the compilation that the identity names and the projects that reference it. Another target
-	/// framework of the same project has its own interface or class, with an identity and implementations of its own.
-	/// </para>
-	/// <para>
-	/// A generic type stands for all of its constructed forms. The classes that derive from <c>Base&lt;int&gt;</c> and those
-	/// that derive from <c>Base&lt;string&gt;</c> are all found by the identity of <c>Base&lt;T&gt;</c>.
-	/// </para>
-	/// </remarks>
-	/// <param name="loaded">The solution to search.</param>
-	/// <param name="typeId">The identity of the interface or the class.</param>
-	/// <param name="cancellationToken">The token that cancels the search.</param>
-	/// <returns>
-	/// The interface or the class, and the types that implement it or derive from it, with how each of them does. There are
-	/// none for a sealed class.
-	/// </returns>
-	/// <exception cref="AnalysisException">
-	/// Thrown when <paramref name="typeId"/> doesn't identify exactly one type, or identifies a type that is neither an
-	/// interface nor a class.
-	/// </exception>
-	public static async Task<ImplementationsResult> FindImplementationsAsync(
-		LoadedSolution loaded,
-		SymbolIdentity typeId,
-		CancellationToken cancellationToken)
-	{
-		(Project project, INamedTypeSymbol type) = await ResolveTypeAsync(loaded, typeId, cancellationToken).ConfigureAwait(false);
-		if (type.TypeKind is not (TypeKind.Class or TypeKind.Interface))
-		{
-			throw new AnalysisException(
-				$"'{type.ToDisplayString(s_typeFormat)}' is neither an interface nor a class, so no other type can implement it or "
-					+ $"derive from it. Its kind is {type.TypeKind}.");
-		}
-
-		TypeSummary requested = Summarize(loaded, loaded.GetIdentity(project), type, type.ToDisplayString(s_typeFormat));
-		List<ImplementationSummary> summaries = type.TypeKind == TypeKind.Class
-			? await FindDerivedClassesAsync(loaded, project, type, cancellationToken).ConfigureAwait(false)
-			: await FindImplementingTypesAsync(loaded, project, type, cancellationToken).ConfigureAwait(false);
-
-		summaries.Sort(static (x, y) => s_typeOrder.Compare(x.Type, y.Type));
-
-		return new ImplementationsResult(requested, summaries, loaded.Problems.Count);
 	}
 
 	/// <summary>
@@ -368,7 +321,9 @@ public static partial class SolutionQueries
 			outermost = outermost.ContainingType;
 		}
 
-		if (outermost.IsFileLocal)
+		// The symbols that Roslyn gives a project for the types of another one don't say that they are file-local, but their names
+		// in metadata still start with the file. No other type that source can declare has such a name.
+		if (outermost.IsFileLocal || outermost.MetadataName is ['<', ..])
 		{
 			foreach (Location location in outermost.Locations)
 			{
@@ -677,19 +632,20 @@ public static partial class SolutionQueries
 	}
 
 	/// <summary>
-	/// Represents a type whose name matches a search, with what decides its place in the results.
+	/// Represents a type that matches a search, with what decides its place in the results.
 	/// </summary>
 	private readonly struct FoundType : IComparable<FoundType>
 	{
 		private readonly string? _sourceFile;
 
 		/// <summary>
-		/// Gets a value that indicates whether the search text is the type's whole name.
+		/// Gets a value that indicates whether the type is a better match than those that this is <see langword="false"/> for.
 		/// </summary>
 		/// <value>
-		/// <see langword="true"/> if it is, whatever the case of the letters; otherwise, <see langword="false"/>.
+		/// <see langword="true"/> if the type comes before all of those, whatever its name is; otherwise,
+		/// <see langword="false"/>.
 		/// </value>
-		public bool IsExact { get; }
+		public bool ComesFirst { get; }
 
 		/// <summary>
 		/// Gets the type's name in the format of results.
@@ -715,12 +671,12 @@ public static partial class SolutionQueries
 		/// <param name="project">The project that declares the type.</param>
 		/// <param name="type">The type.</param>
 		/// <param name="name">The type's name in the format of results.</param>
-		/// <param name="isExact">Whether the search text is the type's whole name.</param>
+		/// <param name="comesFirst">Whether the type is a better match than those that this is false for.</param>
 		/// <param name="sourceFile">The source file that the type's identity needs, if any.</param>
-		public FoundType(ProjectKey project, INamedTypeSymbol type, string name, bool isExact, string? sourceFile)
+		public FoundType(ProjectKey project, INamedTypeSymbol type, string name, bool comesFirst, string? sourceFile)
 		{
 			_sourceFile = sourceFile;
-			this.IsExact = isExact;
+			this.ComesFirst = comesFirst;
 			this.Name = name;
 			this.Project = project;
 			this.Type = type;
@@ -733,7 +689,7 @@ public static partial class SolutionQueries
 		/// <returns>A negative number if this type comes first, a positive number if it comes last, or zero.</returns>
 		public int CompareTo(FoundType other)
 		{
-			int result = other.IsExact.CompareTo(this.IsExact);
+			int result = other.ComesFirst.CompareTo(this.ComesFirst);
 			if (result == 0)
 			{
 				result = string.CompareOrdinal(this.Name, other.Name);

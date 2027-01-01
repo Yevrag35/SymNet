@@ -59,21 +59,21 @@ public sealed class McpServerTests : IClassFixture<McpServerTests.ConnectedClien
 			"""
 			{"type":{"id":{"project":{"path":"Rendering/Rendering.csproj","targetFramework":"net11.0"},
 			"documentationId":"T:Rendering.Brush"},"name":"Rendering.Brush","kind":"Class","accessibility":"Public",
-			"locations":[{"file":"Rendering/Brushes.cs","line":3}]},"implementations":[
+			"locations":[{"file":"Rendering/Brushes.cs","line":3}]},"totalImplementations":2,"totalDirect":1,"implementations":[
+			{"type":{"id":{"project":{"path":"Rendering/Rendering.csproj","targetFramework":"net11.0"},
+			"documentationId":"T:Rendering.Pencil"},"name":"Rendering.Pencil","kind":"Class","accessibility":"Public",
+			"locations":[{"file":"Rendering/Brushes.cs","line":7}]},"isDirect":true,"inheritedFrom":[]},
 			{"type":{"id":{"project":{"path":"Rendering/Rendering.csproj","targetFramework":"net11.0"},
 			"documentationId":"T:Rendering.Crayon"},"name":"Rendering.Crayon","kind":"Class","accessibility":"Public",
 			"locations":[{"file":"Rendering/Brushes.cs","line":11}]},"isDirect":false,"inheritedFrom":[
 			{"id":{"project":{"path":"Rendering/Rendering.csproj","targetFramework":"net11.0"},
 			"documentationId":"T:Rendering.Pencil"},"name":"Rendering.Pencil","kind":"Class","accessibility":"Public",
-			"locations":[{"file":"Rendering/Brushes.cs","line":7}]}]},
-			{"type":{"id":{"project":{"path":"Rendering/Rendering.csproj","targetFramework":"net11.0"},
-			"documentationId":"T:Rendering.Pencil"},"name":"Rendering.Pencil","kind":"Class","accessibility":"Public",
-			"locations":[{"file":"Rendering/Brushes.cs","line":7}]},"isDirect":true,"inheritedFrom":[]}],"loadProblemCount":0}
+			"locations":[{"file":"Rendering/Brushes.cs","line":7}]}]}],"loadProblemCount":0}
 			""".ReplaceLineEndings(""),
 			derived.RootElement.GetRawText());
 
 		// The class that an indirect one comes through is where to continue, and other tools accept it too.
-		JsonElement parentId = derived.RootElement.GetProperty("implementations")[0].GetProperty("inheritedFrom")[0].GetProperty("id");
+		JsonElement parentId = derived.RootElement.GetProperty("implementations")[1].GetProperty("inheritedFrom")[0].GetProperty("id");
 		using JsonDocument children = await this.CallAsync("find_implementations", new() { ["typeId"] = parentId });
 		using JsonDocument members = await this.CallAsync("get_type_members", new() { ["typeId"] = parentId });
 		using JsonDocument references = await this.CallAsync("find_references", new() { ["symbolId"] = parentId });
@@ -82,6 +82,28 @@ public sealed class McpServerTests : IClassFixture<McpServerTests.ConnectedClien
 		Assert.True(child.GetProperty("isDirect").GetBoolean());
 		Assert.Equal(parentId.GetRawText(), members.RootElement.GetProperty("type").GetProperty("id").GetRawText());
 		Assert.Equal(1, references.RootElement.GetProperty("totalReferences").GetInt32());
+	}
+
+	[Fact]
+	public async Task Client_can_limit_implementations_without_losing_count_of_them()
+	{
+		SymbolIdentity id = new(new ProjectIdentity("Rendering/Rendering.csproj", "net11.0"), "T:Rendering.Brush");
+
+		using JsonDocument first = await this.CallAsync("find_implementations", new() { ["typeId"] = id, ["maxResults"] = 1 });
+		using JsonDocument direct = await this.CallAsync("find_implementations", new() { ["typeId"] = id, ["directOnly"] = true });
+		CallToolResult failed = await _client.CallToolAsync(
+			"find_implementations",
+			new Dictionary<string, object?> { ["typeId"] = id, ["maxResults"] = 0 },
+			cancellationToken: TestContext.Current.CancellationToken);
+
+		// The direct class comes first, so both ways leave out the other one.
+		Assert.Equal(first.RootElement.GetRawText(), direct.RootElement.GetRawText());
+		JsonElement only = Assert.Single(direct.RootElement.GetProperty("implementations").EnumerateArray());
+		Assert.Equal("Rendering.Pencil", only.GetProperty("type").GetProperty("name").GetString());
+		Assert.Equal(2, direct.RootElement.GetProperty("totalImplementations").GetInt32());
+		Assert.Equal(1, direct.RootElement.GetProperty("totalDirect").GetInt32());
+		Assert.True(failed.IsError);
+		Assert.Contains("must be at least one", Assert.IsType<TextContentBlock>(Assert.Single(failed.Content)).Text);
 	}
 
 	[Fact]
@@ -100,7 +122,13 @@ public sealed class McpServerTests : IClassFixture<McpServerTests.ConnectedClien
 			cancellationToken: TestContext.Current.CancellationToken);
 
 		Assert.Equal(["typeId"], tool.JsonSchema.GetProperty("required").EnumerateArray().Select(static name => name.GetString()));
-		Assert.Equal(["typeId"], tool.JsonSchema.GetProperty("properties").EnumerateObject().Select(static property => property.Name));
+		JsonElement properties = tool.JsonSchema.GetProperty("properties");
+		Assert.Equal(
+			["typeId", "directOnly", "maxResults"],
+			properties.EnumerateObject().Select(static property => property.Name));
+		Assert.False(properties.GetProperty("directOnly").GetProperty("default").GetBoolean());
+		Assert.Equal(50, properties.GetProperty("maxResults").GetProperty("default").GetInt32());
+		Assert.Contains("whatever directOnly and maxResults", tool.Description);
 		Assert.Contains("an interface or a class", typeId.GetProperty("description").GetString());
 		Assert.Contains("derive from a class", tool.Description);
 		Assert.Contains("derived classes", _client.ServerInstructions);

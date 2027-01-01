@@ -347,10 +347,10 @@ public sealed class SolutionQueriesTests
 			net10.Implementations.Select(static implementation => (implementation.Type.Name, implementation.Type.Id.Project)));
 		Assert.Equal(
 			[
-				("Rendering.LabeledCircle", s_rendering),
 				("Shapes.Circle", s_shapesNet11),
 				("Shapes.Hexagon", s_shapesNet11),
 				("Shapes.Square", s_shapesNet11),
+				("Rendering.LabeledCircle", s_rendering),
 			],
 			net11.Implementations.Select(static implementation => (implementation.Type.Name, implementation.Type.Id.Project)));
 		Assert.Equal(
@@ -412,7 +412,12 @@ public sealed class SolutionQueriesTests
 
 	private Task<ImplementationsResult> FindImplementationsAsync(SymbolIdentity id)
 	{
-		return SolutionQueries.FindImplementationsAsync(_loaded, id, TestContext.Current.CancellationToken);
+		return SolutionQueries.FindImplementationsAsync(
+			_loaded,
+			id,
+			directOnly: false,
+			maxResults: int.MaxValue,
+			TestContext.Current.CancellationToken);
 	}
 
 	private Task<TypeSearchResult> FindTypesAsync(string name, bool exactOnly = false, int maxResults = 50)

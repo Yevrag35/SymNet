@@ -31,20 +31,22 @@ public sealed class ImplementationInheritanceTests
 		ImplementationsResult result = await SolutionQueries.FindImplementationsAsync(
 			loaded,
 			new SymbolIdentity(s_contracts, "T:Contracts.IEntity"),
+			directOnly: false,
+			maxResults: int.MaxValue,
 			CancellationToken);
 
 		Assert.Equal(
 			[
+				"Models.Customer: direct",
+				"Models.Repository<T>: direct",
+				"Models.Reseller: direct, inherited from Class Models.Customer",
 				"Models.Archive: inherited from Interface Contracts.IRepository<T>, Interface Contracts.IRepository<T>",
 				"Models.CreditNote: inherited from Class Models.Invoice, Interface Contracts.ITrackedEntity",
-				"Models.Customer: direct",
 				"Models.CustomerRepository: inherited from Class Models.Repository<T>",
 				"Models.GoldCustomer: inherited from Class Models.PremiumCustomer",
 				"Models.Invoice: inherited from Interface Contracts.IAuditedEntity",
 				"Models.Payment: inherited from Interface Contracts.ITrackedEntity",
 				"Models.PremiumCustomer: inherited from Class Models.Customer",
-				"Models.Repository<T>: direct",
-				"Models.Reseller: direct, inherited from Class Models.Customer",
 				"Models.Warehouse: inherited from Interface Contracts.IRepository<T>",
 			],
 			result.Implementations.Select(static implementation => Describe(implementation)));
@@ -100,6 +102,8 @@ public sealed class ImplementationInheritanceTests
 			ImplementationsResult result = await SolutionQueries.FindImplementationsAsync(
 				loaded,
 				new SymbolIdentity(new ProjectIdentity("Models/Models.csproj", "net11.0"), "T:Models.IEntity"),
+				directOnly: false,
+				maxResults: int.MaxValue,
 				CancellationToken);
 			ImplementationSummary invoice = Assert.Single(
 				result.Implementations,

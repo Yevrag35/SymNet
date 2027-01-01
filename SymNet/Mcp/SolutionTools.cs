@@ -57,28 +57,37 @@ public sealed class SolutionTools
 	/// Finds the types that implement an interface or derive from a class.
 	/// </summary>
 	/// <param name="typeId">The identity of the interface or the class.</param>
+	/// <param name="directOnly">
+	/// <see langword="true"/> to return only the types whose own declaration names the interface or the class; otherwise,
+	/// <see langword="false"/>.
+	/// </param>
+	/// <param name="maxResults">The highest number of types to return.</param>
 	/// <param name="cancellationToken">The token that cancels the call.</param>
 	/// <returns>
 	/// The interface or the class, and the types that implement it or derive from it, with how each of them does.
 	/// </returns>
 	/// <exception cref="McpException">
-	/// Thrown when the solution can't be loaded, or the identity isn't that of an interface or a class in it.
+	/// Thrown when the solution can't be loaded, the identity isn't that of an interface or a class in it, or an argument isn't
+	/// valid.
 	/// </exception>
 	[McpServerTool(Name = "find_implementations", ReadOnly = true, OpenWorld = false)]
 	[Description("""
 		Finds the classes and structs that implement an interface, or the classes that derive from a class, at any depth.
 		The solution has to declare the interface or class. For each result, isDirect says whether its own declaration
 		names the requested type, and inheritedFrom lists the base class and interfaces in that declaration that also
-		bring it in. A derived class that isn't direct has only its immediate base class there, which has a result of its
-		own. The search covers one target framework of the requested type's project and the projects that reference it.
+		bring it in. A derived class that isn't direct has only its immediate base class there. Direct results come first.
+		totalImplementations and totalDirect always count everything in the solution, whatever directOnly and maxResults
+		are. The search covers one target framework of the requested type's project and the projects that reference it.
 		For another target framework, call this again with that framework's id.
 		""")]
 	public Task<ImplementationsResult> FindImplementationsAsync(
 		[Description("The id object of an interface or a class, copied unchanged from a find_types or find_implementations result.")] SymbolIdentity typeId,
-		CancellationToken cancellationToken)
+		CancellationToken cancellationToken,
+		[Description("Whether to return only the types whose own declaration names the requested type. This leaves out types that get it from a base class or through another interface, which totalImplementations still counts.")] bool directOnly = false,
+		[Description("The highest number of types to return. Compare totalImplementations, or totalDirect if directOnly is true, to see whether any were left out.")] int maxResults = 50)
 	{
 		return this.QueryAsync(
-			loaded => SolutionQueries.FindImplementationsAsync(loaded, typeId, cancellationToken),
+			loaded => SolutionQueries.FindImplementationsAsync(loaded, typeId, directOnly, maxResults, cancellationToken),
 			cancellationToken);
 	}
 

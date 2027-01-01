@@ -74,9 +74,9 @@ public sealed class InterfaceImplementationTests
 		Assert.Equal(["Plugins.Amulet (net10.0): direct"], ImplementationText.Describe(net10));
 		Assert.Equal(
 			[
-				"Models.Medallion (net11.0): through Plugins.Amulet (net11.0)",
 				"Models.Talisman (net11.0): direct",
 				"Plugins.Amulet (net11.0): direct",
+				"Models.Medallion (net11.0): through Plugins.Amulet (net11.0)",
 			],
 			ImplementationText.Describe(net11));
 	}
@@ -90,11 +90,11 @@ public sealed class InterfaceImplementationTests
 		Assert.Equal(
 			[
 				"Contracts.IAbility.None (net10.0): direct",
+				"Plugins.Scroll (net10.0): direct",
 				"Models.Fireball (net11.0): through Contracts.ISpell (net10.0)",
 				"Models.Inferno (net11.0): through Models.Fireball (net11.0)",
 				"Models.Poison (net11.0): through Contracts.IEffect<T> (net10.0)",
 				"Models.Summoning (net11.0): through Models.IRitual (net11.0)",
-				"Plugins.Scroll (net10.0): direct",
 				"Plugins.Scroll (net11.0): through Contracts.ISpell (net10.0)",
 			],
 			ImplementationText.Describe(result));
@@ -143,6 +143,8 @@ public sealed class InterfaceImplementationTests
 			return SolutionQueries.FindImplementationsAsync(
 				_loaded,
 				new SymbolIdentity(s_contracts, "T:Contracts.ISecret", file),
+				directOnly: false,
+				maxResults: int.MaxValue,
 				CancellationToken);
 		}
 	}
@@ -166,7 +168,12 @@ public sealed class InterfaceImplementationTests
 				// Whatever brings the interface in has to implement or extend it itself.
 				foreach (TypeSummary source in implementation.InheritedFrom)
 				{
-					ImplementationsResult through = await SolutionQueries.FindImplementationsAsync(_loaded, source.Id, CancellationToken);
+					ImplementationsResult through = await SolutionQueries.FindImplementationsAsync(
+						_loaded,
+						source.Id,
+						directOnly: false,
+						maxResults: int.MaxValue,
+						CancellationToken);
 					Assert.True(Assert.Single(through.Implementations, other => other.Type.Id == implementation.Type.Id).IsDirect);
 				}
 			}
@@ -184,8 +191,8 @@ public sealed class InterfaceImplementationTests
 		// A generator writes all of Refund, and the part of Quote with its base class.
 		Assert.Equal(
 			[
-				"Models.Invoice",
 				"Models.Order",
+				"Models.Invoice",
 				"Models.PartialRefund",
 				"Models.Quote",
 				"Models.Refund",
@@ -200,6 +207,11 @@ public sealed class InterfaceImplementationTests
 
 	private static Task<ImplementationsResult> FindAsync(LoadedSolution loaded, ProjectIdentity project, string documentationId)
 	{
-		return SolutionQueries.FindImplementationsAsync(loaded, new SymbolIdentity(project, documentationId), CancellationToken);
+		return SolutionQueries.FindImplementationsAsync(
+			loaded,
+			new SymbolIdentity(project, documentationId),
+			directOnly: false,
+			maxResults: int.MaxValue,
+			CancellationToken);
 	}
 }

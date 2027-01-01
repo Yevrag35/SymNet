@@ -178,8 +178,8 @@ public sealed class LoadedSolutionTests
 			FixtureSolutions.Warning,
 			TestContext.Current.CancellationToken);
 
-		// Roslyn only trips over a missing analyzer where it looks for derived types. That happens for the related members of
-		// the first search.
+		// Roslyn only trips over a missing analyzer where it looks for derived types. Its search for the references to a member
+		// does that.
 		ProjectIdentity project = new("LostAnalyzer/LostAnalyzer.csproj", "net11.0");
 		ReferencesResult references = await SolutionQueries.FindReferencesAsync(
 			loaded,
@@ -190,10 +190,14 @@ public sealed class LoadedSolutionTests
 		ImplementationsResult implementations = await SolutionQueries.FindImplementationsAsync(
 			loaded,
 			new SymbolIdentity(project, "T:LostAnalyzer.IPart"),
+			directOnly: false,
+			maxResults: int.MaxValue,
 			TestContext.Current.CancellationToken);
 		ImplementationsResult derived = await SolutionQueries.FindImplementationsAsync(
 			loaded,
 			new SymbolIdentity(project, "T:LostAnalyzer.Widget"),
+			directOnly: false,
+			maxResults: int.MaxValue,
 			TestContext.Current.CancellationToken);
 
 		Assert.Equal(1, references.TotalReferences);

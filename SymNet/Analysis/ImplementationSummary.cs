@@ -29,7 +29,8 @@ namespace SymNet.Analysis;
 /// <param name="InheritedFrom">
 /// The base class and the interfaces in the type's own declaration that bring the requested type with them, or an empty
 /// list if there are none. Only the nearest types are included, and only those that the solution declares. A base class is
-/// an implementation too, with an entry of its own that says where it gets the requested type.
+/// an implementation too. Unless the search left it out, it has an entry of its own that says where it gets the requested
+/// type.
 /// </param>
 public sealed record ImplementationSummary(
 	TypeSummary Type,

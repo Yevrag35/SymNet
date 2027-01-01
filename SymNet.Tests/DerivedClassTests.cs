@@ -40,6 +40,7 @@ public sealed class DerivedClassTests
 			[
 				"Contracts.Chest (net10.0): direct",
 				"Contracts.Combatant (net10.0): direct",
+				"Plugins.Familiar (net10.0): direct",
 				"Contracts.Player (net10.0): through Contracts.Combatant (net10.0)",
 				"Contracts.Warrior (net10.0): through Contracts.Player (net10.0)",
 				"Models.Arena.Boss (net11.0): through Contracts.Combatant (net10.0)",
@@ -55,7 +56,6 @@ public sealed class DerivedClassTests
 				"Models.Rogue (net11.0): through Contracts.Player (net10.0)",
 				"Models.Warrior (net11.0): through Contracts.Combatant (net10.0)",
 				"Plugins.Bard (net11.0): through Contracts.Combatant (net10.0)",
-				"Plugins.Familiar (net10.0): direct",
 				"Plugins.Familiar (net11.0): through Contracts.Combatant (net10.0)",
 				"Plugins.Healer (net10.0): through Contracts.Player (net10.0)",
 				"Plugins.Healer (net11.0): through Contracts.Player (net10.0)",
@@ -85,10 +85,10 @@ public sealed class DerivedClassTests
 		Assert.Equal(
 			[
 				"Contracts.Derived<T> (net10.0): direct",
-				"Contracts.FurtherDerived (net10.0): through Contracts.Derived<T> (net10.0)",
 				"Contracts.Nested<T> (net10.0): direct",
 				"Contracts.Specialized (net10.0): direct",
 				"Models.Tally (net11.0): direct",
+				"Contracts.FurtherDerived (net10.0): through Contracts.Derived<T> (net10.0)",
 			],
 			ImplementationText.Describe(await FindAsync(_loaded, s_contracts, "T:Contracts.Base`1")));
 		Assert.Equal(
@@ -127,8 +127,8 @@ public sealed class DerivedClassTests
 
 		Assert.Equal(
 			[
-				"Contracts.Sword (net10.0): through Contracts.Weapon (net10.0)",
 				"Contracts.Weapon (net10.0): direct",
+				"Contracts.Sword (net10.0): through Contracts.Weapon (net10.0)",
 				"Models.Bow (net11.0): through Contracts.Weapon (net10.0)",
 			],
 			ImplementationText.Describe(records));
@@ -152,6 +152,8 @@ public sealed class DerivedClassTests
 			ImplementationsResult result = await SolutionQueries.FindImplementationsAsync(
 				_loaded,
 				new SymbolIdentity(s_models, "T:Models.Minion", file),
+				directOnly: false,
+				maxResults: int.MaxValue,
 				CancellationToken);
 
 			Assert.Equal([$"Models.Captain (net11.0) in {file}: direct"], ImplementationText.Describe(result));
@@ -215,7 +217,12 @@ public sealed class DerivedClassTests
 				TypeSummary parent = Assert.Single(implementation.InheritedFrom);
 				Assert.Contains(entities.Implementations, other => other.Type.Id == parent.Id);
 
-				ImplementationsResult siblings = await SolutionQueries.FindImplementationsAsync(_loaded, parent.Id, CancellationToken);
+				ImplementationsResult siblings = await SolutionQueries.FindImplementationsAsync(
+					_loaded,
+					parent.Id,
+					directOnly: false,
+					maxResults: int.MaxValue,
+					CancellationToken);
 				Assert.True(Assert.Single(siblings.Implementations, other => other.Type.Id == implementation.Type.Id).IsDirect);
 			}
 		}
@@ -241,13 +248,13 @@ public sealed class DerivedClassTests
 		Assert.Equal(
 			[
 				"Models.Invoice (net11.0): direct",
-				"Models.PartialRefund (net11.0): through Models.Refund (net11.0)",
 				"Models.Quote (net11.0): direct",
 				"Models.Refund (net11.0): direct",
+				"Models.PartialRefund (net11.0): through Models.Refund (net11.0)",
 			],
 			ImplementationText.Describe(first));
 		Assert.Equal(
-			[6, 0, 1, 1],
+			[6, 1, 1, 0],
 			first.Implementations.Select(static each => each.Type.Locations.Count(static location => location.IsSourceGenerated)));
 		Assert.Equivalent(first, second, strict: true);
 		Assert.Equal(ImplementationText.Describe(first), ImplementationText.Describe(second));
@@ -258,6 +265,11 @@ public sealed class DerivedClassTests
 
 	private static Task<ImplementationsResult> FindAsync(LoadedSolution loaded, ProjectIdentity project, string documentationId)
 	{
-		return SolutionQueries.FindImplementationsAsync(loaded, new SymbolIdentity(project, documentationId), CancellationToken);
+		return SolutionQueries.FindImplementationsAsync(
+			loaded,
+			new SymbolIdentity(project, documentationId),
+			directOnly: false,
+			maxResults: int.MaxValue,
+			CancellationToken);
 	}
 }

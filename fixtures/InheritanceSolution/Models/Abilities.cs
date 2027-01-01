@@ -25,6 +25,9 @@ public struct Poison : IntEffect, IEffect<string>
 
 public class BankVault : Vault
 {
+	public override void Tell()
+	{
+	}
 }
 
 // Two target frameworks of the other project declare these, and this project only sees the newer one.
