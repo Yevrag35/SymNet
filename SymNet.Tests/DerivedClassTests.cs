@@ -62,7 +62,7 @@ public sealed class DerivedClassTests
 				"Plugins.Priest (net10.0): through Plugins.Healer (net10.0)",
 				"Plugins.Priest (net11.0): through Plugins.Healer (net11.0)",
 			],
-			Describe(result));
+			ImplementationText.Describe(result));
 		Assert.Equal(new SymbolIdentity(s_contracts, "T:Contracts.Entity"), result.Type.Id);
 		Assert.Equal("Class", result.Type.Kind);
 		Assert.Equal(0, result.LoadProblemCount);
@@ -75,8 +75,8 @@ public sealed class DerivedClassTests
 		ImplementationsResult net11 = await FindAsync(_loaded, s_pluginsNet11, "T:Plugins.Healer");
 
 		// The project of Cleric also depends on the older framework, through another project, but isn't compiled against it.
-		Assert.Equal(["Plugins.Priest (net10.0): direct"], Describe(net10));
-		Assert.Equal(["Models.Cleric (net11.0): direct", "Plugins.Priest (net11.0): direct"], Describe(net11));
+		Assert.Equal(["Plugins.Priest (net10.0): direct"], ImplementationText.Describe(net10));
+		Assert.Equal(["Models.Cleric (net11.0): direct", "Plugins.Priest (net11.0): direct"], ImplementationText.Describe(net11));
 	}
 
 	[Fact]
@@ -90,18 +90,18 @@ public sealed class DerivedClassTests
 				"Contracts.Specialized (net10.0): direct",
 				"Models.Tally (net11.0): direct",
 			],
-			Describe(await FindAsync(_loaded, s_contracts, "T:Contracts.Base`1")));
+			ImplementationText.Describe(await FindAsync(_loaded, s_contracts, "T:Contracts.Base`1")));
 		Assert.Equal(
 			["Contracts.FurtherDerived (net10.0): direct"],
-			Describe(await FindAsync(_loaded, s_contracts, "T:Contracts.Derived`1")));
+			ImplementationText.Describe(await FindAsync(_loaded, s_contracts, "T:Contracts.Derived`1")));
 
 		// This class only shares its name with the generic one.
-		Assert.Equal(["Contracts.Plain (net10.0): direct"], Describe(await FindAsync(_loaded, s_contracts, "T:Contracts.Base")));
+		Assert.Equal(["Contracts.Plain (net10.0): direct"], ImplementationText.Describe(await FindAsync(_loaded, s_contracts, "T:Contracts.Base")));
 
 		// A class inside a generic class has no type parameters of its own, but still has a constructed form for each.
 		Assert.Equal(
 			["Contracts.Base<T>.SparePart (net10.0): direct", "Contracts.IntPart (net10.0): direct"],
-			Describe(await FindAsync(_loaded, s_contracts, "T:Contracts.Base`1.Part")));
+			ImplementationText.Describe(await FindAsync(_loaded, s_contracts, "T:Contracts.Base`1.Part")));
 	}
 
 	[Fact]
@@ -113,7 +113,7 @@ public sealed class DerivedClassTests
 				"Contracts.Relic (net10.0): direct",
 				"Models.Idol (net11.0): through Contracts.Relic (net10.0)",
 			],
-			Describe(await FindAsync(_loaded, s_legacyContracts, "T:Contracts.Entity")));
+			ImplementationText.Describe(await FindAsync(_loaded, s_legacyContracts, "T:Contracts.Entity")));
 
 		// Two namespaces also have a class with this name.
 		Assert.Empty((await FindAsync(_loaded, s_contracts, "T:Contracts.Warrior")).Implementations);
@@ -131,7 +131,7 @@ public sealed class DerivedClassTests
 				"Contracts.Weapon (net10.0): direct",
 				"Models.Bow (net11.0): through Contracts.Weapon (net10.0)",
 			],
-			Describe(records));
+			ImplementationText.Describe(records));
 		Assert.All(records.Implementations, static record => Assert.Equal("Class", record.Type.Kind));
 
 		// Only one of the two files names the base class.
@@ -154,7 +154,7 @@ public sealed class DerivedClassTests
 				new SymbolIdentity(s_models, "T:Models.Minion", file),
 				CancellationToken);
 
-			Assert.Equal([$"Models.Captain (net11.0) in {file}: direct"], Describe(result));
+			Assert.Equal([$"Models.Captain (net11.0) in {file}: direct"], ImplementationText.Describe(result));
 		}
 	}
 
@@ -245,28 +245,15 @@ public sealed class DerivedClassTests
 				"Models.Quote (net11.0): direct",
 				"Models.Refund (net11.0): direct",
 			],
-			Describe(first));
+			ImplementationText.Describe(first));
 		Assert.Equal(
 			[6, 0, 1, 1],
 			first.Implementations.Select(static each => each.Type.Locations.Count(static location => location.IsSourceGenerated)));
 		Assert.Equivalent(first, second, strict: true);
-		Assert.Equal(Describe(first), Describe(second));
+		Assert.Equal(ImplementationText.Describe(first), ImplementationText.Describe(second));
 		Assert.Equal(
 			first.Implementations.SelectMany(static each => each.Type.Locations),
 			second.Implementations.SelectMany(static each => each.Type.Locations));
-	}
-
-	private static string[] Describe(ImplementationsResult result)
-	{
-		return [.. result.Implementations.Select(static implementation => $"{Describe(implementation.Type)}: "
-			+ (implementation.IsDirect
-				? string.Join(", ", implementation.InheritedFrom.Select(Describe).Prepend("direct"))
-				: $"through {string.Join(", ", implementation.InheritedFrom.Select(Describe))}"))];
-	}
-
-	private static string Describe(TypeSummary type)
-	{
-		return $"{type.Name} ({type.Id.Project.TargetFramework}){(type.Id.SourceFile is string file ? $" in {file}" : "")}";
 	}
 
 	private static Task<ImplementationsResult> FindAsync(LoadedSolution loaded, ProjectIdentity project, string documentationId)

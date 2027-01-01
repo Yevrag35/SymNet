@@ -25,11 +25,3 @@ public class Familiar :
 #endif
 {
 }
-
-public interface ICharm
-{
-}
-
-public class Amulet : ICharm, IUnrelated
-{
-}
