@@ -22,6 +22,7 @@ internal struct DocumentationReader
 	private List<ExceptionDocumentation>? _exceptions;
 	private List<DocumentationElement>? _other;
 	private OrderedDictionary<string, string>? _parameters;
+	private List<string>? _problems;
 	private string? _remarks;
 	private string? _returns;
 	private string? _safety;
@@ -40,12 +41,26 @@ internal struct DocumentationReader
 	}
 
 	/// <summary>
+	/// Determines whether the compiler ignores a comment because its XML is malformed.
+	/// </summary>
+	/// <param name="xml">What the compiler created from the comment, which isn't empty.</param>
+	/// <returns><see langword="true"/> if it does; otherwise, <see langword="false"/>.</returns>
+	public static bool IsIgnored(string xml)
+	{
+		// All that the compiler returns for a malformed comment is an XML comment with a message, which can be translated.
+		return !xml.StartsWith("<member", StringComparison.Ordinal);
+	}
+
+	/// <summary>
 	/// Reads the documentation of a symbol.
 	/// </summary>
 	/// <param name="xml">The XML that the compiler created, which is empty if the symbol has no comment.</param>
 	/// <param name="declaringTypeId">
 	/// The documentation ID of the type that declares the symbol, or of the symbol itself if it is a type. References to members
 	/// of this type don't repeat its name.
+	/// </param>
+	/// <param name="problems">
+	/// The list to add a description of each include to that the compiler left in the XML. It is created for the first one.
 	/// </param>
 	/// <param name="sections">
 	/// The content of the comment, or <see langword="null"/> if there is none or the compiler ignores the comment.
@@ -54,7 +69,11 @@ internal struct DocumentationReader
 	/// <see langword="false"/> if the compiler ignores the comment because its XML is malformed; otherwise,
 	/// <see langword="true"/>, even if there is no comment.
 	/// </returns>
-	public static bool TryRead(string? xml, string declaringTypeId, out DocumentationSections? sections)
+	public static bool TryRead(
+		string? xml,
+		string declaringTypeId,
+		ref List<string>? problems,
+		out DocumentationSections? sections)
 	{
 		sections = null;
 		if (string.IsNullOrEmpty(xml))
@@ -62,15 +81,15 @@ internal struct DocumentationReader
 			return true;
 		}
 
-		// All that the compiler returns for a malformed comment is an XML comment with a message, which can be translated.
-		if (!xml.StartsWith("<member", StringComparison.Ordinal))
+		if (IsIgnored(xml))
 		{
 			return false;
 		}
 
 		// Without the whitespace, two elements with only a space between them would become one word.
-		DocumentationReader reader = new(declaringTypeId);
+		DocumentationReader reader = new(declaringTypeId) { _problems = problems };
 		sections = reader.Read(XElement.Parse(xml, LoadOptions.PreserveWhitespace));
+		problems = reader._problems;
 
 		return true;
 	}
@@ -367,6 +386,19 @@ internal struct DocumentationReader
 	}
 
 	/// <summary>
+	/// Adds the problem that the compiler couldn't replace an include by the documentation that it refers to.
+	/// </summary>
+	/// <param name="include">The element, which is only still there in this case.</param>
+	private void AddFailedInclude(XElement include)
+	{
+		_problems ??= [];
+		_problems.Add(include.Attribute("file")?.Value is string file && include.Attribute("path")?.Value is string path
+			? $"The documentation at '{path}' in the file '{file}' couldn't be included. Either the file doesn't exist, can't be read, or "
+				+ "isn't well-formed XML, or nothing in it matches the path."
+			: "An include was ignored because it doesn't have both a file and a path.");
+	}
+
+	/// <summary>
 	/// Adds the text outside every element that was collected so far, if there is any.
 	/// </summary>
 	/// <param name="text">The collected text, which is empty afterwards.</param>
@@ -375,6 +407,22 @@ internal struct DocumentationReader
 		if (Take(ref text) is string content)
 		{
 			this.AddOther(element: null, content);
+		}
+	}
+
+	/// <summary>
+	/// Adds an element inside a text whose content is in another place, because the answer has to say that it is missing there.
+	/// </summary>
+	/// <param name="element">The element, which is an include or an inheritdoc.</param>
+	private void AddMissing(XElement element)
+	{
+		if (element.Name.LocalName == "include")
+		{
+			this.AddFailedInclude(element);
+		}
+		else
+		{
+			this.AddOther(element, content: null);
 		}
 	}
 
@@ -680,8 +728,7 @@ internal struct DocumentationReader
 				break;
 
 			case "include" or "inheritdoc":
-				// The text that belongs here is in another place, so the answer has to say that it is missing.
-				this.AddOther(element, content: null);
+				this.AddMissing(element);
 				this.AppendContent(ref text, ref code, element, place);
 				break;
 
@@ -714,7 +761,7 @@ internal struct DocumentationReader
 	/// </summary>
 	/// <param name="code">The text to append to.</param>
 	/// <param name="element">The element.</param>
-	private readonly void AppendUnformatted(ref SpanStringBuilder code, XElement element)
+	private void AppendUnformatted(ref SpanStringBuilder code, XElement element)
 	{
 		for (XNode? node = element.FirstNode; node is not null; node = node.NextNode)
 		{
@@ -724,7 +771,14 @@ internal struct DocumentationReader
 			}
 			else if (node is XElement child)
 			{
-				if (HasContent(child))
+				bool isMissing = child.Name.LocalName is "include" or "inheritdoc";
+				if (isMissing)
+				{
+					this.AddMissing(child);
+				}
+
+				// An inheritdoc can have a cref, but it isn't a reference that belongs in the text.
+				if (isMissing || HasContent(child))
 				{
 					this.AppendUnformatted(ref code, child);
 				}
@@ -800,6 +854,13 @@ internal struct DocumentationReader
 	private void ReadSection(ref SpanStringBuilder text, ref SpanStringBuilder code, XElement section)
 	{
 		string element = section.Name.LocalName;
+		if (element == "include")
+		{
+			this.AddFailedInclude(section);
+
+			return;
+		}
+
 		if (element == "seealso")
 		{
 			this.AppendInline(ref text, ref code, section, default);

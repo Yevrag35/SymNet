@@ -16,7 +16,7 @@ namespace SymNet.Analysis;
 /// new files aren't found on those.
 /// </para>
 /// <para>
-/// Checks can't overlap. What they found can be read by several threads at once while none is running.
+/// Checks can't overlap. While none is running, several threads at once can read what they found and add included files.
 /// </para>
 /// </remarks>
 internal sealed partial class SnapshotFiles
@@ -31,7 +31,7 @@ internal sealed partial class SnapshotFiles
 	private static readonly EnumerationOptions s_everyEntry = new() { AttributesToSkip = 0, IgnoreInaccessible = false };
 
 	private readonly Dictionary<string, FileChange> _changes = new(PathComparer);
-	private readonly TrackedFile[] _files;
+	private readonly List<TrackedFile> _files;
 	private readonly List<TrackedFolder> _folders = [];
 
 	// The source files and folders that were there when the solution was loaded, whether or not a project includes them.
@@ -40,9 +40,13 @@ internal sealed partial class SnapshotFiles
 	// The folders that a build writes to. Source files in them are only tracked if a project lists them.
 	private readonly HashSet<string> _outputFolders = new(PathComparer);
 
+	// Queries can find included files at the same time. A check doesn't need this, because none runs during a query.
+	private readonly Lock _lock = new();
+
 	// Creating the delegate once keeps it from being allocated by every check.
 	private readonly Action<int> _readMetadata;
 	private readonly List<UnverifiedPath> _unverified = [];
+	private Freshness? _freshness;
 	private int _totalUnverified;
 
 	/// <summary>
@@ -56,16 +60,25 @@ internal sealed partial class SnapshotFiles
 	/// Gets how much each check looks at.
 	/// </summary>
 	/// <value>The number of files, including those that don't exist, and the number of folders.</value>
-	public (int Files, int Folders) Count => (_files.Length, _folders.Count);
+	public (int Files, int Folders) Count => (_files.Count, _folders.Count);
 
 	/// <summary>
-	/// Gets what the checks have found out so far.
+	/// Gets what the checks have found out so far, and what was noticed when an included file was first read.
 	/// </summary>
 	/// <value>
 	/// The reason that the solution can differ from the files, or <see langword="null"/> if no change was detected, which
 	/// doesn't mean that there is none.
 	/// </value>
-	public Freshness? Freshness { get; private set; }
+	public Freshness? Freshness
+	{
+		get
+		{
+			lock (_lock)
+			{
+				return _freshness;
+			}
+		}
+	}
 
 	/// <summary>
 	/// Checks the files and folders for changes.
@@ -81,7 +94,7 @@ internal sealed partial class SnapshotFiles
 	{
 		_unverified.Clear();
 		_totalUnverified = 0;
-		_ = Parallel.For(0, _files.Length + _folders.Count, s_parallel, _readMetadata);
+		_ = Parallel.For(0, _files.Count + _folders.Count, s_parallel, _readMetadata);
 		foreach (TrackedFile file in _files)
 		{
 			if (file.IsReported || file.IsUnchanged)
@@ -122,12 +135,17 @@ internal sealed partial class SnapshotFiles
 	/// <returns>The changes, or <see langword="null"/> if there is nothing to report.</returns>
 	public FileChanges? GetChanges(Func<string, string> getRelativePath)
 	{
-		if (this.Freshness is null)
+		FileChange[] changes;
+		lock (_lock)
 		{
-			return null;
+			if (_freshness is null)
+			{
+				return null;
+			}
+
+			changes = [.. _changes.Values];
 		}
 
-		FileChange[] changes = [.. _changes.Values];
 		Array.Sort(changes, static (x, y) =>
 		{
 			int result = x.IsPossible.CompareTo(y.IsPossible);
@@ -152,6 +170,33 @@ internal sealed partial class SnapshotFiles
 		}
 
 		return new FileChanges(changes.Length, listed, _totalUnverified, unverified);
+	}
+
+	/// <summary>
+	/// Starts to track a file that documentation includes, once it has been read or is known to be missing.
+	/// </summary>
+	/// <remarks>
+	/// <para>
+	/// Roslyn only needs such a file when something asks for the documentation. If the file was written after loading started,
+	/// its content isn't what it was then, so this reports the change right away.
+	/// </para>
+	/// <para>
+	/// This is safe to call from several threads at once, but not while a check is running.
+	/// </para>
+	/// </remarks>
+	/// <param name="file">The file, with its state at the time that it was read.</param>
+	public void TrackIncluded(TrackedFile file)
+	{
+		lock (_lock)
+		{
+			_files.Add(file);
+			if (this.IsWrittenSinceLoadStarted(file.LastWriteTime))
+			{
+				file.IsReported = true;
+				this.Report(file.Path, FileChangeKind.Modified, isPossible: false);
+				this.UpdateFreshness();
+			}
+		}
 	}
 
 	/// <summary>
@@ -242,9 +287,9 @@ internal sealed partial class SnapshotFiles
 	/// <param name="index">The index of the file, or that of the folder after all the files.</param>
 	private void ReadMetadata(int index)
 	{
-		if (index >= _files.Length)
+		if (index >= _files.Count)
 		{
-			_folders[index - _files.Length].UpdateIsUnchanged();
+			_folders[index - _files.Count].UpdateIsUnchanged();
 		}
 		else if (!_files[index].IsReported)
 		{
@@ -291,7 +336,7 @@ internal sealed partial class SnapshotFiles
 			isStale |= !change.IsPossible;
 		}
 
-		this.Freshness = isStale ? Analysis.Freshness.Stale
+		_freshness = isStale ? Analysis.Freshness.Stale
 			: _changes.Count > 0 ? Analysis.Freshness.PossiblyStale
 			: _totalUnverified > 0 ? Analysis.Freshness.Unverified
 			: null;

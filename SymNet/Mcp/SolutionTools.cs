@@ -206,6 +206,10 @@ public sealed class SolutionTools
 	/// Gets what the source says about a type or a member in its documentation comment.
 	/// </summary>
 	/// <param name="symbolId">The identity of the type or the member.</param>
+	/// <param name="includeXml">
+	/// <see langword="true"/> to also return the XML of the comment, or its source text if the compiler ignores it; otherwise,
+	/// <see langword="false"/>.
+	/// </param>
 	/// <param name="cancellationToken">The token that cancels the call.</param>
 	/// <returns>The documentation, which is also a result if there is none.</returns>
 	/// <exception cref="McpException">
@@ -217,18 +221,20 @@ public sealed class SolutionTools
 		exceptions, safety, and so on. Only what the author wrote is there, so an answer without documentation means that
 		there is no comment, or an empty one, unless problems says that the compiler ignores it. For a member of an extension
 		block, extensionBlock has the comment of the block, which describes the receiver. other has custom elements and text
-		outside every element.
-		Documentation from another place isn't included. An inheritdoc in other means that the comment inherits. If it has a
-		cref, that is the documentationId to ask about next. Otherwise, relatedMembers from find_references lists what the
-		member overrides or implements. An include in other names a file with more documentation.
+		outside every element. Documentation that the comment includes from an XML file is part of the answer, and problems
+		says if it couldn't be included.
+		Inherited documentation isn't part of it. An inheritdoc in other means that the comment inherits. If it has a cref, that
+		is the documentationId to ask about next. Otherwise, relatedMembers from find_references lists what the member
+		overrides or implements.
 		Documentation says what the author intended, and the code can differ from it.
 		""")]
 	public Task<DocumentationResult> GetDocumentationAsync(
 		[Description("The id object of a type or a member, copied unchanged from another result. For a member from get_type_members, replace the documentationId in the id object of its type with that of the member.")] SymbolIdentity symbolId,
-		CancellationToken cancellationToken)
+		CancellationToken cancellationToken,
+		[Description("Whether to also return the comment as XML, for when the plain text isn't enough, such as to see its markup. If the compiler ignores the comment because its XML is malformed, this returns the source text of every part of it instead, which shows what to fix.")] bool includeXml = false)
 	{
 		return this.QueryAsync(
-			loaded => SolutionQueries.GetDocumentationAsync(loaded, symbolId, cancellationToken),
+			loaded => SolutionQueries.GetDocumentationAsync(loaded, symbolId, includeXml, cancellationToken),
 			cancellationToken);
 	}
 

@@ -385,16 +385,8 @@ public static partial class SolutionQueries
 	/// </returns>
 	private static SourceLocation[] GetLocations(LoadedSolution loaded, ISymbol symbol)
 	{
-		// Roslyn gives each part of a partial member a symbol of its own, and lists only the declaring one as a member. The
-		// parts of a partial type share one symbol.
-		ISymbol? implementation = symbol switch
-		{
-			IMethodSymbol method => method.PartialImplementationPart,
-			IPropertySymbol property => property.PartialImplementationPart,
-			IEventSymbol @event => @event.PartialImplementationPart,
-			_ => null,
-		};
-
+		// The parts of a partial type share one symbol, unlike those of a partial member.
+		ISymbol? implementation = GetPartialImplementation(symbol);
 		ImmutableArray<Location> declared = symbol.Locations;
 		ImmutableArray<Location> implemented = implementation?.Locations ?? [];
 		SourceLocation[] locations = new SourceLocation[declared.Length + implemented.Length];
@@ -421,6 +413,27 @@ public static partial class SolutionQueries
 		return implementation is null && locations is [_, .., { IsSourceGenerated: true }]
 			? [.. locations.OrderBy(GetGeneratedFile, StringComparer.Ordinal)]
 			: locations;
+	}
+
+	/// <summary>
+	/// Gets the part of a partial member that implements it.
+	/// </summary>
+	/// <remarks>
+	/// Roslyn gives each part of a partial member a symbol of its own, and lists only the declaring one as a member of the type.
+	/// </remarks>
+	/// <param name="symbol">The symbol.</param>
+	/// <returns>
+	/// The implementing part, or <see langword="null"/> if the symbol is that part itself or isn't a partial member with one.
+	/// </returns>
+	private static ISymbol? GetPartialImplementation(ISymbol symbol)
+	{
+		return symbol switch
+		{
+			IMethodSymbol method => method.PartialImplementationPart,
+			IPropertySymbol property => property.PartialImplementationPart,
+			IEventSymbol @event => @event.PartialImplementationPart,
+			_ => null,
+		};
 	}
 
 	/// <summary>

@@ -198,6 +198,19 @@ internal sealed partial class SnapshotFiles
 	}
 
 	/// <summary>
+	/// Determines whether a file was written after loading the solution started.
+	/// </summary>
+	/// <param name="lastWriteTime">The time of the last write in UTC, if it is known.</param>
+	/// <returns>
+	/// <see langword="true"/> if it was; otherwise, <see langword="false"/>, which includes a time in the future, because that
+	/// says nothing about when the file was written.
+	/// </returns>
+	private bool IsWrittenSinceLoadStarted(DateTime? lastWriteTime)
+	{
+		return lastWriteTime >= _loadStartedAt && lastWriteTime <= DateTime.UtcNow;
+	}
+
+	/// <summary>
 	/// Starts to track a file that MSBuild reads, and the files that it imports.
 	/// </summary>
 	/// <param name="path">The full path of the file.</param>
@@ -339,11 +352,7 @@ internal sealed partial class SnapshotFiles
 		}
 
 		file = new TrackedFile(path) { IsKnownInput = isKnownInput };
-
-		// A time in the future says nothing about when the file was written.
-		if (file.Capture(includeContent) is DateTime lastWriteTime
-			&& lastWriteTime >= _loadStartedAt
-			&& lastWriteTime <= DateTime.UtcNow)
+		if (this.IsWrittenSinceLoadStarted(file.Capture(includeContent)))
 		{
 			this.Report(path, FileChangeKind.Modified, isPossible: true);
 		}

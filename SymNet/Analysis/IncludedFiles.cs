@@ -1,0 +1,131 @@
+using System.Collections.Concurrent;
+using System.Xml;
+using System.Xml.Linq;
+using Microsoft.CodeAnalysis;
+
+namespace SymNet.Analysis;
+
+/// <summary>
+/// Represents the XML files that the documentation comments of a loaded solution include.
+/// </summary>
+/// <remarks>
+/// <para>
+/// The compiler opens an included file again for each comment that needs it, and only when something asks for that comment. An
+/// instance reads each file once and keeps what it found, so every project and every query gets the same version. That a file
+/// doesn't exist or can't be used is kept too. Otherwise, one member could have documentation that another one is missing.
+/// </para>
+/// <para>
+/// Reading is safe from several threads at once. Those that need the same file wait for the first one to read it.
+/// </para>
+/// </remarks>
+internal sealed class IncludedFiles
+{
+	// Like the compiler, except for the comments. It puts one in place of an include that it can't expand, and nothing else
+	// would tell that from a comment in the file.
+	private static readonly XmlReaderSettings s_settings = new() { DtdProcessing = DtdProcessing.Prohibit, IgnoreComments = true };
+
+	private readonly ConcurrentDictionary<string, Lazy<byte[]?>> _contents = new(SnapshotFiles.PathComparer);
+	private SnapshotFiles? _snapshotFiles;
+
+	/// <summary>
+	/// Makes the compiler get the included files of every project from this instance.
+	/// </summary>
+	/// <remarks>
+	/// Call this before anything needs a compilation, and <see cref="TrackIn"/> after it.
+	/// </remarks>
+	/// <param name="solution">The solution, as Roslyn loaded it.</param>
+	/// <returns>The solution to use.</returns>
+	public Solution Attach(Solution solution)
+	{
+		Solution result = solution;
+		foreach (Project project in solution.Projects)
+		{
+			if (project.CompilationOptions is CompilationOptions options)
+			{
+				string? folder = (options.XmlReferenceResolver as XmlFileResolver)?.BaseDirectory ?? Path.GetDirectoryName(project.FilePath);
+				result = result.WithProjectCompilationOptions(
+					project.Id,
+					options.WithXmlReferenceResolver(new SnapshotXmlResolver(folder, this)));
+			}
+		}
+
+		return result;
+	}
+
+	/// <summary>
+	/// Gets the content that a file had when it was first needed.
+	/// </summary>
+	/// <param name="path">The full path of the file.</param>
+	/// <returns>
+	/// The XML, which is empty if the file exists but can't be read or isn't well-formed, or <see langword="null"/> if the file
+	/// doesn't exist. Every call returns the same array, which nobody may change.
+	/// </returns>
+	public byte[]? GetContent(string path)
+	{
+		// Two threads can create an entry for the same file, but both use the one that is added, and only that one reads the file.
+		return _contents.GetOrAdd(
+			Path.GetFullPath(path),
+			static (fullPath, files) => new Lazy<byte[]?>(() => files.Read(fullPath)),
+			this).Value;
+	}
+
+	/// <summary>
+	/// Sets what finds out whether the files have changed.
+	/// </summary>
+	/// <param name="snapshotFiles">The files that the solution was loaded from, which each included file is added to.</param>
+	public void TrackIn(SnapshotFiles snapshotFiles)
+	{
+		_snapshotFiles = snapshotFiles;
+	}
+
+	/// <summary>
+	/// Removes the comments from XML.
+	/// </summary>
+	/// <param name="content">The content of a file.</param>
+	/// <returns>The XML without comments, or an empty array if the compiler wouldn't accept it.</returns>
+	private static byte[] Normalize(byte[] content)
+	{
+		try
+		{
+			using XmlReader reader = XmlReader.Create(new MemoryStream(content, writable: false), s_settings);
+			using MemoryStream result = new(content.Length);
+			XDocument.Load(reader, LoadOptions.PreserveWhitespace).Save(result, SaveOptions.DisableFormatting);
+
+			return result.ToArray();
+		}
+		catch (XmlException)
+		{
+			return [];
+		}
+	}
+
+	/// <summary>
+	/// Reads a file, and starts to track it.
+	/// </summary>
+	/// <param name="path">The full path of the file.</param>
+	/// <returns>What <see cref="GetContent"/> returns for the file from now on.</returns>
+	private byte[]? Read(string path)
+	{
+		TrackedFile file = new(path) { IsKnownInput = true };
+		byte[]? content;
+		try
+		{
+			content = file.CaptureContent();
+		}
+		catch (Exception exception) when (TrackedFile.IsReadError(exception))
+		{
+			if (!File.Exists(path))
+			{
+				// The file system doesn't allow the name, or can't reach the folder. No check could find out more than that.
+				return null;
+			}
+
+			content = [];
+		}
+
+		// A missing file matters too, because the compiler would use it if it existed.
+		_snapshotFiles!.TrackIncluded(file);
+
+		return content is { Length: > 0 } ? Normalize(content) : content;
+	}
+}

@@ -57,6 +57,12 @@ internal sealed class TrackedFile
 	public bool IsUnchanged { get; private set; }
 
 	/// <summary>
+	/// Gets the time of the last write that the file had when its state was remembered.
+	/// </summary>
+	/// <value>The time in UTC, or <see langword="null"/> if the file didn't exist or couldn't be read.</value>
+	public DateTime? LastWriteTime => _length < 0 ? null : _lastWriteTime;
+
+	/// <summary>
 	/// Gets the full path of the file.
 	/// </summary>
 	/// <value>The full path.</value>
@@ -109,7 +115,36 @@ internal sealed class TrackedFile
 			_length = UNKNOWN;
 		}
 
-		return _length < 0 ? null : _lastWriteTime;
+		return this.LastWriteTime;
+	}
+
+	/// <summary>
+	/// Reads the file, and remembers its current state to compare it with later.
+	/// </summary>
+	/// <remarks>
+	/// The state is that of the returned content, whatever happens to the file in the meantime. If this throws an exception,
+	/// later checks say that they can't compare the file.
+	/// </remarks>
+	/// <returns>The content, or <see langword="null"/> if the file doesn't exist.</returns>
+	/// <exception cref="IOException">Thrown when the file can't be read.</exception>
+	/// <exception cref="UnauthorizedAccessException">Thrown when access to the file is denied.</exception>
+	public byte[]? CaptureContent()
+	{
+		_length = UNKNOWN;
+		(DateTime lastWriteTime, long length) = this.ReadMetadata();
+		byte[]? content = null;
+		if (length != MISSING)
+		{
+			using FileStream stream = this.OpenRead();
+			content = new byte[stream.Length];
+			stream.ReadExactly(content);
+			_hash = SHA256.HashData(content);
+		}
+
+		_lastWriteTime = lastWriteTime;
+		_length = length;
+
+		return content;
 	}
 
 	/// <summary>
@@ -123,7 +158,7 @@ internal sealed class TrackedFile
 	/// <returns>The kind of change, or <see langword="null"/> if the content is still the same.</returns>
 	/// <exception cref="InvalidDataException">Thrown when the file is too long to be source.</exception>
 	/// <exception cref="IOException">
-	/// Thrown when the file can't be read now, or couldn't be read when the solution was loaded.
+	/// Thrown when the file can't be read now, or couldn't be read when its state should have been remembered.
 	/// </exception>
 	/// <exception cref="OperationCanceledException">Thrown when reading is canceled.</exception>
 	/// <exception cref="UnauthorizedAccessException">Thrown when access to the file is denied.</exception>
@@ -132,7 +167,7 @@ internal sealed class TrackedFile
 		(DateTime lastWriteTime, long length) = this.ReadMetadata();
 		if (_length == UNKNOWN && (length == MISSING || _documents.Count == 0))
 		{
-			throw new IOException("It couldn't be read when the solution was loaded, so there is nothing to compare it with.");
+			throw new IOException("It couldn't be read when it was first needed, so there is nothing to compare it with.");
 		}
 
 		if (length == MISSING)
@@ -188,7 +223,7 @@ internal sealed class TrackedFile
 	/// <returns>The hash.</returns>
 	private byte[] ComputeHash()
 	{
-		using FileStream stream = new(this.Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
+		using FileStream stream = this.OpenRead();
 
 		return SHA256.HashData(stream);
 	}
@@ -235,6 +270,15 @@ internal sealed class TrackedFile
 		}
 
 		return true;
+	}
+
+	/// <summary>
+	/// Opens the file without keeping other programs from changing or deleting it.
+	/// </summary>
+	/// <returns>The stream, which the caller must dispose.</returns>
+	private FileStream OpenRead()
+	{
+		return new FileStream(this.Path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
 	}
 
 	/// <summary>

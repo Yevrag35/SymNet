@@ -55,8 +55,14 @@ public sealed class LoadedSolution : IDisposable
 	/// Gets what the last check found out about whether the solution still matches the files on disk.
 	/// </summary>
 	/// <remarks>
+	/// <para>
 	/// This instance doesn't check the files on its own. A <see cref="SolutionHost"/> does that before it runs a query. This is
 	/// independent of <see cref="Problems"/>, which are about loading the solution and not about what happened afterwards.
+	/// </para>
+	/// <para>
+	/// Files that documentation includes are only read when a query needs them. One that was written after loading started makes
+	/// the solution outdated at that moment, so a query has to read this after the documentation.
+	/// </para>
 	/// </remarks>
 	/// <value>
 	/// The reason that results can be outdated, or <see langword="null"/> if no change was detected, which doesn't mean that
@@ -199,14 +205,16 @@ public sealed class LoadedSolution : IDisposable
 				log.Logger,
 				cancellationToken: cancellationToken).ConfigureAwait(false);
 			log.Read(cancellationToken);
+			IncludedFiles includedFiles = new();
 			(Solution solution, analyzerLoader) = AnalyzerLoader.Attach(
-				RemoveMissingAnalyzers(opened),
+				includedFiles.Attach(RemoveMissingAnalyzers(opened)),
 				Path.GetDirectoryName(fullPath)! + Path.DirectorySeparatorChar);
 			ConcurrentDictionary<AnalyzerReference, string> analyzerErrors = CollectAnalyzerErrors(solution);
 
 			// Opening a solution doesn't read any source or load any analyzer, and everything below does. Only in this order can a
 			// file that changes in the meantime be recognized later.
 			SnapshotFiles snapshotFiles = new(opened, solution, fullPath, log.ImportedFiles, loadedAt.UtcDateTime);
+			includedFiles.TrackIn(snapshotFiles);
 
 			// Roslyn calls every MSBuild warning a Failure, so the log has to tell those apart.
 			List<LoadProblem> problems = [.. workspace.Diagnostics
