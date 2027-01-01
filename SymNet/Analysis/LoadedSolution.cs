@@ -40,7 +40,7 @@ public sealed class LoadedSolution : IDisposable
 	/// Several searches can set this at once. The solution never changes, so they can only find the same references.
 	/// </remarks>
 	/// <value>The references, or an uninitialized array if no search has looked for them yet.</value>
-	internal ImmutableArray<BracketReference> BracketReferences { get; set; }
+	internal ImmutableArray<AdditionalReference> BracketReferences { get; set; }
 
 	/// <summary>
 	/// Gets the files that have changed since the solution was loaded, as far as the last check found out.

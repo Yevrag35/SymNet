@@ -102,12 +102,17 @@ public static partial class SolutionQueries
 			? (await SymbolFinder.FindReferencesAsync(symbol, loaded.Solution, cancellationToken).ConfigureAwait(false)).ToImmutableArray()
 			: await internals.FindMemberReferencesAsync(symbol, loaded.Solution, limitations, cancellationToken).ConfigureAwait(false);
 
+		List<AdditionalReference> additional =
+			await FindBracketReferencesAsync(loaded, id, symbol, cancellationToken).ConfigureAwait(false);
+		additional.AddRange(
+			await FindDocumentationReferencesAsync(loaded, project, id, symbol, cancellationToken).ConfigureAwait(false));
+
 		(int total, ReadOnlyMemory<FoundReference> references) = await CollectAsync(
 			loaded,
 			project,
 			symbol,
 			groups,
-			await FindBracketReferencesAsync(loaded, id, symbol, cancellationToken).ConfigureAwait(false),
+			additional,
 			maxResults,
 			cancellationToken).ConfigureAwait(false);
 
@@ -152,7 +157,9 @@ public static partial class SolutionQueries
 	/// <param name="owner">The project that declares the symbol.</param>
 	/// <param name="symbol">The type or the member.</param>
 	/// <param name="groups">What Roslyn found, which can include references to other symbols.</param>
-	/// <param name="brackets">The references in brackets to this symbol that Roslyn didn't find.</param>
+	/// <param name="additional">
+	/// The references to this symbol from SymNet's own searches, some of which Roslyn can have found too.
+	/// </param>
 	/// <param name="maxResults">The highest number of references to return.</param>
 	/// <param name="cancellationToken">The token that cancels the lookup of the projects.</param>
 	/// <returns>
@@ -165,7 +172,7 @@ public static partial class SolutionQueries
 		Project owner,
 		ISymbol symbol,
 		ImmutableArray<ReferencedSymbol> groups,
-		List<BracketReference> brackets,
+		List<AdditionalReference> additional,
 		int maxResults,
 		CancellationToken cancellationToken)
 	{
@@ -208,17 +215,17 @@ public static partial class SolutionQueries
 			}
 		}
 
-		foreach (BracketReference bracket in brackets)
+		foreach (AdditionalReference reference in additional)
 		{
-			if (!filesById.TryGetValue(bracket.Document.Id, out file))
+			if (!filesById.TryGetValue(reference.Document.Id, out file))
 			{
-				file = await AddFileAsync(bracket.Document, bracket.Document.FilePath ?? "").ConfigureAwait(false);
+				file = await AddFileAsync(reference.Document, reference.Document.FilePath ?? "").ConfigureAwait(false);
 			}
 
-			file?.AddPosition(bracket.Start);
+			file?.AddPosition(reference.Start);
 		}
 
-		return files.Count == 0 ? default : SelectFirst(matches, brackets, files, filesById, maxResults);
+		return files.Count == 0 ? default : SelectFirst(matches, additional, files, filesById, maxResults);
 
 		async Task<ReferencedFile?> AddFileAsync(Document added, string path)
 		{
@@ -320,7 +327,7 @@ public static partial class SolutionQueries
 				summaries.Add(new ReferenceSummary(
 					line.LineNumber + 1,
 					reference.Start - line.Start + 1,
-					reference.Bracket?.Usage
+					reference.Additional?.Usage
 						?? UsageClassifier.GetUsage(internals, symbol, reference.Location, node, model, limitations, cancellationToken),
 					GetLine(text, line),
 					reference.IsImplicit,
@@ -525,21 +532,21 @@ public static partial class SolutionQueries
 	/// The locations of the references, in the same order as in the first pass, and the number of the group that each array
 	/// belongs to.
 	/// </param>
-	/// <param name="brackets">The references in brackets that Roslyn didn't find, in the same order as in the first pass.</param>
+	/// <param name="additional">The references from SymNet's own searches, in the same order as in the first pass.</param>
 	/// <param name="files">The files that contain all of them, which are put in order.</param>
 	/// <param name="filesById">The same files by document, with <see langword="null"/> for one to leave out.</param>
 	/// <param name="maxResults">The highest number of references to return.</param>
 	/// <returns>The number of references at different places, and the first of them in order.</returns>
 	private static (int Total, ReadOnlyMemory<FoundReference> References) SelectFirst(
 		List<(int Group, ImmutableArray<ReferenceLocation> Locations)> matches,
-		List<BracketReference> brackets,
+		List<AdditionalReference> additional,
 		List<ReferencedFile> files,
 		Dictionary<DocumentId, ReferencedFile?> filesById,
 		int maxResults)
 	{
 		SetOrder(files);
 
-		long found = brackets.Count;
+		long found = additional.Count;
 		foreach ((_, ImmutableArray<ReferenceLocation> locations) in matches)
 		{
 			found += locations.Length;
@@ -589,16 +596,16 @@ public static partial class SolutionQueries
 			}
 		}
 
-		for (int i = 0; i < brackets.Count; i++)
+		for (int i = 0; i < additional.Count; i++)
 		{
-			if (filesById[brackets[i].Document.Id] is ReferencedFile bracketFile)
+			if (filesById[additional[i].Document.Id] is ReferencedFile additionalFile)
 			{
-				if (bracketFile.HasOutOfOrderPositions)
+				if (additionalFile.HasOutOfOrderPositions)
 				{
-					bracketFile.RemoveRepetition(brackets[i].Start);
+					additionalFile.RemoveRepetition(additional[i].Start);
 				}
 
-				Add(new FoundReference(bracketFile, brackets[i], i));
+				Add(new FoundReference(additionalFile, additional[i], i));
 			}
 		}
 
@@ -669,7 +676,7 @@ public static partial class SolutionQueries
 	}
 
 	/// <summary>
-	/// Represents a reference that Roslyn or the search in brackets found, with what decides its place in the results.
+	/// Represents a reference that Roslyn or one of SymNet's own searches found, with what decides its place in the results.
 	/// </summary>
 	private readonly struct FoundReference : IComparable<FoundReference>
 	{
@@ -682,10 +689,10 @@ public static partial class SolutionQueries
 		private readonly int _precedence;
 
 		/// <summary>
-		/// Gets what the search in brackets knows about the reference.
+		/// Gets what SymNet's own search knows about the reference.
 		/// </summary>
-		/// <value>The reference in brackets, or <see langword="null"/> if Roslyn found this one.</value>
-		public BracketReference? Bracket { get; }
+		/// <value>The additional reference, or <see langword="null"/> if Roslyn found this one.</value>
+		public AdditionalReference? Additional { get; }
 
 		/// <summary>
 		/// Gets the file that contains the reference.
@@ -709,7 +716,7 @@ public static partial class SolutionQueries
 		/// Gets what Roslyn knows about the reference.
 		/// </summary>
 		/// <value>
-		/// A reference to the location in the array that Roslyn returned. There is none if <see cref="Bracket"/> has a value.
+		/// A reference to the location in the array that Roslyn returned. There is none if <see cref="Additional"/> has a value.
 		/// </value>
 		public ref readonly ReferenceLocation Location => ref _locations.ItemRef(_index);
 
@@ -739,20 +746,20 @@ public static partial class SolutionQueries
 		}
 
 		/// <summary>
-		/// Initializes a new <see cref="FoundReference"/> instance for a reference in brackets that Roslyn didn't find.
+		/// Initializes a new <see cref="FoundReference"/> instance for a reference from one of SymNet's own searches.
 		/// </summary>
 		/// <param name="file">The file that contains the reference.</param>
-		/// <param name="bracket">The reference in brackets.</param>
+		/// <param name="additional">The reference.</param>
 		/// <param name="index">The number of the reference, in the order that they were found in.</param>
-		public FoundReference(ReferencedFile file, BracketReference bracket, int index)
+		public FoundReference(ReferencedFile file, AdditionalReference additional, int index)
 		{
 			// At the same place, what Roslyn found comes first.
 			_group = int.MaxValue;
 			_index = index;
-			_precedence = bracket.IsImplicit ? IMPLICIT : 0;
-			this.Bracket = bracket;
+			_precedence = (additional.IsUncertain ? UNCERTAIN : 0) | (additional.IsImplicit ? IMPLICIT : 0);
+			this.Additional = additional;
 			this.File = file;
-			this.Start = bracket.Start;
+			this.Start = additional.Start;
 		}
 
 		/// <summary>

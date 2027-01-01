@@ -11,6 +11,12 @@ namespace SymNet.Analysis;
 internal sealed class SearchedDocument
 {
 	/// <summary>
+	/// Gets or sets the places that look like a cref.
+	/// </summary>
+	/// <value>The places, in order, or <see langword="null"/> if no search has looked for them yet.</value>
+	public WrittenCref[]? Crefs { get; set; }
+
+	/// <summary>
 	/// Gets the document.
 	/// </summary>
 	/// <value>The document.</value>
@@ -40,3 +46,12 @@ internal sealed class SearchedDocument
 /// The character of the name that the place stands for, or <see langword="null"/> if it can be in any name.
 /// </param>
 internal readonly record struct Respelling(int Position, char? Character);
+
+/// <summary>
+/// Represents a place in source that looks like a cref. Only the syntax shows whether it is one.
+/// </summary>
+/// <param name="Position">The position of the quote that its value starts with.</param>
+/// <param name="Text">
+/// The value as it is written, or <see langword="null"/> if it can contain a name that isn't in its text.
+/// </param>
+internal readonly record struct WrittenCref(int Position, string? Text);

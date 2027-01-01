@@ -66,7 +66,7 @@ public static partial class SolutionQueries
 	/// <param name="loaded">The solution to search.</param>
 	/// <param name="cancellationToken">The token that cancels the search.</param>
 	/// <returns>The references, in no particular order.</returns>
-	private static async Task<ImmutableArray<BracketReference>> FindAllBracketReferencesAsync(
+	private static async Task<ImmutableArray<AdditionalReference>> FindAllBracketReferencesAsync(
 		LoadedSolution loaded,
 		CancellationToken cancellationToken)
 	{
@@ -140,19 +140,20 @@ public static partial class SolutionQueries
 		}).ConfigureAwait(false);
 
 		SymbolKeys keys = new(loaded, cancellationToken);
-		ImmutableArray<BracketReference>.Builder references = ImmutableArray.CreateBuilder<BracketReference>();
+		ImmutableArray<AdditionalReference>.Builder references = ImmutableArray.CreateBuilder<AdditionalReference>();
 		foreach (FoundBracket each in found)
 		{
 			// Most of these are members of .NET, such as the Slice method of a span.
 			SymbolKey key = keys.Get(each.Member);
 			if (key.Project is not null)
 			{
-				references.Add(new BracketReference(
+				references.Add(new AdditionalReference(
 					each.Document,
 					each.Start,
 					new SymbolIdentity(key.Project, key.DocumentationId, key.SourceFile),
 					each.Usage,
-					each.IsImplicit));
+					each.IsImplicit,
+					IsUncertain: false));
 			}
 		}
 
@@ -179,7 +180,7 @@ public static partial class SolutionQueries
 	/// <param name="symbol">The type or the member.</param>
 	/// <param name="cancellationToken">The token that cancels the search.</param>
 	/// <returns>The references, in no particular order.</returns>
-	private static async Task<List<BracketReference>> FindBracketReferencesAsync(
+	private static async Task<List<AdditionalReference>> FindBracketReferencesAsync(
 		LoadedSolution loaded,
 		SymbolIdentity id,
 		ISymbol symbol,
@@ -198,10 +199,10 @@ public static partial class SolutionQueries
 			loaded.BracketReferences = await FindAllBracketReferencesAsync(loaded, cancellationToken).ConfigureAwait(false);
 		}
 
-		List<BracketReference> references = [];
-		foreach (BracketReference reference in loaded.BracketReferences)
+		List<AdditionalReference> references = [];
+		foreach (AdditionalReference reference in loaded.BracketReferences)
 		{
-			if (reference.Member == id)
+			if (reference.Symbol == id)
 			{
 				references.Add(reference);
 			}
