@@ -24,7 +24,8 @@ public sealed class SolutionTools
 		SymNet answers questions about one .NET solution from the C# compiler's own view of the code. Prefer it to text
 		search for finding types, members, interface implementations, derived classes, and references. Start with
 		find_types, or with find_members when you know the name of a member but not its type, then pass the id of a result
-		to the other tools.
+		to the other tools. get_documentation returns what the author wrote about a type or a member, so there is no need to
+		open its file for that.
 		Results describe the source as it was when the solution was last loaded. It is never reloaded without a call to
 		reload_solution, which loads the current files. Every answer has a freshness when it can be outdated: Stale means that
 		files the solution was loaded from have changed, PossiblyStale that files have changed that might belong to it, such
@@ -109,10 +110,10 @@ public sealed class SolutionTools
 		Finds the members declared in the solution whose name contains the given text, ignoring case, when you don't know
 		which type declares them. Exact matches come first, and totalExactMatches says how many there are. Unrelated types
 		can declare the same name, and a type can have several overloads, so choose by containingType and signature. Each
-		result has an id that find_references accepts unchanged. A member in a project that targets several frameworks
-		appears once for each. Constructors have the name of their type. Indexers are found as this or Item, and operators
-		by symbol or metadata name, such as + or op_Addition. Inherited members, members that the compiler adds, and members
-		of NuGet packages and the .NET libraries aren't included. For nested types, use find_types.
+		result has an id that find_references and get_documentation accept unchanged. A member in a project that targets
+		several frameworks appears once for each. Constructors have the name of their type. Indexers are found as this or
+		Item, and operators by symbol or metadata name, such as + or op_Addition. Inherited members, members that the
+		compiler adds, and members of NuGet packages and the .NET libraries aren't included. For nested types, use find_types.
 		""")]
 	public Task<MemberSearchResult> FindMembersAsync(
 		[Description("All or part of the member's simple name, without its type, interface, parameters, or type parameters.")] string name,
@@ -198,6 +199,36 @@ public sealed class SolutionTools
 	{
 		return this.QueryAsync(
 			loaded => SolutionQueries.FindTypesAsync(loaded, name, exactOnly, maxResults, cancellationToken),
+			cancellationToken);
+	}
+
+	/// <summary>
+	/// Gets what the source says about a type or a member in its documentation comment.
+	/// </summary>
+	/// <param name="symbolId">The identity of the type or the member.</param>
+	/// <param name="cancellationToken">The token that cancels the call.</param>
+	/// <returns>The documentation, which is also a result if there is none.</returns>
+	/// <exception cref="McpException">
+	/// Thrown when the solution can't be loaded, or the identity isn't that of a type or member in it.
+	/// </exception>
+	[McpServerTool(Name = "get_documentation", ReadOnly = true, OpenWorld = false)]
+	[Description("""
+		Gets the XML documentation comment of a type or a member as plain text, divided into summary, remarks, parameters,
+		exceptions, safety, and so on. Only what the author wrote is there, so an answer without documentation means that
+		there is no comment, or an empty one, unless problems says that the compiler ignores it. For a member of an extension
+		block, extensionBlock has the comment of the block, which describes the receiver. other has custom elements and text
+		outside every element.
+		Documentation from another place isn't included. An inheritdoc in other means that the comment inherits. If it has a
+		cref, that is the documentationId to ask about next. Otherwise, relatedMembers from find_references lists what the
+		member overrides or implements. An include in other names a file with more documentation.
+		Documentation says what the author intended, and the code can differ from it.
+		""")]
+	public Task<DocumentationResult> GetDocumentationAsync(
+		[Description("The id object of a type or a member, copied unchanged from another result. For a member from get_type_members, replace the documentationId in the id object of its type with that of the member.")] SymbolIdentity symbolId,
+		CancellationToken cancellationToken)
+	{
+		return this.QueryAsync(
+			loaded => SolutionQueries.GetDocumentationAsync(loaded, symbolId, cancellationToken),
 			cancellationToken);
 	}
 

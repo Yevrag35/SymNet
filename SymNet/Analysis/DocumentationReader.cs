@@ -1,0 +1,872 @@
+using System.Xml.Linq;
+using SymNet.Buffers;
+
+namespace SymNet.Analysis;
+
+/// <summary>
+/// Provides the conversion of the XML that the compiler creates from a documentation comment to sections of plain text.
+/// </summary>
+/// <remarks>
+/// It only knows the XML and the type that the comment belongs to. The names of symbols therefore come from their documentation
+/// IDs, which don't have the names of type parameters: <c>Map&lt;TKey, TValue&gt;</c> becomes <c>Map&lt;,&gt;</c>.
+/// </remarks>
+internal struct DocumentationReader
+{
+	/// <summary>
+	/// The number of characters that fit on the stack, which is enough for most sections.
+	/// </summary>
+	private const int STACK_LENGTH = 256;
+
+	private readonly string _declaringTypeId;
+	private string? _example;
+	private List<ExceptionDocumentation>? _exceptions;
+	private List<DocumentationElement>? _other;
+	private OrderedDictionary<string, string>? _parameters;
+	private string? _remarks;
+	private string? _returns;
+	private string? _safety;
+	private List<string>? _seeAlso;
+	private string? _summary;
+	private OrderedDictionary<string, string>? _typeParameters;
+	private string? _value;
+
+	/// <summary>
+	/// Initializes a new <see cref="DocumentationReader"/> instance for one comment.
+	/// </summary>
+	/// <param name="declaringTypeId">The documentation ID of the type that the comment belongs to.</param>
+	private DocumentationReader(string declaringTypeId)
+	{
+		_declaringTypeId = declaringTypeId;
+	}
+
+	/// <summary>
+	/// Reads the documentation of a symbol.
+	/// </summary>
+	/// <param name="xml">The XML that the compiler created, which is empty if the symbol has no comment.</param>
+	/// <param name="declaringTypeId">
+	/// The documentation ID of the type that declares the symbol, or of the symbol itself if it is a type. References to members
+	/// of this type don't repeat its name.
+	/// </param>
+	/// <param name="sections">
+	/// The content of the comment, or <see langword="null"/> if there is none or the compiler ignores the comment.
+	/// </param>
+	/// <returns>
+	/// <see langword="false"/> if the compiler ignores the comment because its XML is malformed; otherwise,
+	/// <see langword="true"/>, even if there is no comment.
+	/// </returns>
+	public static bool TryRead(string? xml, string declaringTypeId, out DocumentationSections? sections)
+	{
+		sections = null;
+		if (string.IsNullOrEmpty(xml))
+		{
+			return true;
+		}
+
+		// All that the compiler returns for a malformed comment is an XML comment with a message, which can be translated.
+		if (!xml.StartsWith("<member", StringComparison.Ordinal))
+		{
+			return false;
+		}
+
+		// Without the whitespace, two elements with only a space between them would become one word.
+		DocumentationReader reader = new(declaringTypeId);
+		sections = reader.Read(XElement.Parse(xml, LoadOptions.PreserveWhitespace));
+
+		return true;
+	}
+
+	/// <summary>
+	/// Adds the description of a parameter or a type parameter.
+	/// </summary>
+	/// <param name="descriptions">The descriptions so far, which are created for the first one.</param>
+	/// <param name="name">The name of the parameter.</param>
+	/// <param name="description">The description, if the element has one.</param>
+	private static void Add(ref OrderedDictionary<string, string>? descriptions, string name, string? description)
+	{
+		if (description is not null)
+		{
+			descriptions ??= new OrderedDictionary<string, string>(StringComparer.Ordinal);
+			descriptions[name] = Join(descriptions.GetValueOrDefault(name), description)!;
+		}
+	}
+
+	/// <summary>
+	/// Appends the content of a code element as a fenced block that keeps its lines, without their common indentation.
+	/// </summary>
+	/// <param name="text">The text to append to.</param>
+	/// <param name="content">The content, as it is in the XML.</param>
+	/// <param name="place">Where the element is.</param>
+	private static void AppendCodeBlock(ref SpanStringBuilder text, scoped ReadOnlySpan<char> content, Place place)
+	{
+		content = content.TrimEnd();
+		if (content.IsEmpty)
+		{
+			return;
+		}
+
+		// A first line on the line of the tag has no indentation that could be compared with that of the others.
+		int first = content.IndexOfAnyExcept(' ', '\n', '\t');
+		int lineStart = content[..first].LastIndexOf('\n') + 1;
+		bool isOnTagLine = lineStart == 0;
+		content = content[(isOnTagLine ? first : lineStart)..];
+		int indentation = GetCommonIndentation(content, skipFirst: isOnTagLine);
+		int fence = GetFenceLength(content, 3);
+
+		BreakLine(ref text, place);
+		AppendRepeated(ref text, '`', fence);
+		bool isFirst = true;
+		foreach (Range range in content.Split('\n'))
+		{
+			ReadOnlySpan<char> line = content[range];
+			text.Append('\n');
+			if (!line.IsWhiteSpace())
+			{
+				AppendRepeated(ref text, ' ', place.Indent);
+				text.Append(isFirst && isOnTagLine ? line : line[indentation..]);
+			}
+
+			isFirst = false;
+		}
+
+		text.Append('\n');
+		AppendRepeated(ref text, ' ', place.Indent);
+		AppendRepeated(ref text, '`', fence);
+		BreakLine(ref text, place);
+	}
+
+	/// <summary>
+	/// Appends text with a single space in place of each sequence of whitespace, and with none at the start of a line.
+	/// </summary>
+	/// <param name="text">The text to append to.</param>
+	/// <param name="value">The characters to append.</param>
+	/// <param name="start">The position in <paramref name="text"/> where the current content starts.</param>
+	private static void AppendCollapsed(ref SpanStringBuilder text, scoped ReadOnlySpan<char> value, int start)
+	{
+		while (true)
+		{
+			int end = value.IndexOfAny(' ', '\n', '\t');
+			if (end < 0)
+			{
+				text.Append(value);
+
+				return;
+			}
+
+			text.Append(value[..end]);
+			if (text.Length > start && text.AsSpan() is not [.., ' ' or '\n'])
+			{
+				text.Append(' ');
+			}
+
+			value = value[end..];
+			int next = value.IndexOfAnyExcept(' ', '\n', '\t');
+			if (next < 0)
+			{
+				return;
+			}
+
+			value = value[next..];
+		}
+	}
+
+	/// <summary>
+	/// Appends a name from a documentation ID, with empty type parameter brackets in place of the number of type parameters.
+	/// </summary>
+	/// <param name="text">The text to append to.</param>
+	/// <param name="name">The name of a single type or member, such as <c>List`1</c> or <c>Cast``1</c>.</param>
+	private static void AppendGenericName(ref SpanStringBuilder text, scoped ReadOnlySpan<char> name)
+	{
+		int end = name.IndexOf('`');
+
+		// A cref can be written as an ID, so the number can be anything. Nothing real has more than 255 type parameters.
+		if (end < 0
+			|| !byte.TryParse(name[end..].TrimStart('`'), NumberStyles.None, CultureInfo.InvariantCulture, out byte count)
+			|| count == 0)
+		{
+			text.Append(name);
+
+			return;
+		}
+
+		text.Append(name[..end]);
+		text.Append('<');
+		AppendRepeated(ref text, ',', count - 1);
+		text.Append('>');
+	}
+
+	/// <summary>
+	/// Appends the marker in front of an item of a list.
+	/// </summary>
+	/// <param name="text">The text to append to.</param>
+	/// <param name="number">The number of the item, or zero if the list isn't numbered.</param>
+	private static void AppendMarker(ref SpanStringBuilder text, int number)
+	{
+		if (number == 0)
+		{
+			text.Append("- ");
+
+			return;
+		}
+
+		Span<char> digits = stackalloc char[10];
+		_ = number.TryFormat(digits, out int length, provider: CultureInfo.InvariantCulture);
+		text.Append(digits[..length]);
+		text.Append(". ");
+	}
+
+	/// <summary>
+	/// Appends the same character several times.
+	/// </summary>
+	/// <param name="text">The text to append to.</param>
+	/// <param name="value">The character.</param>
+	/// <param name="count">The number of times to append it.</param>
+	private static void AppendRepeated(ref SpanStringBuilder text, char value, int count)
+	{
+		for (int i = 0; i < count; i++)
+		{
+			text.Append(value);
+		}
+	}
+
+	/// <summary>
+	/// Ends the current line, unless nothing is on it yet.
+	/// </summary>
+	/// <param name="text">The text to append to.</param>
+	/// <param name="place">Where the next line belongs.</param>
+	private static void BreakLine(ref SpanStringBuilder text, Place place)
+	{
+		if (text.Length <= place.Start)
+		{
+			return;
+		}
+
+		// The spaces at the end can be the indentation from an earlier call, which can be different from the one for this place.
+		ReadOnlySpan<char> written = text.AsSpan()[place.Start..].TrimEnd(' ');
+		bool isEnded = written is [] or [.., '\n'];
+		text.Truncate(place.Start + written.Length);
+		if (!isEnded)
+		{
+			text.Append('\n');
+		}
+
+		AppendRepeated(ref text, ' ', place.Indent);
+	}
+
+	/// <summary>
+	/// Gets the number of whitespace characters that every line starts with. They have to be the same ones.
+	/// </summary>
+	/// <param name="content">The lines. Those without any other characters don't count.</param>
+	/// <param name="skipFirst">Whether the first line doesn't count either.</param>
+	/// <returns>The number of characters.</returns>
+	private static int GetCommonIndentation(ReadOnlySpan<char> content, bool skipFirst)
+	{
+		ReadOnlySpan<char> common = default;
+		bool isKnown = false;
+		foreach (Range range in content.Split('\n'))
+		{
+			ReadOnlySpan<char> line = content[range];
+			if (skipFirst)
+			{
+				skipFirst = false;
+			}
+			else if (!line.IsWhiteSpace())
+			{
+				ReadOnlySpan<char> indentation = line[..line.IndexOfAnyExcept(' ', '\t')];
+				common = isKnown ? common[..common.CommonPrefixLength(indentation)] : indentation;
+				isKnown = true;
+			}
+		}
+
+		return common.Length;
+	}
+
+	/// <summary>
+	/// Gets the number of backticks that have to be around code so that none in the code can end it.
+	/// </summary>
+	/// <param name="code">The code.</param>
+	/// <param name="minimum">The number that is enough for code without backticks.</param>
+	/// <returns>The number of backticks.</returns>
+	private static int GetFenceLength(ReadOnlySpan<char> code, int minimum)
+	{
+		int fence = minimum;
+		for (int start = code.IndexOf('`'); start >= 0; start = code.IndexOf('`'))
+		{
+			code = code[start..];
+			int length = code.IndexOfAnyExcept('`');
+			if (length < 0)
+			{
+				length = code.Length;
+			}
+
+			fence = Math.Max(fence, length + 1);
+			code = code[length..];
+		}
+
+		return fence;
+	}
+
+	/// <summary>
+	/// Determines whether an element has anything in it that could become text.
+	/// </summary>
+	/// <param name="element">The element.</param>
+	/// <returns>
+	/// <see langword="false"/> if it is empty or only has whitespace; otherwise, <see langword="true"/>.
+	/// </returns>
+	private static bool HasContent(XElement element)
+	{
+		return element.HasElements || !string.IsNullOrWhiteSpace(element.Value);
+	}
+
+	/// <summary>
+	/// Determines whether an element is a part of a text, and not a section of a comment.
+	/// </summary>
+	/// <param name="name">The name of the element.</param>
+	/// <returns><see langword="true"/> if it is a part of a text; otherwise, <see langword="false"/>.</returns>
+	private static bool IsPartOfText(string name)
+	{
+		return name is "a" or "b" or "br" or "c" or "code" or "em" or "i" or "list" or "para" or "paramref" or "see" or "strong"
+			or "typeparamref" or "u";
+	}
+
+	/// <summary>
+	/// Joins the texts of an element that appears several times in a comment.
+	/// </summary>
+	/// <param name="first">The text so far, if any.</param>
+	/// <param name="second">The text to add, if any.</param>
+	/// <returns>Both texts with an empty line in between, or the only one that there is.</returns>
+	private static string? Join(string? first, string? second)
+	{
+		return first is null || second is null ? first ?? second : $"{first}\n\n{second}";
+	}
+
+	/// <summary>
+	/// Creates a string from a text, and removes all characters from it.
+	/// </summary>
+	/// <param name="text">The text.</param>
+	/// <returns>The string without whitespace at the end, or <see langword="null"/> if nothing is left.</returns>
+	private static string? Take(ref SpanStringBuilder text)
+	{
+		TrimEnd(ref text, 0);
+		string? result = text.Length == 0 ? null : text.ToString();
+		text.Clear();
+
+		return result;
+	}
+
+	/// <summary>
+	/// Removes spaces and line breaks from the end of a text.
+	/// </summary>
+	/// <param name="text">The text.</param>
+	/// <param name="start">The number of characters that stay in any case.</param>
+	private static void TrimEnd(ref SpanStringBuilder text, int start)
+	{
+		if (text.Length > start)
+		{
+			text.Truncate(start + text.AsSpan()[start..].TrimEnd(" \n").Length);
+		}
+	}
+
+	/// <summary>
+	/// Adds the text outside every element that was collected so far, if there is any.
+	/// </summary>
+	/// <param name="text">The collected text, which is empty afterwards.</param>
+	private void AddLooseText(ref SpanStringBuilder text)
+	{
+		if (Take(ref text) is string content)
+		{
+			this.AddOther(element: null, content);
+		}
+	}
+
+	/// <summary>
+	/// Adds an element that has no field of its own.
+	/// </summary>
+	/// <param name="element">The element, or <see langword="null"/> for text outside every element.</param>
+	/// <param name="content">The text of the element, if it has any.</param>
+	private void AddOther(XElement? element, string? content)
+	{
+		OrderedDictionary<string, string>? attributes = null;
+		for (XAttribute? attribute = element?.FirstAttribute; attribute is not null; attribute = attribute.NextAttribute)
+		{
+			attributes ??= new OrderedDictionary<string, string>(StringComparer.Ordinal);
+			attributes[attribute.Name.LocalName] = attribute.Value;
+		}
+
+		_other ??= [];
+		_other.Add(new DocumentationElement(element?.Name.LocalName, attributes, content));
+	}
+
+	/// <summary>
+	/// Appends everything in an element.
+	/// </summary>
+	/// <param name="text">The text to append to.</param>
+	/// <param name="code">The empty builder for code.</param>
+	/// <param name="element">The element.</param>
+	/// <param name="place">Where the content of the element belongs.</param>
+	private void AppendContent(ref SpanStringBuilder text, ref SpanStringBuilder code, XElement element, Place place)
+	{
+		// An element with only text keeps it as a string. Asking for its nodes would create one, and most elements are like this.
+		if (!element.HasElements)
+		{
+			AppendCollapsed(ref text, element.Value, place.Start);
+
+			return;
+		}
+
+		for (XNode? node = element.FirstNode; node is not null; node = node.NextNode)
+		{
+			this.AppendNode(ref text, ref code, node, place);
+		}
+	}
+
+	/// <summary>
+	/// Appends the content of an element, or what the element refers to if it is empty.
+	/// </summary>
+	/// <param name="text">The text to append to.</param>
+	/// <param name="code">The empty builder for code.</param>
+	/// <param name="element">The element, which can be a reference or only formatting.</param>
+	/// <param name="place">Where the element is.</param>
+	private void AppendInline(ref SpanStringBuilder text, ref SpanStringBuilder code, XElement element, Place place)
+	{
+		if (!HasContent(element))
+		{
+			this.AppendReference(ref text, element);
+
+			return;
+		}
+
+		this.AppendContent(ref text, ref code, element, place);
+		if (element.Attribute("href")?.Value is string address)
+		{
+			TrimEnd(ref text, place.Start);
+			if (!text.AsSpan().EndsWith(address, StringComparison.Ordinal))
+			{
+				text.Append(" (");
+				text.Append(address);
+				text.Append(')');
+			}
+		}
+	}
+
+	/// <summary>
+	/// Appends the content of an element as inline code.
+	/// </summary>
+	/// <param name="text">The text to append to.</param>
+	/// <param name="code">The empty builder for code.</param>
+	/// <param name="element">The element.</param>
+	/// <param name="place">Where the element is.</param>
+	private void AppendInlineCode(ref SpanStringBuilder text, ref SpanStringBuilder code, XElement element, Place place)
+	{
+		int start = text.Length;
+		int contentStart = start + 1;
+		text.Append('`');
+		this.AppendContent(ref text, ref code, element, place with { Start = contentStart });
+		TrimEnd(ref text, contentStart);
+		if (text.Length == contentStart)
+		{
+			text.Truncate(start);
+
+			return;
+		}
+
+		int fence = GetFenceLength(text.AsSpan()[contentStart..], 1);
+		if (fence == 1)
+		{
+			text.Append('`');
+
+			return;
+		}
+
+		// Code with backticks needs more of them around it, and a space if it starts or ends with one.
+		code.Append(text.AsSpan()[contentStart..]);
+		bool needsSpace = code.AsSpan() is ['`', ..] or [.., '`'];
+		text.Truncate(start);
+		AppendRepeated(ref text, '`', fence);
+		AppendRepeated(ref text, ' ', needsSpace ? 1 : 0);
+		text.Append(code.AsSpan());
+		AppendRepeated(ref text, ' ', needsSpace ? 1 : 0);
+		AppendRepeated(ref text, '`', fence);
+		code.Clear();
+	}
+
+	/// <summary>
+	/// Appends the content of an item or the header of a list.
+	/// </summary>
+	/// <param name="text">The text to append to.</param>
+	/// <param name="code">The empty builder for code.</param>
+	/// <param name="item">The element of the item, which can have terms and descriptions, or just text.</param>
+	/// <param name="place">Where the content of the item belongs.</param>
+	private void AppendItem(ref SpanStringBuilder text, ref SpanStringBuilder code, XElement item, Place place)
+	{
+		for (XNode? node = item.FirstNode; node is not null; node = node.NextNode)
+		{
+			if (node is not XElement { Name.LocalName: "term" or "description" } part)
+			{
+				this.AppendNode(ref text, ref code, node, place);
+
+				continue;
+			}
+
+			TrimEnd(ref text, place.Start);
+			int end = text.Length;
+			if (end > place.Start)
+			{
+				text.Append(": ");
+			}
+
+			int partStart = text.Length;
+			this.AppendContent(ref text, ref code, part, place with { Start = partStart });
+			if (text.Length == partStart)
+			{
+				text.Truncate(end);
+			}
+		}
+	}
+
+	/// <summary>
+	/// Appends a list, with one line for each item.
+	/// </summary>
+	/// <param name="text">The text to append to.</param>
+	/// <param name="code">The empty builder for code.</param>
+	/// <param name="list">The element of the list.</param>
+	/// <param name="place">Where the list is.</param>
+	private void AppendList(ref SpanStringBuilder text, ref SpanStringBuilder code, XElement list, Place place)
+	{
+		bool isNumbered = list.Attribute("type")?.Value == "number";
+		int number = 0;
+		BreakLine(ref text, place);
+		for (XNode? node = list.FirstNode; node is not null; node = node.NextNode)
+		{
+			if (node is not XElement { Name.LocalName: "item" or "listheader" } item)
+			{
+				this.AppendNode(ref text, ref code, node, place);
+
+				continue;
+			}
+
+			BreakLine(ref text, place);
+			int lineStart = text.Length;
+			if (item.Name.LocalName == "item")
+			{
+				AppendMarker(ref text, isNumbered ? ++number : 0);
+			}
+
+			// The further lines of an item are below its content and not below its marker.
+			int contentStart = text.Length;
+			this.AppendItem(ref text, ref code, item, new Place(contentStart, place.Indent + contentStart - lineStart));
+			TrimEnd(ref text, contentStart);
+			if (text.Length == contentStart)
+			{
+				text.Truncate(lineStart);
+			}
+		}
+
+		BreakLine(ref text, place);
+	}
+
+	/// <summary>
+	/// Appends the short name of what a cref refers to.
+	/// </summary>
+	/// <param name="text">The text to append to.</param>
+	/// <param name="id">The documentation ID that the compiler put in place of the cref.</param>
+	private readonly void AppendName(ref SpanStringBuilder text, string id)
+	{
+		// After !: is the text of a cref that the compiler can't resolve.
+		if (id is not [char kind, ':', ..] || kind is '!' or 'N')
+		{
+			text.Append(id.AsSpan(id is ['!' or 'N', ':', ..] ? 2 : 0));
+
+			return;
+		}
+
+		ReadOnlySpan<char> name = id.AsSpan(2);
+		if (kind == 'T')
+		{
+			AppendGenericName(ref text, name[(name.LastIndexOf('.') + 1)..]);
+
+			return;
+		}
+
+		int parameters = name.IndexOf('(');
+		if (parameters >= 0)
+		{
+			name = name[..parameters];
+		}
+
+		int end = name.LastIndexOf('.');
+		ReadOnlySpan<char> member = name[(end + 1)..];
+		ReadOnlySpan<char> type = name[..Math.Max(end, 0)];
+		ReadOnlySpan<char> typeName = type[(type.LastIndexOf('.') + 1)..];
+
+		// The ID of an extension member also has the type that the compiler creates for its block, which has no name in source.
+		if (typeName is ['<', ..])
+		{
+			type = type[..Math.Max(type.Length - typeName.Length - 1, 0)];
+			typeName = type[(type.LastIndexOf('.') + 1)..];
+		}
+
+		// The name of the type alone would mean the type, so a constructor always has both.
+		bool isConstructor = member is "#ctor";
+		if (!typeName.IsEmpty && (isConstructor || !type.SequenceEqual(_declaringTypeId.AsSpan(2))))
+		{
+			AppendGenericName(ref text, typeName);
+			text.Append('.');
+		}
+
+		if (isConstructor)
+		{
+			int arity = typeName.IndexOf('`');
+			text.Append(arity < 0 ? typeName : typeName[..arity]);
+		}
+		else if (kind == 'P' && parameters >= 0)
+		{
+			text.Append("this[]");
+		}
+		else
+		{
+			AppendGenericName(ref text, member);
+		}
+	}
+
+	/// <summary>
+	/// Appends a node of a text in the form that it has in the result.
+	/// </summary>
+	/// <param name="text">The text to append to.</param>
+	/// <param name="code">The empty builder for code.</param>
+	/// <param name="node">The node. Nothing is appended for an XML comment.</param>
+	/// <param name="place">Where the node is.</param>
+	private void AppendNode(ref SpanStringBuilder text, ref SpanStringBuilder code, XNode node, Place place)
+	{
+		if (node is XText characters)
+		{
+			AppendCollapsed(ref text, characters.Value, place.Start);
+
+			return;
+		}
+
+		if (node is not XElement element)
+		{
+			return;
+		}
+
+		switch (element.Name.LocalName)
+		{
+			case "br":
+				BreakLine(ref text, place);
+				break;
+
+			case "c":
+				this.AppendInlineCode(ref text, ref code, element, place);
+				break;
+
+			case "code" when element.FirstNode is XText { NextNode: null } only:
+				AppendCodeBlock(ref text, only.Value, place);
+				break;
+
+			case "code":
+				this.AppendUnformatted(ref code, element);
+				AppendCodeBlock(ref text, code.AsSpan(), place);
+				code.Clear();
+				break;
+
+			case "list":
+				this.AppendList(ref text, ref code, element, place);
+				break;
+
+			case "para":
+				BreakLine(ref text, place);
+				this.AppendContent(ref text, ref code, element, place);
+				BreakLine(ref text, place);
+				break;
+
+			case "include" or "inheritdoc":
+				// The text that belongs here is in another place, so the answer has to say that it is missing.
+				this.AddOther(element, content: null);
+				this.AppendContent(ref text, ref code, element, place);
+				break;
+
+			default:
+				this.AppendInline(ref text, ref code, element, place);
+				break;
+		}
+	}
+
+	/// <summary>
+	/// Appends what an element without content refers to.
+	/// </summary>
+	/// <param name="text">The text to append to.</param>
+	/// <param name="element">The element. Nothing is appended if it isn't a reference.</param>
+	private readonly void AppendReference(ref SpanStringBuilder text, XElement element)
+	{
+		if (element.Attribute("cref")?.Value is string id)
+		{
+			this.AppendName(ref text, id);
+
+			return;
+		}
+
+		string name = element.Name.LocalName is "paramref" or "typeparamref" ? "name" : "langword";
+		text.Append((element.Attribute(name) ?? element.Attribute("href"))?.Value);
+	}
+
+	/// <summary>
+	/// Appends the content of an element without changing its whitespace or adding any formatting.
+	/// </summary>
+	/// <param name="code">The text to append to.</param>
+	/// <param name="element">The element.</param>
+	private readonly void AppendUnformatted(ref SpanStringBuilder code, XElement element)
+	{
+		for (XNode? node = element.FirstNode; node is not null; node = node.NextNode)
+		{
+			if (node is XText characters)
+			{
+				code.Append(characters.Value);
+			}
+			else if (node is XElement child)
+			{
+				if (HasContent(child))
+				{
+					this.AppendUnformatted(ref code, child);
+				}
+				else
+				{
+					this.AppendReference(ref code, child);
+				}
+			}
+		}
+	}
+
+	/// <summary>
+	/// Reads the whole comment.
+	/// </summary>
+	/// <param name="member">The element that contains the comment.</param>
+	/// <returns>The content, or <see langword="null"/> if there is none.</returns>
+	private DocumentationSections? Read(XElement member)
+	{
+		// The second builder is only for code that has other elements or backticks in it. Both have a buffer on the stack, because
+		// the compiler doesn't accept one with and one without it in the same call.
+		SpanStringBuilder text = new(stackalloc char[STACK_LENGTH]);
+		SpanStringBuilder code = new(stackalloc char[STACK_LENGTH]);
+		try
+		{
+			for (XNode? node = member.FirstNode; node is not null; node = node.NextNode)
+			{
+				if (node is XElement section && !IsPartOfText(section.Name.LocalName))
+				{
+					this.AddLooseText(ref text);
+					this.ReadSection(ref text, ref code, section);
+				}
+				else
+				{
+					this.AppendNode(ref text, ref code, node, default);
+				}
+			}
+
+			this.AddLooseText(ref text);
+		}
+		finally
+		{
+			code.Dispose();
+			text.Dispose();
+		}
+
+		bool isEmpty = (_summary ?? _remarks ?? _returns ?? _value ?? _safety ?? _example) is null
+			&& _typeParameters is null
+			&& _parameters is null
+			&& _exceptions is null
+			&& _seeAlso is null
+			&& _other is null;
+
+		return isEmpty ? null : new DocumentationSections(
+			_summary,
+			_remarks,
+			_typeParameters,
+			_parameters,
+			_returns,
+			_value,
+			_exceptions,
+			_safety,
+			_example,
+			_seeAlso,
+			_other);
+	}
+
+	/// <summary>
+	/// Reads one of the elements that a comment consists of.
+	/// </summary>
+	/// <param name="text">The empty builder for the text of the section.</param>
+	/// <param name="code">The empty builder for code.</param>
+	/// <param name="section">The element.</param>
+	private void ReadSection(ref SpanStringBuilder text, ref SpanStringBuilder code, XElement section)
+	{
+		string element = section.Name.LocalName;
+		if (element == "seealso")
+		{
+			this.AppendInline(ref text, ref code, section, default);
+			if (Take(ref text) is string related)
+			{
+				_seeAlso ??= [];
+				_seeAlso.Add(related);
+			}
+
+			return;
+		}
+
+		this.AppendContent(ref text, ref code, section, default);
+		string? content = Take(ref text);
+		switch (element)
+		{
+			case "summary":
+				_summary = Join(_summary, content);
+				break;
+
+			case "remarks":
+				_remarks = Join(_remarks, content);
+				break;
+
+			case "returns":
+				_returns = Join(_returns, content);
+				break;
+
+			case "value":
+				_value = Join(_value, content);
+				break;
+
+			case "safety":
+				_safety = Join(_safety, content);
+				break;
+
+			case "example":
+				_example = Join(_example, content);
+				break;
+
+			case "param" when section.Attribute("name")?.Value is string name:
+				Add(ref _parameters, name, content);
+				break;
+
+			case "typeparam" when section.Attribute("name")?.Value is string name:
+				Add(ref _typeParameters, name, content);
+				break;
+
+			case "exception" when section.Attribute("cref")?.Value is string id:
+				this.AppendName(ref text, id);
+				_exceptions ??= [];
+				_exceptions.Add(new ExceptionDocumentation(Take(ref text) ?? id, content));
+				break;
+
+			default:
+				this.AddOther(section, content);
+				break;
+		}
+	}
+
+	/// <summary>
+	/// Represents where something belongs in a text.
+	/// </summary>
+	/// <param name="Start">
+	/// The position where the content around it starts, such as the one after the marker of an item. There is no line to end and
+	/// no space to add before anything else is written after this position.
+	/// </param>
+	/// <param name="Indent">The number of spaces that each further line starts with.</param>
+	private readonly record struct Place(int Start, int Indent);
+}

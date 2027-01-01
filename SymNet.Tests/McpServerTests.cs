@@ -429,6 +429,7 @@ public sealed class McpServerTests : IClassFixture<McpServerTests.ConnectedClien
 				("find_members", true),
 				("find_references", true),
 				("find_types", true),
+				("get_documentation", true),
 				("get_type_members", true),
 				("list_projects", true),
 				("reload_solution", false),
