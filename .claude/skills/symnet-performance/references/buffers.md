@@ -32,7 +32,7 @@ Both types are in `SymNet.Buffers`. Use them instead of `ArrayPool<T>`, so that 
 
 ## Ownership
 
-Owning a pooled buffer never allocates. `PooledBuffer<T>` and `RentedBuffer<T>` are structs by design, so don't turn them into classes, and don't add an ownership object or a reference count. What a class would guarantee is a convention instead:
+Owning a pooled buffer never allocates. `PooledBuffer<T>`, `RentedBuffer<T>`, and `SpanStringBuilder` are structs by design, so don't turn them into classes, and don't add an ownership object or a reference count. What a class would guarantee is a convention instead:
 
 - **One variable owns a buffer**, and is the only one that is disposed. Create the buffer in a `using` declaration, and give other code its `Span`, `Memory`, or `Array`.
 - **Never copy the owner.** A copy doesn't find out when the array is returned. Disposing both returns it twice, and the pool can then lend the same array to two users at once. Disposing the same variable twice is safe.
@@ -43,7 +43,39 @@ Owning a pooled buffer never allocates. `PooledBuffer<T>` and `RentedBuffer<T>` 
 
 ## Building strings
 
+Don't build a string only to compare, sort, or look something up by it. Use the values that it would be made of.
+
+If all parts are known where the string is created, no builder is needed:
+
 - Use an interpolated string or `string.Concat` for a few parts.
 - Use `string.Create` when the final length is known and the content is computed.
-- Use one `StringBuilder` when the number of parts isn't known in advance.
-- Don't build a string only to compare, sort, or look something up by it. Use the values that it would be made of.
+
+If the number of parts isn't known in advance, choose the builder by what happens to the text:
+
+- **`SpanStringBuilder`** is the default for synchronous code. It is the only one that can both read what it has written as a span and take the end of it back, and `Clear` keeps its buffer for the next string. Beyond the results, it allocates at most what the pool doesn't have ready.
+- **`DefaultInterpolatedStringHandler`** is for a single string that is only appended to and consists mostly of values to format, such as numbers. It formats them straight into its buffer. Give it a buffer on the stack, because it rents one immediately if it has none, and finish with `ToStringAndClear`, which returns what it rented. Don't use it for several strings, because `Clear` also gives up its buffer. An interpolated string already uses it where it helps, so only name the type if the parts come from a loop or a condition.
+- **`StringBuilder`** is for everything that a `ref struct` like the other two can't do: to be used across an `await`, in a field of a class, in a lambda, or with an API that only accepts a `StringBuilder` or a `TextWriter`. It is also the one for projects that target .NET Standard. Reusing one doesn't prevent allocations: once the text has outgrown the first buffer, `Clear` allocates a new one (.NET 11.0.1, 2027-01-01).
+
+Upstream work that allocates more, such as parsing, doesn't justify allocations that the choice of a builder avoids.
+
+### Using `SpanStringBuilder`
+
+Start with a buffer on the stack that is large enough for most results. It moves to the pool by itself when the text outgrows that.
+
+```csharp
+SpanStringBuilder builder = new(stackalloc char[256]);
+try
+{
+	AppendSummary(ref builder, summary);
+	return builder.ToString();
+}
+finally
+{
+	builder.Dispose();
+}
+```
+
+- If the likely length is known, choose between the stack and the pool as for `RentedBuffer<T>`. Don't give it the span of a `RentedBuffer<char>`, because both would hold an array after it grows.
+- It owns a pooled buffer, so everything under **Ownership** applies. Use a `using` declaration if it isn't passed to other methods.
+- A span over its text is only valid until the next append. `Append` itself accepts such a span.
+- To look at the last character, use a pattern such as `builder.AsSpan() is [.., ' ']`. It covers the empty text, and the JIT leaves no bounds check (.NET 11.0.1, 2027-01-01).

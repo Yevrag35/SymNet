@@ -48,6 +48,39 @@ public sealed class BufferCompilationTests
 			return unsafe(Unsafe.Add(ref start, index));
 		}
 		""")]
+	[InlineData("""
+		static string Get(ReadOnlySpan<char> text, int length)
+		{
+			SpanStringBuilder builder = length <= 16 ? new(stackalloc char[length]) : new(length);
+			try
+			{
+				AppendQuoted(ref builder, text);
+				return builder.ToString();
+			}
+			finally
+			{
+				builder.Dispose();
+			}
+
+			static void AppendQuoted(ref SpanStringBuilder builder, ReadOnlySpan<char> text)
+			{
+				builder.Append('"');
+				builder.Append(text);
+				builder.Append('"');
+			}
+		}
+		""")]
+	[InlineData("""
+		static bool EndsWithSpace(int number)
+		{
+			using SpanStringBuilder builder = new(64);
+			Span<char> digits = stackalloc char[11];
+			_ = number.TryFormat(digits, out int written);
+			builder.Append(digits[..written]);
+			builder.Append(builder.AsSpan());
+			return builder.AsSpan() is [.., ' '];
+		}
+		""")]
 	public void Intended_use_compiles_without_warnings(string member)
 	{
 		Assert.Empty(GetProblems(member));
@@ -85,6 +118,8 @@ public sealed class BufferCompilationTests
 		}
 		""")]
 	[InlineData("static Span<char> Get(int length) { using scoped RentedBuffer<char> buffer = new(length); return buffer.Span; }")]
+	[InlineData("static ReadOnlySpan<char> Get() { using SpanStringBuilder builder = new(stackalloc char[16]); return builder.AsSpan(); }")]
+	[InlineData("static SpanStringBuilder Get() { SpanStringBuilder builder = new(stackalloc char[16]); return builder; }")]
 	public void Memory_cannot_leave_the_method_that_it_belongs_to(string member)
 	{
 		Assert.Contains("CS8352", GetProblems(member));
