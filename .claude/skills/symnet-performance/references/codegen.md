@@ -1,10 +1,45 @@
 # JIT code generation
 
-These rules describe how RyuJIT compiles span loops, calls with structs, and throw helpers. They are one compiler's behavior, which changes between .NET releases, so confirm a claim with the disassembly of the method instead of reasoning it out. That includes whether a call is inlined, whether a bounds check is gone, and whether a change made any difference. Unless a rule says otherwise, it was measured on 2026-12-31 with .NET 11.0.1 on Windows x64.
+These rules describe how RyuJIT compiles span loops, calls with structs, and throw helpers. They are one compiler's behavior, which changes between .NET releases, so confirm a claim with the disassembly of the method instead of reasoning it out. That includes whether a call is inlined, whether a bounds check is gone, and whether a change made any difference. The rules were measured on 2026-12-31 with .NET 11.0.1 on Windows x64, both in isolated `FullOpts` code and in `Tier1` code with a profile. They hold in both unless they say otherwise. That profile came from small test loops in which rare paths were almost never or never taken, not from the server.
 
-## Look at the code
+## Choose which code to look at
 
-The normal runtime can write the disassembly of a method to a file:
+The JIT compiles the same method differently under different conditions, so decide first which code the question is about:
+
+| | Isolated `FullOpts` | `Tier1` with dynamic PGO |
+|---|---|---|
+| What it is | One fully optimized compilation, without a profile | What a warmed-up server runs, optimized with a profile that the runtime collected while the code ran |
+| Use it to | Compare two variants of a method, check whether a bounds check is gone, or find out why a call isn't inlined | Explain a benchmark result, or find out what a change does to the code that the server runs |
+| What it can't show | Anything that depends on a profile, such as inlining by call frequency, guarded devirtualization, and the placement of rarely executed code | The code that a different workload would get |
+
+Don't draw conclusions about the server from a configuration that it doesn't run in:
+
+- A finding from `FullOpts` is about code without a profile. Confirm it in `Tier1` code from a representative workload before claiming that the server has the same problem or benefits from a fix.
+- A profile describes the workload that it came from. One from the generated stress solution, or from a loop over a single converter, doesn't represent ordinary queries.
+- Code that only runs a few times, such as when a solution is loaded, may never reach `Tier1`. Neither kind of listing describes it then.
+- Fewer instructions or bytes don't prove that code is faster. Only a benchmark does.
+- When reporting a listing, name its tier, whether it had a profile, the runtime version, and the architecture.
+
+## Isolated code with JitLens
+
+JitLens is the preferred tool for isolated `FullOpts` code. It is optional and not part of this repository. The `JITLENS_PATH` environment variable contains the path of its script. If it isn't set, use a benchmark run as described below.
+
+```powershell
+& $env:JITLENS_PATH SolutionQueries FindCandidates -Target SymNet/SymNet.csproj -Inlines -OutFile .temp/dumps/
+```
+
+- It builds the project in Release, and compiles the methods in a process of its own without running them.
+- `-Inlines` also records each inlining decision, with the JIT's reason for every call that it didn't inline.
+- `-OutFile` keeps the listings in a folder that Git ignores. Without it, they are saved outside this repository. Another run moves the previous version to a `prev` folder, for comparison.
+- Code that uses static fields can contain initialization checks that a warmed-up server no longer has. `-InitStatics` shows it without them, but runs the static constructor of the type.
+- A small method is usually inlined into its callers, and doesn't exist on its own in the server. Inspect a caller to see what it costs there.
+- `Get-Help $env:JITLENS_PATH -Full` explains every parameter.
+
+JitLens can't show `Tier1` code with a profile, because it never runs the method.
+
+## Code from a benchmark run
+
+The normal runtime can write the disassembly of a method to a file while a benchmark runs. This is the way to get `Tier1` code with a profile, and the alternative to JitLens for `FullOpts` code.
 
 ```powershell
 dotnet build SymNet.Benchmarks -c Release
@@ -15,9 +50,10 @@ $env:DOTNET_JitStdOutFile = '<full path of the output file>'
 
 - Run the built program directly. With `dotnet run`, the variables also apply to the SDK. Remove them afterwards.
 - Start the pattern with `*`, because the name of a type includes its namespace. If nothing matches, there is no file.
+- To get `Tier1` code for a representative workload, replace `stress` with the path of a real solution that the user has authorized. For a JSON converter, `serialization loop <strategy>` takes a few seconds.
 - Read the last listing that says `Tier1`. The ones before it are from before the runtime optimized the method. If there is none, the method didn't run often enough.
-- For a JSON converter, `serialization loop <strategy>` runs one for long enough, and takes a few seconds.
-- `DOTNET_TieredCompilation=0` gives a single `FullOpts` listing. That is useful for comparing two variants in a throwaway project outside the repository, but it has no profile data, so the server runs different code.
+- Check the header of that listing too. `optimized using ... PGO` means that it had a profile. `No PGO data` means that it didn't, and then it's no more representative than `FullOpts`.
+- To get `FullOpts` code instead, also set `DOTNET_TieredCompilation` to `0`. For a construct that SymNet doesn't contain, use a throwaway project outside the repository that passes each method to `RuntimeHelpers.PrepareMethod`.
 
 ## Span loops
 
@@ -27,7 +63,7 @@ Three costs are easy to miss in such a loop:
 
 1. The Windows x64 calling convention passes `Span<T>` and `ReadOnlySpan<T>` parameters by reference. A write in the loop could change them as far as the JIT knows, so deriving a reference from a parameter in the loop loads its pointer again every time.
 2. An `int` index in `Unsafe.Add` costs a sign extension (`movsxd`) in each iteration.
-3. Too many values that stay in use make the JIT keep some of them on the stack instead of in registers. (Measured in July 2026 on .NET 10.)
+3. Too many values that stay in use make the JIT keep some of them on the stack instead of in registers.
 
 The fixes:
 
@@ -37,7 +73,7 @@ The fixes:
 
 ## Inlining
 
-Leave small private helpers to the JIT. It inlines them and specializes them for constant arguments. `NoInlining` on a helper that runs in every iteration replaces that with a call each time, and doesn't relieve the registers of the loop. Fewer values in use do. A smaller total size doesn't mean that the code that usually runs is smaller. (Measured 2026-07-09 on .NET 10.)
+Leave small private helpers to the JIT. It inlines them and specializes them for constant arguments. `NoInlining` on a helper that runs in every iteration replaces that with a call each time, and the values of the loop have to survive each call. The method gets smaller, but that doesn't mean that less code runs.
 
 Consider moving a rarely executed branch into a `NoInlining` helper when measurements show that this improves the code of the common path. Don't keep such a restriction only because it helped on an earlier runtime version.
 
@@ -49,8 +85,8 @@ Don't pass a struct or another local that a loop uses by `ref`, `in`, or `out` t
 
 Don't mark a helper that only throws as `NoInlining`. The JIT finds out that a call never returns by reading the helper's IL when it considers inlining it, and `NoInlining` stops it from doing that. It ignores `[DoesNotReturn]`, which is for the C# compiler.
 
-Without `NoInlining`, the helper still isn't inlined, but its call moves behind the method's `ret`, and the JIT knows that the check holds after it. With `NoInlining`, the JIT expects the call to return. The call stays on the common path, values have to survive it, and a bounds check that the helper's condition makes unnecessary comes back.
+Without `NoInlining`, the helper still isn't inlined, but its call moves behind the method's `ret`, and the JIT knows that the check holds after it. With `NoInlining`, the JIT expects the call to return. Values that are used later have to survive it, which costs every call of the method, and a bounds check that the helper's condition makes unnecessary comes back. Without a profile, the call also stays on the common path. A profile moves it away, but the other costs remain.
 
-- **Keep the helper small.** The JIT doesn't read the IL of a helper that is too large to inline, which has the same effect as `NoInlining`. An interpolated message with three values still fits, but one with nine doesn't. Build a long message in a method of its own that returns it.
-- **Exception: a guard method that returns nothing and runs as a call of its own.** `NoInlining` on its throw helper makes it smaller, because the guard can jump to the helper and doesn't need a stack frame. A guard that returns a value gets larger instead. If the guard is inlined, look at its caller to decide.
+- **The size of the helper rarely matters.** The JIT doesn't read the IL of a helper above a size limit, which has the same effect as `NoInlining`. With a profile, the limit is roughly 1,000 bytes of IL, so even a long interpolated message fits. Don't restructure a helper for the server because of it. Without a profile, the limit is roughly 130 bytes, which an interpolated message with about six values exceeds. Only for code that never gets a profile, such as a method with `AggressiveOptimization`, build such a message in a method of its own that returns it.
+- **Exception: a guard method that returns nothing and runs as a call of its own.** `NoInlining` on its throw helper makes it smaller, because the guard can jump to the helper and doesn't need a stack frame. That has no effect if the guard itself is marked `NoInlining`, and a guard that returns a value gets larger instead. If the guard is inlined, look at its caller to decide.
 - **In generic code, keep the type parameter out of the throw path.** All reference types share one compilation. A generic helper or a `typeof(T)` makes it store the generic context on the stack in every call, including those that don't throw. Call a helper that isn't generic.
