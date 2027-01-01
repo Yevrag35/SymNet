@@ -158,8 +158,8 @@ public sealed class SolutionTools
 		to find such calls. The search covers one target framework of the symbol's project and the projects that reference
 		it.
 		Code that doesn't compile can hide references. Set includeUnresolved to true to also list the places that use the
-		same name without the compiler knowing what it refers to. Text in strings, and uses through reflection, are never
-		found.
+		same name without the compiler knowing what it refers to. Text in strings, uses through reflection, and crefs in XML
+		files that documentation includes are never found.
 		""")]
 	public Task<ReferencesResult> FindReferencesAsync(
 		[Description("The id object of a type or a member, copied unchanged from another result. For a member from get_type_members, replace the documentationId in the id object of its type with that of the member.")] SymbolIdentity symbolId,

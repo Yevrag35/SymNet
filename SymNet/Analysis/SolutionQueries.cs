@@ -234,6 +234,43 @@ public static partial class SolutionQueries
 	}
 
 	/// <summary>
+	/// Adds the types in a namespace or a type that have a documentation ID.
+	/// </summary>
+	/// <param name="types">The types to add to.</param>
+	/// <param name="container">The namespace or the type that contains them, at any depth.</param>
+	/// <param name="documentationId">The documentation comment ID.</param>
+	/// <param name="start">The position in the ID where the part after the name of the container starts.</param>
+	/// <returns>The types with those that were found.</returns>
+	private static OneOrListOf<ISymbol> AddTypes(
+		OneOrListOf<ISymbol> types,
+		INamespaceOrTypeSymbol container,
+		string documentationId,
+		int start)
+	{
+		int end = documentationId.IndexOf('.', start);
+		ReadOnlySpan<char> name = end < 0 ? documentationId.AsSpan(start) : documentationId.AsSpan(start, end - start);
+		int arity = name.IndexOf('`');
+		foreach (ISymbol member in container.GetMembers((arity < 0 ? name : name[..arity]).ToString()))
+		{
+			if (member is not INamespaceOrTypeSymbol inner)
+			{
+				continue;
+			}
+
+			if (end >= 0)
+			{
+				types = AddTypes(types, inner, documentationId, end + 1);
+			}
+			else if (inner.GetDocumentationCommentId() == documentationId)
+			{
+				types = types.Add(inner);
+			}
+		}
+
+		return types;
+	}
+
+	/// <summary>
 	/// Determines whether the documentation ID of a member can contain a name.
 	/// </summary>
 	/// <remarks>
@@ -260,13 +297,30 @@ public static partial class SolutionQueries
 	}
 
 	/// <summary>
+	/// Determines whether a documentation ID that someone wrote can mean a symbol.
+	/// </summary>
+	/// <param name="documentationId">The documentation comment ID.</param>
+	/// <param name="symbol">The symbol.</param>
+	/// <returns>
+	/// <see langword="true"/> if it is the symbol's own ID, or that of a conversion without the type that it returns; otherwise,
+	/// <see langword="false"/>.
+	/// </returns>
+	private static bool CanMean(string documentationId, ISymbol symbol)
+	{
+		return symbol.GetDocumentationCommentId() is string id
+			&& id.StartsWith(documentationId, StringComparison.Ordinal)
+			&& (id.Length == documentationId.Length || id[documentationId.Length] == '~');
+	}
+
+	/// <summary>
 	/// Finds the types or members that a project declares with a documentation ID.
 	/// </summary>
 	/// <param name="compilation">The project's compilation.</param>
 	/// <param name="documentationId">The documentation comment ID.</param>
 	/// <param name="includeReferences">
-	/// <see langword="true"/> to also search everything that the project refers to, where unrelated types can have the same ID;
-	/// otherwise, <see langword="false"/>.
+	/// <see langword="true"/> to find everything that the ID can mean in a comment of the project. That includes what the project
+	/// refers to, where unrelated types can have the same ID, what the compiler adds, such as a constructor, and a conversion whose
+	/// ID lacks the type that it returns. Otherwise, <see langword="false"/>.
 	/// </param>
 	/// <returns>
 	/// The types or members. In code that compiles, more than one can only have the same ID if they are in types with
@@ -280,13 +334,23 @@ public static partial class SolutionQueries
 		OneOrListOf<ISymbol> symbols = default;
 		if (documentationId.StartsWith("T:", StringComparison.Ordinal))
 		{
-			// Roslyn's lookup always searches the referenced assemblies too.
+			// Roslyn's lookup always searches the referenced assemblies too. It also ignores whatever follows the part of an ID that
+			// it understands, so it finds Box for T:Box{System.Int32}.
 			foreach (ISymbol symbol in DocumentationCommentId.GetSymbolsForDeclarationId(documentationId, compilation))
 			{
 				if (symbol is INamedTypeSymbol
-					&& (includeReferences || SymbolEqualityComparer.Default.Equals(symbol.ContainingAssembly, compilation.Assembly)))
+					&& (includeReferences || SymbolEqualityComparer.Default.Equals(symbol.ContainingAssembly, compilation.Assembly))
+					&& symbol.GetDocumentationCommentId() == documentationId)
 				{
 					symbols = symbols.Add(symbol);
+				}
+			}
+
+			if (includeReferences)
+			{
+				foreach (IAssemblySymbol assembly in GetAliasedAssemblies(compilation))
+				{
+					symbols = AddTypes(symbols, assembly.GlobalNamespace, documentationId, start: 2);
 				}
 			}
 
@@ -301,9 +365,12 @@ public static partial class SolutionQueries
 		{
 			foreach (ISymbol type in FindDeclaredSymbols(compilation, $"T:{name[2..end]}", includeReferences))
 			{
-				foreach (ISymbol member in GetWrittenMembers((INamedTypeSymbol)type))
+				foreach (ISymbol member in GetWrittenMembers((INamedTypeSymbol)type, includeAdded: includeReferences))
 				{
-					if (CanBeNamed(member, name[(end + 1)..]) && member.GetDocumentationCommentId() == documentationId)
+					if (CanBeNamed(member, name[(end + 1)..])
+						&& (includeReferences
+							? CanMean(documentationId, member)
+							: member.GetDocumentationCommentId() == documentationId))
 					{
 						symbols = symbols.Add(member);
 					}
@@ -317,6 +384,28 @@ public static partial class SolutionQueries
 		}
 
 		return symbols;
+	}
+
+	/// <summary>
+	/// Gets the assemblies that code can only refer to through an extern alias.
+	/// </summary>
+	/// <remarks>
+	/// Roslyn leaves them out when it looks for a documentation ID. An ID has no place for the alias, so it can still mean one of
+	/// their types.
+	/// </remarks>
+	/// <param name="compilation">The compilation of a project.</param>
+	/// <returns>The assemblies, which nearly every project has none of.</returns>
+	private static IEnumerable<IAssemblySymbol> GetAliasedAssemblies(Compilation compilation)
+	{
+		foreach (MetadataReference reference in compilation.References)
+		{
+			if (reference.Properties.Aliases is { IsDefaultOrEmpty: false } aliases
+				&& !aliases.Contains(MetadataReferenceProperties.GlobalAlias)
+				&& compilation.GetAssemblyOrModuleSymbol(reference) is IAssemblySymbol assembly)
+			{
+				yield return assembly;
+			}
+		}
 	}
 
 	/// <summary>
@@ -447,8 +536,11 @@ public static partial class SolutionQueries
 	/// Gets the members that a type declares in source, including those in its extension blocks.
 	/// </summary>
 	/// <param name="type">The type.</param>
+	/// <param name="includeAdded">
+	/// <see langword="true"/> to also get accessors, and the members that the compiler adds; otherwise, <see langword="false"/>.
+	/// </param>
 	/// <returns>The members, in the order that the compiler reports them.</returns>
-	private static IEnumerable<ISymbol> GetWrittenMembers(INamedTypeSymbol type)
+	private static IEnumerable<ISymbol> GetWrittenMembers(INamedTypeSymbol type, bool includeAdded = false)
 	{
 		foreach (ISymbol member in type.GetMembers())
 		{
@@ -457,13 +549,13 @@ public static partial class SolutionQueries
 			{
 				foreach (ISymbol extension in block.GetMembers())
 				{
-					if (IsWrittenInSource(extension))
+					if (includeAdded || IsWrittenInSource(extension))
 					{
 						yield return extension;
 					}
 				}
 			}
-			else if (IsWrittenInSource(member))
+			else if (includeAdded || IsWrittenInSource(member))
 			{
 				yield return member;
 			}

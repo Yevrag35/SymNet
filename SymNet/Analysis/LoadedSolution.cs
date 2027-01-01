@@ -43,6 +43,15 @@ public sealed class LoadedSolution : IDisposable
 	internal ImmutableArray<AdditionalReference> BracketReferences { get; set; }
 
 	/// <summary>
+	/// Gets or sets the crefs that are written as the documentation ID of something that the solution declares.
+	/// </summary>
+	/// <remarks>
+	/// Several searches can set this at once. The solution never changes, so they can only find the same crefs.
+	/// </remarks>
+	/// <value>The crefs, or an uninitialized array if no search has looked for them yet.</value>
+	internal ImmutableArray<IdCref> IdCrefs { get; set; }
+
+	/// <summary>
 	/// Gets the files that have changed since the solution was loaded, as far as the last check found out.
 	/// </summary>
 	/// <value>

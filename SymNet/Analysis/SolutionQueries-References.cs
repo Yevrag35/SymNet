@@ -106,6 +106,7 @@ public static partial class SolutionQueries
 			await FindBracketReferencesAsync(loaded, id, symbol, cancellationToken).ConfigureAwait(false);
 		additional.AddRange(
 			await FindDocumentationReferencesAsync(loaded, project, id, symbol, cancellationToken).ConfigureAwait(false));
+		additional.AddRange(await FindIdReferencesAsync(loaded, project, id, symbol, cancellationToken).ConfigureAwait(false));
 
 		(int total, ReadOnlyMemory<FoundReference> references) = await CollectAsync(
 			loaded,

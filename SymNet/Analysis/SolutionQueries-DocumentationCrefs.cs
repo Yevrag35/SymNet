@@ -350,20 +350,6 @@ public static partial class SolutionQueries
 		}
 
 		/// <summary>
-		/// Determines whether a symbol is something that documentation is about.
-		/// </summary>
-		/// <param name="symbol">The symbol that a cref refers to.</param>
-		/// <returns>
-		/// <see langword="false"/> if it is a namespace, a type parameter, or a type that doesn't exist; otherwise,
-		/// <see langword="true"/>.
-		/// </returns>
-		private static bool IsTypeOrMember(ISymbol symbol)
-		{
-			return symbol is INamedTypeSymbol { TypeKind: not TypeKind.Error }
-				or IMethodSymbol or IPropertySymbol or IFieldSymbol or IEventSymbol;
-		}
-
-		/// <summary>
 		/// Determines whether a cref is the name of a type parameter that the documented symbol can use.
 		/// </summary>
 		/// <remarks>
@@ -587,27 +573,6 @@ public static partial class SolutionQueries
 		}
 
 		/// <summary>
-		/// Finds the types or members with a documentation ID.
-		/// </summary>
-		/// <param name="id">The ID.</param>
-		/// <returns>
-		/// The types or members that the documented project declares or refers to. An unrelated one can have the same ID.
-		/// </returns>
-		private OneOrListOf<ISymbol> FindById(string id)
-		{
-			OneOrListOf<ISymbol> symbols = default;
-			foreach (ISymbol symbol in DocumentationCommentId.GetSymbolsForDeclarationId(id, _compilation))
-			{
-				if (IsTypeOrMember(symbol))
-				{
-					symbols = symbols.Add(symbol);
-				}
-			}
-
-			return symbols.Count > 0 ? symbols : FindDeclaredSymbols(_compilation, id, includeReferences: true);
-		}
-
-		/// <summary>
 		/// Gets the instance that represents an ambiguous cref, which all crefs with the same candidates share.
 		/// </summary>
 		/// <param name="definitions">The candidates.</param>
@@ -693,9 +658,12 @@ public static partial class SolutionQueries
 				{
 					switch (node)
 					{
-						case XmlCrefAttributeSyntax:
-						case XmlTextAttributeSyntax { Name: { Prefix: null, LocalName.ValueText: "cref" } }:
-							crefs.Add((XmlAttributeSyntax)node);
+						case XmlCrefAttributeSyntax cref:
+							crefs.Add(cref);
+							break;
+
+						case XmlTextAttributeSyntax attribute when IsIdCref(attribute):
+							crefs.Add(attribute);
 							break;
 
 						case XmlEmptyElementSyntax { Name: XmlNameSyntax name } empty when IsInclude(name):
@@ -816,12 +784,12 @@ public static partial class SolutionQueries
 				}
 
 				// No tool is about namespaces, and other tools have IDs of their own that the compiler doesn't know.
-				if (id is not ['T' or 'M' or 'P' or 'F' or 'E', ':', ..])
+				if (!IsSymbolId(id))
 				{
 					return;
 				}
 
-				symbols = this.FindById(id);
+				symbols = FindById(_compilation, id);
 				if (symbols.Count == 0)
 				{
 					this.AddUnresolved(id);

@@ -105,10 +105,13 @@ public static partial class SolutionQueries
 			MethodKind: MethodKind.Conversion or MethodKind.Destructor or MethodKind.UserDefinedOperator,
 		};
 		Accessibility accessibility = GetCrefAccessibility(symbol);
-		Dictionary<ProjectId, ISymbol> requested = isAlwaysMissed ? new() { [owner.Id] = symbol } : [];
-		if (accessibility == Accessibility.Internal || (isAlwaysMissed && accessibility == Accessibility.Public))
+		Dictionary<ProjectId, ISymbol> requested =
+			accessibility == Accessibility.Internal || (isAlwaysMissed && accessibility == Accessibility.Public)
+				? await FindInDependentProjectsAsync(loaded, owner, id, symbol, cancellationToken).ConfigureAwait(false)
+				: [];
+		if (isAlwaysMissed)
 		{
-			await AddDependentProjectsAsync().ConfigureAwait(false);
+			requested.Add(owner.Id, symbol);
 		}
 
 		if (requested.Count == 0)
@@ -204,39 +207,6 @@ public static partial class SolutionQueries
 
 		return found;
 
-		// Roslyn can give a project symbols of its own for what another one declares, so each has to be compared with its own.
-		async Task AddDependentProjectsAsync()
-		{
-			INamedTypeSymbol type = symbol as INamedTypeSymbol ?? symbol.ContainingType;
-			if (type.TypeKind == TypeKind.Extension)
-			{
-				type = type.ContainingType;
-			}
-
-			foreach ((IAssemblySymbol assembly, INamedTypeSymbol sameType) in
-				await FindDependentAssembliesAsync(loaded, owner, type, cancellationToken).ConfigureAwait(false))
-			{
-				ProjectId project = loaded.Solution.GetProject(assembly, cancellationToken)!.Id;
-				if (project != owner.Id && (symbol is INamedTypeSymbol ? sameType : FindSameMember(sameType)) is ISymbol same)
-				{
-					requested.Add(project, same);
-				}
-			}
-		}
-
-		ISymbol? FindSameMember(INamedTypeSymbol type)
-		{
-			foreach (ISymbol member in GetWrittenMembers(type))
-			{
-				if (member.MetadataName == symbol.MetadataName && member.GetDocumentationCommentId() == id.DocumentationId)
-				{
-					return member;
-				}
-			}
-
-			return null;
-		}
-
 		static bool RefersTo(SymbolInfo info, ISymbol target)
 		{
 			if (info.Symbol is ISymbol only)
@@ -253,6 +223,59 @@ public static partial class SolutionQueries
 			}
 
 			return false;
+		}
+	}
+
+	/// <summary>
+	/// Finds what a type or a member is to each of the other projects whose code can refer to it.
+	/// </summary>
+	/// <remarks>
+	/// Roslyn can give a project symbols of its own for what another one declares, so what it refers to has to be compared with
+	/// those.
+	/// </remarks>
+	/// <param name="loaded">The solution to search.</param>
+	/// <param name="owner">The project that declares the symbol.</param>
+	/// <param name="id">The identity of the type or the member.</param>
+	/// <param name="symbol">The type or the member, which isn't an extension block.</param>
+	/// <param name="cancellationToken">The token that cancels the search.</param>
+	/// <returns>The symbols by project, without the project that declares the type or the member.</returns>
+	private static async Task<Dictionary<ProjectId, ISymbol>> FindInDependentProjectsAsync(
+		LoadedSolution loaded,
+		Project owner,
+		SymbolIdentity id,
+		ISymbol symbol,
+		CancellationToken cancellationToken)
+	{
+		INamedTypeSymbol type = symbol as INamedTypeSymbol ?? symbol.ContainingType;
+		if (type.TypeKind == TypeKind.Extension)
+		{
+			type = type.ContainingType;
+		}
+
+		Dictionary<ProjectId, ISymbol> symbols = [];
+		foreach ((IAssemblySymbol assembly, INamedTypeSymbol sameType) in
+			await FindDependentAssembliesAsync(loaded, owner, type, cancellationToken).ConfigureAwait(false))
+		{
+			ProjectId project = loaded.Solution.GetProject(assembly, cancellationToken)!.Id;
+			if (project != owner.Id && (symbol is INamedTypeSymbol ? sameType : FindSameMember(sameType)) is ISymbol same)
+			{
+				symbols.Add(project, same);
+			}
+		}
+
+		return symbols;
+
+		ISymbol? FindSameMember(INamedTypeSymbol type)
+		{
+			foreach (ISymbol member in GetWrittenMembers(type))
+			{
+				if (member.MetadataName == symbol.MetadataName && member.GetDocumentationCommentId() == id.DocumentationId)
+				{
+					return member;
+				}
+			}
+
+			return null;
 		}
 	}
 
