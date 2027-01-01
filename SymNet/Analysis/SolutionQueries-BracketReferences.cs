@@ -10,7 +10,7 @@ namespace SymNet.Analysis;
 public static partial class SolutionQueries
 {
 	/// <summary>
-	/// Adds the members that a list pattern uses.
+	/// Adds the members that the compiler chose for a list pattern, whether the code calls them or not.
 	/// </summary>
 	/// <param name="found">The collection to add to.</param>
 	/// <param name="document">The document that contains the list pattern.</param>
@@ -18,25 +18,27 @@ public static partial class SolutionQueries
 	private static void AddListPattern(ConcurrentBag<FoundBracket> found, Document document, IListPatternOperation list)
 	{
 		int start = list.Syntax.SpanStart;
-		if (list.LengthSymbol is not null && ListPatternUses.ReadsLength(list))
-		{
-			found.Add(new FoundBracket(document, start, list.LengthSymbol, ReferenceUsage.Read, IsImplicit: true));
-		}
-
-		if (list.IndexerSymbol is not null && ListPatternUses.ReadsElement(list))
-		{
-			found.Add(new FoundBracket(document, start, list.IndexerSymbol, ReferenceUsage.Read, IsImplicit: true));
-		}
-
+		Add(list.LengthSymbol, start, ListPatternUses.ReadsLength(list));
+		Add(list.IndexerSymbol, start, ListPatternUses.ReadsElement(list));
 		foreach (IPatternOperation pattern in list.Patterns)
 		{
-			if (pattern is ISlicePatternOperation { SliceSymbol: ISymbol member } slice && ListPatternUses.TakesSlice(list, slice))
+			if (pattern is ISlicePatternOperation slice)
 			{
+				Add(slice.SliceSymbol, slice.Syntax.SpanStart, ListPatternUses.TakesSlice(list, slice));
+			}
+		}
+
+		// The compiler doesn't choose a member for an array, or for a slice without a pattern.
+		void Add(ISymbol? member, int position, bool isCalled)
+		{
+			if (member is not null)
+			{
+				ReferenceUsage usage = member is IMethodSymbol ? ReferenceUsage.Call : ReferenceUsage.Read;
 				found.Add(new FoundBracket(
 					document,
-					slice.Syntax.SpanStart,
+					position,
 					member,
-					member is IMethodSymbol ? ReferenceUsage.Call : ReferenceUsage.Read,
+					isCalled ? usage : ReferenceUsage.PatternDependency,
 					IsImplicit: true));
 			}
 		}
@@ -125,9 +127,14 @@ public static partial class SolutionQueries
 					found.Add(new FoundBracket(document, start, indexer, UsageClassifier.GetIndexerUsage(arguments), IsImplicit: false));
 				}
 
-				if (operation is IImplicitIndexerReferenceOperation pattern && ReadsLength(pattern.Argument))
+				if (operation is IImplicitIndexerReferenceOperation pattern)
 				{
-					found.Add(new FoundBracket(document, start, pattern.LengthSymbol, ReferenceUsage.Read, IsImplicit: true));
+					found.Add(new FoundBracket(
+						document,
+						start,
+						pattern.LengthSymbol,
+						ReadsLength(pattern.Argument) ? ReferenceUsage.Read : ReferenceUsage.PatternDependency,
+						IsImplicit: true));
 				}
 			}
 		}).ConfigureAwait(false);

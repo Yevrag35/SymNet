@@ -144,6 +144,9 @@ public sealed class SolutionTools
 		its usage, such as Call, Read, Write, ReadWrite, Create, BaseType, or ParameterType. These appear only when they
 		are true: isImplicit marks a use that the source doesn't name, such as Dispose in a using statement or Slice in
 		items[1..3], and isCandidate marks code with an error that might refer to something else.
+		The usage PatternDependency is neither a read nor a call. The compiler chose the member so that an index, a range, or
+		a list pattern works there, but the code doesn't call it, such as Length in items[1..3]. Look at these places before
+		you remove or change the member. They can stop compiling, or use another member that fits, such as Count, instead.
 		Only references to exactly this symbol are included. For a member, relatedMembers lists what it implements or
 		overrides, and what implements or overrides it. Those without a project are declared outside the solution. A call
 		to a member that it implements or overrides can also run this one, so call this again with the ids of those members

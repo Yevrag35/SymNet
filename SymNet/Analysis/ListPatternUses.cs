@@ -10,11 +10,13 @@ namespace SymNet.Analysis;
 /// <para>
 /// For every list pattern, the compiler chooses a <c>Length</c> or <c>Count</c> property and an indexer, and for every part
 /// that <c>..</c> captures, something to slice with. The code only calls them as far as it has to. <c>[_, ..]</c> reads the
-/// length but no element, and <c>[..]</c> doesn't use anything.
+/// length but no element, and <c>[..]</c> doesn't use anything. The pattern still depends on all of these members, because
+/// the compiler needs them to apply it to the type.
 /// </para>
 /// <para>
-/// Each pattern is looked at on its own. The compiler can leave out more than this does when it can prove a result, such as
-/// for <c>[&gt; 1 or &lt;= 1]</c>, or when an earlier case of the same <see langword="switch"/> already read a value.
+/// This says what a pattern needs by itself, and not what happens when the code runs. The compiler can leave out more when it
+/// can prove a result, such as for <c>[&gt; 1 or &lt;= 1]</c>, or when an earlier case of the same <see langword="switch"/>
+/// already read a value.
 /// </para>
 /// </remarks>
 internal static class ListPatternUses

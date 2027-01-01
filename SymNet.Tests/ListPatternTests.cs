@@ -1,4 +1,9 @@
+using System.Text.Json;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+using Microsoft.CodeAnalysis.Operations;
 using SymNet.Analysis;
+using SymNet.Mcp;
 
 namespace SymNet.Tests;
 
@@ -60,12 +65,73 @@ public sealed class ListPatternTests
 				from container in file.Containers
 				where container.DocumentationId is not null
 					&& container.DocumentationId.StartsWith("M:Contracts.GaugeUses.", StringComparison.Ordinal)
+					&& container.References.Any(static each => each.Usage != ReferenceUsage.PatternDependency)
 				select $"{container.DocumentationId!.Split('.')[2].Split('(')[0]}: {member}");
 		}
 
 		Assert.Equal(78, patterns);
 		Assert.Equal([], expected.Except(actual));
 		Assert.Equal([], actual.Except(expected));
+	}
+
+	[Fact]
+	public async Task Every_member_that_the_compiler_chooses_is_found_once_for_each_pattern()
+	{
+		Project project = _loaded.Solution.Projects.Single(each => _loaded.GetIdentity(each) == s_contracts);
+		Compilation compilation = (await project.GetCompilationAsync(TestContext.Current.CancellationToken))!;
+		SyntaxTree tree = compilation.SyntaxTrees.Single(static each => Path.GetFileName(each.FilePath) == "Gauges.cs");
+		SemanticModel model = compilation.GetSemanticModel(tree);
+		List<string> expected = [];
+		HashSet<string> members = [];
+		foreach (ListPatternSyntax syntax in (await tree.GetRootAsync(TestContext.Current.CancellationToken)).DescendantNodes().OfType<ListPatternSyntax>())
+		{
+			IListPatternOperation list = (IListPatternOperation)model.GetOperation(syntax, TestContext.Current.CancellationToken)!;
+			Add(list.LengthSymbol, syntax);
+			Add(list.IndexerSymbol, syntax);
+			foreach (ISlicePatternOperation slice in list.Patterns.OfType<ISlicePatternOperation>())
+			{
+				Add(slice.SliceSymbol, slice.Syntax);
+			}
+		}
+
+		List<string> actual = [];
+		foreach (string member in members)
+		{
+			actual.AddRange(
+				from each in (await this.FindAsync(s_contracts, member)).Projects
+				from file in each.Files
+				where file.File == "Contracts/Gauges.cs"
+				from container in file.Containers
+				from reference in container.References
+				where reference.IsImplicit
+				select $"{reference.Line}:{reference.Column} {member}");
+		}
+
+		Assert.Equal(expected.Order(StringComparer.Ordinal), actual.Order(StringComparer.Ordinal));
+
+		void Add(ISymbol? member, SyntaxNode syntax)
+		{
+			if (member is not null)
+			{
+				string id = member.OriginalDefinition.GetDocumentationCommentId()!;
+				FileLinePositionSpan span = tree.GetLineSpan(syntax.Span);
+				_ = members.Add(id);
+				expected.Add($"{span.StartLinePosition.Line + 1}:{span.StartLinePosition.Character + 1} {id}");
+			}
+		}
+	}
+
+	[Fact]
+	public async Task Pattern_dependencies_are_named_in_JSON_and_stay_implicit()
+	{
+		ReferencesResult result = await this.FindAsync(s_contracts, "P:Contracts.Dial.Item(System.Index)");
+
+		string json = JsonSerializer.Serialize(result, SolutionTools.SerializerOptions);
+
+		Assert.Contains("\"usage\":\"PatternDependency\",\"text\":\"&& dial is [.. { Size: 2 }, _])\",\"isImplicit\":true}", json);
+		ReferencesResult read = JsonSerializer.Deserialize<ReferencesResult>(json, SolutionTools.SerializerOptions)!;
+		Assert.Equal(result.TotalReferences, read.TotalReferences);
+		Assert.Equal(GetUsesInModels(result), GetUsesInModels(read));
 	}
 
 	[Theory]
@@ -78,12 +144,14 @@ public sealed class ListPatternTests
 		"30:6 Read: [4],")]
 	[InlineData(
 		"P:Contracts.Gauge.Item(System.Int32)",
+		"11:4 PatternDependency: [] => \"empty\",",
 		"12:4 Read: [1, 2, ..] => \"start\",",
+		"13:4 PatternDependency: [_, .. var rest] => $\"{rest.Size}\",",
 		"20:24 Read: if (any is Gauge and [.., 3]",
 		"30:6 Read: [4],")]
 	[InlineData("M:Contracts.Gauge.Slice(System.Int32,System.Int32)", "13:8 Call: [_, .. var rest] => $\"{rest.Size}\",")]
 	[InlineData("P:Contracts.Dial.Length", "21:15 Read: && dial is [.. { Size: 2 }, _])")]
-	[InlineData("P:Contracts.Dial.Item(System.Index)")]
+	[InlineData("P:Contracts.Dial.Item(System.Index)", "21:15 PatternDependency: && dial is [.. { Size: 2 }, _])")]
 	[InlineData("P:Contracts.Dial.Item(System.Range)", "21:16 Read: && dial is [.. { Size: 2 }, _])")]
 	[InlineData("P:Contracts.Shelf.Count", "29:9 Read: and [")]
 	[InlineData("P:Contracts.Shelf.Item(System.Int32)", "29:9 Read: and [")]

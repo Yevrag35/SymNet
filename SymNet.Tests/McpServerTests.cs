@@ -377,6 +377,19 @@ public sealed class McpServerTests : IClassFixture<McpServerTests.ConnectedClien
 	}
 
 	[Fact]
+	public async Task Client_is_told_that_a_pattern_dependency_is_not_a_call()
+	{
+		IList<McpClientTool> tools = await _client.ListToolsAsync(
+			cancellationToken: TestContext.Current.CancellationToken);
+		string description = tools.Single(static tool => tool.Name == "find_references").Description.ReplaceLineEndings(" ");
+
+		Assert.Contains($"{nameof(ReferenceUsage.PatternDependency)} is neither a read nor a call", description);
+
+		// Removing the member doesn't have to break the code.
+		Assert.Contains("can stop compiling, or use another member that fits", description);
+	}
+
+	[Fact]
 	public async Task Client_is_told_that_no_load_problems_does_not_mean_that_the_solution_compiles()
 	{
 		IList<McpClientTool> tools = await _client.ListToolsAsync(

@@ -117,6 +117,7 @@ internal sealed class Utf8SwitchConverter : HandWrittenConverter
 			case ReferenceUsage.Using: name = "Using"u8; break;
 			case ReferenceUsage.NameOf: name = "NameOf"u8; break;
 			case ReferenceUsage.Documentation: name = "Documentation"u8; break;
+			case ReferenceUsage.PatternDependency: name = "PatternDependency"u8; break;
 			case ReferenceUsage.Unknown: name = "Unknown"u8; break;
 			default:
 				writer.WriteNumberValue((int)value);
@@ -170,6 +171,7 @@ internal sealed class EncodedTableConverter : HandWrittenConverter
 			JsonEncodedText.Encode("Using"u8),
 			JsonEncodedText.Encode("NameOf"u8),
 			JsonEncodedText.Encode("Documentation"u8),
+			JsonEncodedText.Encode("PatternDependency"u8),
 			JsonEncodedText.Encode("Unknown"u8),
 		];
 	}
@@ -227,6 +229,7 @@ internal sealed class RawSwitchConverter : HandWrittenConverter
 			case ReferenceUsage.Using: name = "\"Using\""u8; break;
 			case ReferenceUsage.NameOf: name = "\"NameOf\""u8; break;
 			case ReferenceUsage.Documentation: name = "\"Documentation\""u8; break;
+			case ReferenceUsage.PatternDependency: name = "\"PatternDependency\""u8; break;
 			case ReferenceUsage.Unknown: name = "\"Unknown\""u8; break;
 			default:
 				writer.WriteNumberValue((int)value);
@@ -247,7 +250,7 @@ internal sealed class RawSwitchConverter : HandWrittenConverter
 /// </remarks>
 internal sealed class RawBlobConverter : HandWrittenConverter
 {
-	private const int COUNT = 28;
+	private const int COUNT = 29;
 
 	/// <summary>
 	/// Gets the names with their quotes, in the order of the values.
@@ -257,7 +260,7 @@ internal sealed class RawBlobConverter : HandWrittenConverter
 		"\"Other\"\"Call\"\"MethodGroup\"\"Read\"\"Write\"\"ReadWrite\"\"Subscribe\"\"Unsubscribe\""u8
 		+ "\"Create\"\"CreateArray\"\"BaseType\"\"TypeArgument\"\"Constraint\"\"ParameterType\"\"ReturnType\""u8
 		+ "\"MemberType\"\"VariableType\"\"Cast\"\"TypeCheck\"\"Catch\"\"TypeOf\"\"Attribute\"\"MemberAccess\""u8
-		+ "\"ExplicitImplementation\"\"Using\"\"NameOf\"\"Documentation\"\"Unknown\""u8;
+		+ "\"ExplicitImplementation\"\"Using\"\"NameOf\"\"Documentation\"\"PatternDependency\"\"Unknown\""u8;
 
 	/// <summary>
 	/// Gets the position of each name, followed by the position after the last one.
@@ -266,7 +269,7 @@ internal sealed class RawBlobConverter : HandWrittenConverter
 	private static ReadOnlySpan<ushort> _starts =>
 	[
 		0, 7, 13, 26, 32, 39, 50, 61, 74, 82, 95, 105, 119, 131, 146, 158, 170, 184, 190, 201, 208, 216, 227, 241, 265, 272,
-		280, 295, 304,
+		280, 295, 314, 323,
 	];
 
 	/// <inheritdoc/>

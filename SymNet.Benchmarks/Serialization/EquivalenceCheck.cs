@@ -90,8 +90,9 @@ internal static class EquivalenceCheck
 	/// <returns>The conversions, each of which returns the JSON that it wrote or a description of the value that it read.</returns>
 	private static IEnumerable<(string What, Func<JsonSerializerOptions, string> Convert)> GetConversions()
 	{
-		foreach (ReferenceUsage usage in (ReferenceUsage[])[.. Enum.GetValues<ReferenceUsage>(), (ReferenceUsage)28, (ReferenceUsage)(-1),
-			(ReferenceUsage)int.MinValue, (ReferenceUsage)int.MaxValue])
+		// The last name belongs to the highest value, so the one after it has none.
+		foreach (ReferenceUsage usage in (ReferenceUsage[])[.. Enum.GetValues<ReferenceUsage>(), ReferenceUsage.Unknown + 1,
+			(ReferenceUsage)(-1), (ReferenceUsage)int.MinValue, (ReferenceUsage)int.MaxValue])
 		{
 			yield return ($"value {usage}", options => JsonSerializer.Serialize(usage, options));
 			yield return ($"array of {usage}", options => JsonSerializer.Serialize<ReferenceUsage[]>([usage, usage], options));

@@ -146,6 +146,16 @@ public enum ReferenceUsage
 	Documentation,
 
 	/// <summary>
+	/// A member that the compiler chose so that an index, a range, or a list pattern applies to a type, but that the code
+	/// doesn't call for it, such as <c>Length</c> in <c>buffer[1..3]</c>.
+	/// </summary>
+	/// <remarks>
+	/// This is a relationship at compile time. Without the member, the compiler can choose another one that applies, such as
+	/// <c>Count</c> instead of <c>Length</c>, or report an error.
+	/// </remarks>
+	PatternDependency,
+
+	/// <summary>
 	/// A use of a field, property, or event that can be a read, a write, or both, because SymNet had no way to find out which.
 	/// <see cref="ReferencesResult.Limitations"/> says why.
 	/// </summary>

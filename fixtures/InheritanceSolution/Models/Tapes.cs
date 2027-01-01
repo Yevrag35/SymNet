@@ -65,6 +65,7 @@ public class TapeUses
 	{
 		_ = roll[^1];
 		_ = roll[1..];
+		_ = roll[1..3];
 	}
 
 	public void Extend(Strip strip, Band<int> band, Ribbon ribbon)

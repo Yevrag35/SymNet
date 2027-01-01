@@ -1,6 +1,8 @@
 using System.Runtime.Loader;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
 using Microsoft.CodeAnalysis.Emit;
+using Microsoft.CodeAnalysis.Operations;
 using SymNet.Analysis;
 
 namespace SymNet.Tests;
@@ -73,24 +75,30 @@ public sealed class ImplicitIndexingTests
 	}
 
 	[Fact]
-	public async Task Length_is_only_used_where_the_code_reads_it()
+	public async Task Length_is_only_read_where_the_code_needs_it()
 	{
-		// Numbers that count from the start don't need it, such as those in tape[1..3].
+		// The compiler always chooses it, but numbers that count from the start don't need it, such as those in tape[1..3].
 		Assert.Equal(
 			[
 				"Read: public Tape Slice(int start) => this.Slice(start, this.Length - start);",
+				"PatternDependency (implicit): _ = tape[1..3];",
 				"Read (implicit): _ = tape[2..];",
 				"Read (implicit): _ = tape[range];",
 				"Read (implicit): _ = tape[s_middle];",
+				"PatternDependency (implicit): _ = other?[..4];",
+				"PatternDependency (implicit): _ = other?[..5].Number;",
 				"Read (implicit): _ = tape[1..][2..3];",
+				"PatternDependency (implicit): _ = tape[1..][2..3];",
 				"Read (implicit): _ = tape[^1];",
 				"Read (implicit): _ = tape[index];",
+				"PatternDependency (implicit): _ = tape[(Index)2];",
 				"Read (implicit): _ = tape[^tape.Length];",
 				"Read: _ = tape[^tape.Length];",
 				"Read (implicit): tape[^3] = tape;",
 				"Read (implicit): _ = other?[^5];",
 				"Read (implicit): _ = other?[^6].Number;",
 				"Read (implicit): other?[^7] = tape;",
+				"PatternDependency (implicit): _ = other?[1..2][^1].Number;",
 				"Read (implicit): _ = other?[1..2][^1].Number;",
 				"Read (implicit): _ = new Tape { [^1] = tape };",
 			],
@@ -123,8 +131,15 @@ public sealed class ImplicitIndexingTests
 		Assert.Equal(
 			expected.Order(StringComparer.Ordinal),
 			result.Projects.Single().Files.Single().Containers
+				.Where(static container => container.References.Any(static each => each.Usage == ReferenceUsage.Read))
 				.Select(static container => container.DocumentationId!)
 				.Order(StringComparer.Ordinal));
+
+		// The compiler chose the length for all of them, except for the two that use a plain number and call the method.
+		Assert.Equal(uses - 2, result.TotalReferences);
+		Assert.All(
+			result.Projects.Single().Files.Single().Containers.SelectMany(static container => container.References),
+			static each => Assert.True(each.IsImplicit && each.Usage is ReferenceUsage.Read or ReferenceUsage.PatternDependency));
 	}
 
 	[Fact]
@@ -203,6 +218,44 @@ public sealed class ImplicitIndexingTests
 			await this.DescribeAsync(s_contracts, "P:Contracts.Spindle.Next"));
 	}
 
+	[Theory]
+	[InlineData("Meters.cs", "Meter", "Contracts/Contracts.csproj", "CS1503")]
+	[InlineData("Tapes.cs", "Roll", "Models/Models.csproj", null)]
+	public async Task Code_without_a_pattern_dependency_has_an_error_or_uses_another_member(
+		string file,
+		string type,
+		string userProject,
+		string? expectedError)
+	{
+		// Roslyn gives the changed solution back as a new one. The loaded solution and the files on disk stay the same.
+		Document document = _loaded.Solution.Projects
+			.Single(each => _loaded.GetIdentity(each) == s_contracts)
+			.Documents.Single(each => each.Name == file);
+		SyntaxNode root = (await document.GetSyntaxRootAsync(CancellationToken))!;
+		PropertyDeclarationSyntax length = root.DescendantNodes()
+			.OfType<PropertyDeclarationSyntax>()
+			.Single(each => each.Identifier.Text == "Length" && ((ClassDeclarationSyntax)each.Parent!).Identifier.Text == type);
+		Solution changed = _loaded.Solution.WithDocumentSyntaxRoot(
+			document.Id,
+			root.RemoveNode(length, SyntaxRemoveOptions.KeepNoTrivia)!);
+		Project user = changed.Projects.Single(each => _loaded.GetIdentity(each).Path == userProject);
+
+		// Each of these only has a pattern dependency on the property, and the second class also has a Count property.
+		Compilation compilation = (await user.GetCompilationAsync(CancellationToken))!;
+		ElementAccessExpressionSyntax use = (await Task.WhenAll(compilation.SyntaxTrees.Select(static tree => tree.GetRootAsync(CancellationToken))))
+			.SelectMany(static each => each.DescendantNodes().OfType<ElementAccessExpressionSyntax>())
+			.Single(static each => each.ToString() is "meter[1..3]" or "roll[1..3]");
+		SemanticModel model = compilation.GetSemanticModel(use.SyntaxTree);
+		IEnumerable<string> errors = model.GetDiagnostics(use.Span, CancellationToken)
+			.Where(static each => each.Severity == DiagnosticSeverity.Error)
+			.Select(static each => each.Id);
+
+		Assert.Equal(expectedError is null ? [] : [expectedError], errors.Distinct());
+		Assert.Equal(
+			expectedError is null ? "Count" : null,
+			(model.GetOperation(use, CancellationToken) as IImplicitIndexerReferenceOperation)?.LengthSymbol.Name);
+	}
+
 	[Fact]
 	public async Task Only_the_member_that_the_compiler_chooses_is_used()
 	{
@@ -217,12 +270,12 @@ public sealed class ImplicitIndexingTests
 
 		// A class with both only needs one of them.
 		Assert.Equal(
-			["Read (implicit): _ = roll[^1];", "Read (implicit): _ = roll[1..];"],
+			["Read (implicit): _ = roll[^1];", "Read (implicit): _ = roll[1..];", "PatternDependency (implicit): _ = roll[1..3];"],
 			await this.DescribeAsync(s_contracts, "P:Contracts.Roll`1.Length"));
 		Assert.Empty(await this.DescribeAsync(s_contracts, "P:Contracts.Roll`1.Count"));
 		Assert.Equal(["Read: _ = roll[^1];"], await this.DescribeAsync(s_contracts, "P:Contracts.Roll`1.Item(System.Int32)"));
 		Assert.Equal(
-			["Call (implicit): _ = roll[1..];"],
+			["Call (implicit): _ = roll[1..];", "Call (implicit): _ = roll[1..3];"],
 			await this.DescribeAsync(s_contracts, "M:Contracts.Roll`1.Slice(System.Int32,System.Int32)"));
 	}
 
@@ -315,7 +368,7 @@ public sealed class ImplicitIndexingTests
 	[Theory]
 	[InlineData("M:Contracts.Tape.Slice(System.Int32,System.Int32)", 11)]
 	[InlineData("P:Contracts.Tape.Item(System.Int32)", 13)]
-	[InlineData("P:Contracts.Tape.Length", 15)]
+	[InlineData("P:Contracts.Tape.Length", 21)]
 	public async Task Every_limit_returns_the_first_references_in_order_and_counts_all(string documentationId, int total)
 	{
 		SymbolIdentity id = new(s_contracts, documentationId);
