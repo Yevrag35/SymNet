@@ -29,23 +29,28 @@ internal sealed partial class SnapshotFiles
 
 	// Every entry of a folder matters, whatever its attributes are, and a folder that can't be listed has to be reported.
 	private static readonly EnumerationOptions s_everyEntry = new() { AttributesToSkip = 0, IgnoreInaccessible = false };
-	private static readonly StringComparer s_pathComparer =
-		OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
 
-	private readonly Dictionary<string, FileChange> _changes = new(s_pathComparer);
+	private readonly Dictionary<string, FileChange> _changes = new(PathComparer);
 	private readonly TrackedFile[] _files;
 	private readonly List<TrackedFolder> _folders = [];
 
 	// The source files and folders that were there when the solution was loaded, whether or not a project includes them.
-	private readonly HashSet<string> _knownPaths = new(s_pathComparer);
+	private readonly HashSet<string> _knownPaths = new(PathComparer);
 
 	// The folders that a build writes to. Source files in them are only tracked if a project lists them.
-	private readonly HashSet<string> _outputFolders = new(s_pathComparer);
+	private readonly HashSet<string> _outputFolders = new(PathComparer);
 
 	// Creating the delegate once keeps it from being allocated by every check.
 	private readonly Action<int> _readMetadata;
 	private readonly List<UnverifiedPath> _unverified = [];
 	private int _totalUnverified;
+
+	/// <summary>
+	/// Gets the comparer for the paths of files and folders on this operating system.
+	/// </summary>
+	/// <value>The comparer, which only tells upper and lower case apart on Linux.</value>
+	public static StringComparer PathComparer { get; } =
+		OperatingSystem.IsLinux() ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
 
 	/// <summary>
 	/// Gets how much each check looks at.

@@ -260,8 +260,9 @@ public sealed class SolutionTools
 	[Description("""
 		Loads the solution again from disk. The other tools answer from the source as it was when the solution was last
 		loaded, so call this after source or project files change and before relying on their results, or when an answer has
-		a freshness. The new load replaces the old one and everything that was known about changed files. IDs stay valid as
-		long as what they identify still exists. Returns the same information as list_projects.
+		a freshness. Build the solution first if one of its own source generators changed. The new load replaces the old one
+		and everything that was known about changed files. If it fails, the old one stays in use. IDs stay valid as long as
+		what they identify still exists. Returns the same information as list_projects.
 		""")]
 	public Task<SolutionOverview> ReloadSolutionAsync(CancellationToken cancellationToken)
 	{

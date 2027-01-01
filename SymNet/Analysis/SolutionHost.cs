@@ -105,25 +105,33 @@ public sealed class SolutionHost : IDisposable
 	}
 
 	/// <summary>
-	/// Discards the loaded solution and loads it again from disk.
+	/// Loads the solution again from disk, and replaces the loaded one with it.
 	/// </summary>
 	/// <remarks>
-	/// If loading fails or is canceled, the previous solution isn't kept. The next query tries to load it again, so a
-	/// query never returns outdated results after a failed reload.
+	/// If loading fails or is canceled, queries keep using the previous solution. Its files are still checked, so its
+	/// <see cref="LoadedSolution.Freshness"/> says whether its results can be outdated. Until the new solution is complete, both
+	/// are in memory.
 	/// </remarks>
 	/// <param name="cancellationToken">The token that cancels waiting and loading.</param>
 	/// <returns>The task that completes when the solution has been loaded.</returns>
-	/// <exception cref="AnalysisException">Thrown when the solution can't be loaded.</exception>
+	/// <exception cref="AnalysisException">
+	/// Thrown when the solution can't be loaded. The message also says whether the previous one is still in use.
+	/// </exception>
 	/// <exception cref="OperationCanceledException">Thrown when the operation is canceled.</exception>
 	public async Task ReloadAsync(CancellationToken cancellationToken)
 	{
 		await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
 		try
 		{
-			// Disposing first also means that two copies of the solution are never in memory together.
+			LoadedSolution replacement = await this.LoadAsync(cancellationToken).ConfigureAwait(false);
 			_current?.Dispose();
-			_current = null;
-			_current = await this.LoadAsync(cancellationToken).ConfigureAwait(false);
+			_current = replacement;
+		}
+		catch (AnalysisException exception) when (_current is not null)
+		{
+			throw new AnalysisException(
+				$"{exception.Message} The solution that was loaded before is still in use, so results don't include later changes.",
+				exception);
 		}
 		finally
 		{
@@ -159,7 +167,7 @@ public sealed class SolutionHost : IDisposable
 	}
 
 	/// <summary>
-	/// Loads the solution, without anything that is known about the files of the previous one.
+	/// Loads the solution, and makes the next query check its files, whether or not this succeeds.
 	/// </summary>
 	/// <param name="cancellationToken">The token that cancels loading.</param>
 	/// <returns>The solution.</returns>

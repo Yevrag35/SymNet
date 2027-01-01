@@ -2,6 +2,7 @@ using System.Collections.Immutable;
 using System.Security.AccessControl;
 using System.Security.Principal;
 using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.Diagnostics;
 using Microsoft.CodeAnalysis.FindSymbols;
 using SymNet.Analysis;
 
@@ -161,6 +162,49 @@ public sealed class RoslynInternalsTests
 	}
 
 	[Fact]
+	public async Task Generator_results_are_those_of_the_only_run_and_tell_exceptions_from_diagnostics()
+	{
+		DiagnosticDescriptor descriptor = new("TEST001", "Title", "It says so itself.", "Test", DiagnosticSeverity.Error, isEnabledByDefault: true);
+		InvalidOperationException exception = new("It can't go on.");
+		int runs = 0;
+		using AdhocWorkspace workspace = new();
+		Project project = workspace.CurrentSolution
+			.AddProject("Generated", "Generated", LanguageNames.CSharp)
+			.AddAnalyzerReference(new GeneratorReference(
+				new ActionGenerator(output =>
+				{
+					runs++;
+					output.AddSource("Generated.g.cs", "class Generated;");
+				}),
+				new ActionGenerator(output => output.ReportDiagnostic(Diagnostic.Create(descriptor, Location.None))),
+				new ActionGenerator(_ => throw exception)));
+
+		Compilation compilation = (await project.GetCompilationAsync(CancellationToken))!;
+		GeneratorDriverRunResult run = (await RoslynInternals.Default.GetGeneratorRunAsync(project, CancellationToken))!;
+		_ = await RoslynInternals.Default.GetGeneratorRunAsync(project, CancellationToken);
+
+		Assert.Equal(1, runs);
+		Assert.Equal([null, null, exception], run.Results.Select(static result => result.Exception));
+		Assert.Equal(
+			Assert.Single(compilation.SyntaxTrees).ToString(),
+			Assert.Single(run.Results[0].GeneratedSources).SourceText.ToString());
+		Assert.Empty(run.Results[0].Diagnostics);
+		Assert.Equal("TEST001", Assert.Single(run.Results[1].Diagnostics).Id);
+
+		// If this no longer holds, the public diagnostics might have become good enough to use.
+		Assert.Empty(compilation.GetDiagnostics(CancellationToken).Where(static diagnostic => diagnostic.Id is "TEST001" or "CS8785"));
+	}
+
+	[Fact]
+	public async Task A_project_without_source_generators_has_no_generator_results()
+	{
+		using AdhocWorkspace workspace = new();
+		Project project = workspace.AddProject("Plain", LanguageNames.CSharp);
+
+		Assert.Null(await RoslynInternals.Default.GetGeneratorRunAsync(project, CancellationToken));
+	}
+
+	[Fact]
 	public async Task Public_search_does_not_replace_the_internal_one_for_an_accessor()
 	{
 		Compilation shapes = await this.GetCompilationAsync("Shapes(net11.0)");
@@ -188,19 +232,23 @@ public sealed class RoslynInternalsTests
 	{
 		Compilation shapes = await this.GetCompilationAsync("Shapes(net11.0)");
 		ISymbol area = shapes.GetTypeByMetadataName("Shapes.IShape")!.GetMembers("Area").Single();
-		Document document = _solution.Projects.First().Documents.First();
+		Project project = _solution.Projects.First();
+		Document document = project.Documents.First();
 		HashSet<string> limitations = [];
 
 		// The first fails while it runs, with an exception that would mean an incompatibility if the call itself threw it. The
 		// second fails at the call, but not because anything is missing.
 		RoslynInternals failsLater = new()
 		{
+			GeneratorRunAccessor = static (_, _) =>
+				ValueTask.FromException<GeneratorDriverRunResult?>(new MissingMethodException("Later")),
 			MemberReferencesAccessor = static (_, _, _) =>
 				Task.FromException<ImmutableArray<ReferencedSymbol>>(new MissingMethodException("Later")),
 			ReadErrorAccessor = static (_, _) => Task.FromException<string?>(new TypeLoadException("Later")),
 		};
 		RoslynInternals failsAtOnce = new()
 		{
+			GeneratorRunAccessor = static (_, _) => throw new InvalidOperationException("At once"),
 			IsWrittenToAccessor = static _ => throw new InvalidOperationException("At once"),
 			MemberReferencesAccessor = static (_, _, _) => throw new InvalidOperationException("At once"),
 			ReadErrorAccessor = static (_, _) => throw new InvalidOperationException("At once"),
@@ -209,9 +257,11 @@ public sealed class RoslynInternalsTests
 		_ = await Assert.ThrowsAsync<MissingMethodException>(() =>
 			failsLater.FindMemberReferencesAsync(area, _solution, limitations, CancellationToken));
 		_ = await Assert.ThrowsAsync<TypeLoadException>(() => failsLater.GetReadErrorAsync(document, CancellationToken));
+		_ = await Assert.ThrowsAsync<MissingMethodException>(() => failsLater.GetGeneratorRunAsync(project, CancellationToken));
 		_ = await Assert.ThrowsAsync<InvalidOperationException>(() =>
 			failsAtOnce.FindMemberReferencesAsync(area, _solution, limitations, CancellationToken));
 		_ = await Assert.ThrowsAsync<InvalidOperationException>(() => failsAtOnce.GetReadErrorAsync(document, CancellationToken));
+		_ = await Assert.ThrowsAsync<InvalidOperationException>(() => failsAtOnce.GetGeneratorRunAsync(project, CancellationToken));
 		_ = Assert.Throws<InvalidOperationException>(() => { _ = failsAtOnce.IsWrittenTo(default, limitations); });
 		Assert.Empty(limitations);
 	}
@@ -260,5 +310,49 @@ public sealed class RoslynInternalsTests
 		}
 
 		file.SetAccessControl(security);
+	}
+
+	/// <summary>
+	/// Represents a source generator that only runs the code of a test.
+	/// </summary>
+	private sealed class ActionGenerator(Action<SourceProductionContext> action) : IIncrementalGenerator
+	{
+		public void Initialize(IncrementalGeneratorInitializationContext context)
+		{
+			context.RegisterSourceOutput(context.CompilationProvider, (output, _) => action(output));
+		}
+	}
+
+	/// <summary>
+	/// Represents source generators that are already in memory.
+	/// </summary>
+	private sealed class GeneratorReference(params IIncrementalGenerator[] generators) : AnalyzerReference
+	{
+		private readonly ImmutableArray<ISourceGenerator> _generators =
+			[.. generators.Select(static generator => generator.AsSourceGenerator())];
+
+		public override string? FullPath => null;
+
+		public override object Id => this;
+
+		public override ImmutableArray<DiagnosticAnalyzer> GetAnalyzers(string language)
+		{
+			return [];
+		}
+
+		public override ImmutableArray<DiagnosticAnalyzer> GetAnalyzersForAllLanguages()
+		{
+			return [];
+		}
+
+		public override ImmutableArray<ISourceGenerator> GetGenerators(string language)
+		{
+			return _generators;
+		}
+
+		public override ImmutableArray<ISourceGenerator> GetGeneratorsForAllLanguages()
+		{
+			return _generators;
+		}
 	}
 }

@@ -1,0 +1,5 @@
+<Solution>
+  <Project Path="App/App.csproj" />
+  <Project Path="Generators/Generators.csproj" />
+  <Project Path="Phrases/Phrases.csproj" />
+</Solution>

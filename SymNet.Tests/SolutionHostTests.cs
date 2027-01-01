@@ -77,7 +77,7 @@ public sealed class SolutionHostTests
 	}
 
 	[Fact]
-	public async Task A_failed_reload_does_not_leave_outdated_results_behind()
+	public async Task A_reload_that_does_not_finish_keeps_the_previous_solution()
 	{
 		string solutionPath = await FixtureSolutions.CopySampleAsync("FailedReload", CancellationToken);
 		using SolutionHost host = new(solutionPath);
@@ -86,12 +86,29 @@ public sealed class SolutionHostTests
 
 		await File.WriteAllTextAsync(solutionPath, "<Solution><Unclosed", CancellationToken);
 
-		_ = await Assert.ThrowsAsync<AnalysisException>(() => host.ReloadAsync(CancellationToken));
-		Assert.Throws<ObjectDisposedException>(() => first.Solution);
-		_ = await Assert.ThrowsAsync<AnalysisException>(() => GetLoadedAsync(host));
+		AnalysisException failed = await Assert.ThrowsAsync<AnalysisException>(() => host.ReloadAsync(CancellationToken));
+		Assert.Contains("couldn't be loaded", failed.Message);
+		Assert.Contains("loaded before is still in use", failed.Message);
+		Assert.Same(first, await GetLoadedAsync(host));
+		Assert.Equal(4, first.Solution.ProjectIds.Count);
+
+		// The answers say that they can be outdated, because the solution file is different.
+		Assert.Equal(Freshness.Stale, await GetFreshnessAsync(host));
 
 		await File.WriteAllTextAsync(solutionPath, content, CancellationToken);
-		Assert.Equal(4, (await GetLoadedAsync(host)).Solution.ProjectIds.Count);
+		using CancellationTokenSource source = new();
+		Task canceled = host.ReloadAsync(source.Token);
+		Task<LoadedSolution> waiting = GetLoadedAsync(host);
+		Assert.False(waiting.IsCompleted);
+		await source.CancelAsync();
+		_ = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceled);
+		Assert.Same(first, await waiting);
+
+		await host.ReloadAsync(CancellationToken);
+		LoadedSolution second = await GetLoadedAsync(host);
+		Assert.NotSame(first, second);
+		Assert.Null(second.Freshness);
+		Assert.Throws<ObjectDisposedException>(() => first.Solution);
 	}
 
 	[Fact]
@@ -136,14 +153,16 @@ public sealed class SolutionHostTests
 			["App/Screen.cs", "Core/Engine.cs"],
 			(await host.GetOverviewAsync(CancellationToken)).FileChanges!.Changes.Select(static change => change.File));
 
-		// A reload that fails leaves nothing behind that could look up to date.
+		// A reload that fails changes nothing, so the answers still don't look up to date.
 		await File.WriteAllTextAsync(solutionPath, "<Solution><Unclosed", CancellationToken);
 		_ = await Assert.ThrowsAsync<AnalysisException>(() => host.ReloadAsync(CancellationToken));
-		AnalysisException failed = await Assert.ThrowsAsync<AnalysisException>(FindEnginesAsync);
-		Assert.Contains("couldn't be loaded", failed.Message);
+		TypeSearchResult kept = await FindEnginesAsync();
+		Assert.Equal(Freshness.Stale, kept.Freshness);
+		Assert.Equal(before.Types.Select(static type => type.Id), kept.Types.Select(static type => type.Id));
 
 		await File.WriteAllTextAsync(engine, content.Replace("class Engine", "class Motor"), CancellationToken);
 		await File.WriteAllTextAsync(solutionPath, solution, CancellationToken);
+		await host.ReloadAsync(CancellationToken);
 		TypeSearchResult after = await FindEnginesAsync();
 		Assert.Null(after.Freshness);
 		Assert.Equal(0, after.TotalMatches);

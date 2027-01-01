@@ -20,6 +20,8 @@ internal static class FixtureSolutions
 
 	public static string Member { get; } = Path.Combine(s_directory, "MemberSolution", "MemberSolution.slnx");
 
+	public static string Rebuilt { get; } = Path.Combine(s_directory, "RebuiltSolution", "RebuiltSolution.slnx");
+
 	public static string Reference { get; } = Path.Combine(s_directory, "ReferenceSolution", "ReferenceSolution.slnx");
 
 	public static string RepeatedFile { get; } = Path.Combine(s_directory, "RepeatedFileSolution", "RepeatedFileSolution.slnx");

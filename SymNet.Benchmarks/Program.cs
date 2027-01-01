@@ -19,6 +19,7 @@ internal static class Program
 	private const string USAGE = """
 		Usage: SymNet.Benchmarks <stress | solution file> [--unresolved]
 		       SymNet.Benchmarks freshness <stress | solution file>
+		       SymNet.Benchmarks reload <stress | solution file>
 		       SymNet.Benchmarks serialization [check | loop <strategy> | BenchmarkDotNet arguments]
 
 		  stress           Generates a solution that is much worse than real code, and searches it.
@@ -26,6 +27,7 @@ internal static class Program
 		  --unresolved     Also looks for uses of the names that the compiler can't resolve.
 		  freshness        Measures checks for changed files, and queries with and without one. It only changes a file, to measure
 		                   that too, in the generated solution.
+		  reload           Measures the first load and the ones after it, and what stays in memory from one to the next.
 		  serialization    Measures ways to convert enum values in answers to JSON, without loading a solution. With check, it
 		                   compares their output instead. With loop, it only runs one of them for a while.
 		""";
@@ -49,6 +51,13 @@ internal static class Program
 			await FreshnessBenchmark.RunAsync(
 				path,
 				solution == "stress" ? Path.Combine(Path.GetDirectoryName(path)!, "App", "C0.cs") : null);
+
+			return 0;
+		}
+
+		if (args is ["reload", string reloaded])
+		{
+			await ReloadBenchmark.RunAsync(reloaded == "stress" ? StressSolution.Create() : reloaded);
 
 			return 0;
 		}

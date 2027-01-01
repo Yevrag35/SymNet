@@ -15,7 +15,7 @@ internal sealed partial class SnapshotFiles
 	private static readonly XmlReaderSettings s_projectFile = new() { DtdProcessing = DtdProcessing.Ignore };
 
 	private readonly DateTime _loadStartedAt;
-	private readonly Dictionary<string, TrackedFile> _trackedFiles = new(s_pathComparer);
+	private readonly Dictionary<string, TrackedFile> _trackedFiles = new(PathComparer);
 
 	/// <summary>
 	/// Initializes a new <see cref="SnapshotFiles"/> instance with the current state of the files of a solution.
@@ -38,9 +38,9 @@ internal sealed partial class SnapshotFiles
 	{
 		_loadStartedAt = loadStartedAt;
 		string solutionFolder = Path.GetDirectoryName(solutionPath)! + Path.DirectorySeparatorChar;
-		HashSet<string> projectFolders = new(s_pathComparer);
-		HashSet<string> builtAssemblies = new(s_pathComparer);
-		HashSet<string> sourceFolders = new(s_pathComparer);
+		HashSet<string> projectFolders = new(PathComparer);
+		HashSet<string> builtAssemblies = new(PathComparer);
+		HashSet<string> sourceFolders = new(PathComparer);
 		foreach (Project project in solution.Projects)
 		{
 			if (Path.GetDirectoryName(project.FilePath) is string folder)
@@ -124,6 +124,19 @@ internal sealed partial class SnapshotFiles
 		_trackedFiles.Clear();
 		_trackedFiles.TrimExcess();
 		_readMetadata = this.ReadMetadata;
+	}
+
+	/// <summary>
+	/// Determines whether a path is inside a folder.
+	/// </summary>
+	/// <param name="path">The full path.</param>
+	/// <param name="folder">The full path of the folder, which ends with a separator.</param>
+	/// <returns><see langword="true"/> if it is; otherwise, <see langword="false"/>.</returns>
+	public static bool IsInside(string path, string folder)
+	{
+		return path.StartsWith(
+			folder,
+			OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase);
 	}
 
 	/// <summary>
@@ -385,18 +398,5 @@ internal sealed partial class SnapshotFiles
 		}
 
 		return Path.Combine(Path.GetDirectoryName(projectPath)!, "obj", ASSETS_FILE);
-	}
-
-	/// <summary>
-	/// Determines whether a path is inside a folder.
-	/// </summary>
-	/// <param name="path">The full path.</param>
-	/// <param name="folder">The full path of the folder, which ends with a separator.</param>
-	/// <returns><see langword="true"/> if it is; otherwise, <see langword="false"/>.</returns>
-	private static bool IsInside(string path, string folder)
-	{
-		return path.StartsWith(
-			folder,
-			OperatingSystem.IsLinux() ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase);
 	}
 }

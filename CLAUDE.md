@@ -29,6 +29,7 @@ Spokes:
 - Run one test class: `dotnet test --filter-class SymNet.Tests.<class name>`
 - Measure reference searches: `dotnet run --project SymNet.Benchmarks -c Release -- stress`. The generated solution is a worst case. For a representative workload, replace `stress` with the path of a real solution that the user has authorized.
 - Measure checks for changed files: `dotnet run --project SymNet.Benchmarks -c Release -- freshness stress`, or with the path of a solution that the user has authorized in place of `stress`.
+- Measure loading a solution again: `dotnet run --project SymNet.Benchmarks -c Release -- reload stress`, or with the path of a solution that the user has authorized in place of `stress`. It also shows what stays in memory from one load to the next.
 - Measure how enums are converted to JSON: `dotnet run --project SymNet.Benchmarks -c Release -- serialization --filter "*"`. It doesn't load a solution.
 
 ## Build configuration

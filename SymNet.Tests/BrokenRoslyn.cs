@@ -1,4 +1,5 @@
 using System.Collections.Immutable;
+using Microsoft.CodeAnalysis;
 using Microsoft.CodeAnalysis.FindSymbols;
 using SymNet.Analysis;
 
@@ -38,6 +39,12 @@ internal static class BrokenRoslyn
 	{
 		return new RoslynInternals
 		{
+			GeneratorRunAccessor = (_, _) =>
+			{
+				Fail(change);
+
+				return ValueTask.FromResult<GeneratorDriverRunResult?>(null);
+			},
 			IsWrittenToAccessor = _ =>
 			{
 				Fail(change);

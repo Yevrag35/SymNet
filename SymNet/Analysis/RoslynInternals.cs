@@ -38,6 +38,13 @@ internal sealed class RoslynInternals
 	public static RoslynInternals Default { get; } = new();
 
 	/// <summary>
+	/// Gets the function that calls the internal method that returns what the source generators of a project did.
+	/// </summary>
+	/// <value>The function, which only tests replace.</value>
+	public Func<Project, CancellationToken, ValueTask<GeneratorDriverRunResult?>> GeneratorRunAccessor { get; init; } =
+		static (project, cancellationToken) => GetSourceGeneratorRunResultAsync(project, cancellationToken);
+
+	/// <summary>
 	/// Gets the function that calls the internal property that says whether a reference changes what it refers to.
 	/// </summary>
 	/// <value>The function, which only tests replace.</value>
@@ -121,6 +128,45 @@ internal sealed class RoslynInternals
 		}
 
 		return await search.ConfigureAwait(false);
+	}
+
+	/// <summary>
+	/// Gets what each source generator did when Roslyn compiled a project.
+	/// </summary>
+	/// <remarks>
+	/// <para>
+	/// Roslyn runs the source generators as a part of compiling the project, and leaves out the source of one that throws an
+	/// exception. It keeps the exception, but only makes it available to its own features. Running the source generators again
+	/// with a public <see cref="GeneratorDriver"/> would take time, and could end differently.
+	/// </para>
+	/// <para>
+	/// This returns the result of the run that the compilation comes from. If the project isn't compiled yet, this method
+	/// compiles it.
+	/// </para>
+	/// <para>
+	/// The result refers to the source generators, and to the exceptions that they threw. Keeping any of that for longer than
+	/// the solution also keeps their assemblies from being unloaded.
+	/// </para>
+	/// </remarks>
+	/// <param name="project">The project.</param>
+	/// <param name="cancellationToken">The token that cancels compiling the project.</param>
+	/// <returns>The result, or <see langword="null"/> if the project has no source generators.</returns>
+	/// <exception cref="RoslynIncompatibleException">
+	/// Thrown when Roslyn doesn't have this information in the form that SymNet expects. Nothing public can replace it.
+	/// </exception>
+	public async Task<GeneratorDriverRunResult?> GetGeneratorRunAsync(Project project, CancellationToken cancellationToken)
+	{
+		ValueTask<GeneratorDriverRunResult?> run;
+		try
+		{
+			run = this.GeneratorRunAccessor(project, cancellationToken);
+		}
+		catch (Exception exception) when (IsIncompatibility(exception))
+		{
+			throw new RoslynIncompatibleException(Describe(exception), exception);
+		}
+
+		return await run.ConfigureAwait(false);
 	}
 
 	/// <summary>
@@ -238,6 +284,17 @@ internal sealed class RoslynInternals
 	/// <returns>The value of the property.</returns>
 	[UnsafeAccessor(UnsafeAccessorKind.Method, Name = "get_IsWrittenTo")]
 	private static extern safe bool GetIsWrittenTo(ref ReferenceLocation reference);
+
+	/// <summary>
+	/// Calls the internal method of <see cref="Project"/> with the same name.
+	/// </summary>
+	/// <param name="project">The project.</param>
+	/// <param name="cancellationToken">The token that cancels compiling the project.</param>
+	/// <returns>The result, or <see langword="null"/> if the project has no source generators.</returns>
+	[UnsafeAccessor(UnsafeAccessorKind.Method)]
+	private static extern safe ValueTask<GeneratorDriverRunResult?> GetSourceGeneratorRunResultAsync(
+		Project project,
+		CancellationToken cancellationToken);
 
 	/// <summary>
 	/// Gets the internal <c>State</c> property of a document.
