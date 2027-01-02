@@ -30,9 +30,8 @@ public sealed class SolutionHost : IDisposable
 	/// </remarks>
 	internal static readonly TimeSpan MaxDetectionDelay = TimeSpan.FromMilliseconds(50);
 
-	// Never disposed: SemaphoreSlim only needs that when AvailableWaitHandle is used, and a query that is still
-	// finishing during shutdown has to be able to release it.
-	private readonly SemaphoreSlim _gate = new(1, 1);
+	// Protects the fields that can change, and the solution. Only Dispose uses them without it.
+	private readonly AsyncGate _gate = new();
 	private readonly string _solutionPath;
 	private readonly TimeProvider _time;
 
@@ -82,7 +81,7 @@ public sealed class SolutionHost : IDisposable
 		// What counts is when the client asked. A check that starts while this waits for other queries is recent enough, so
 		// queries that arrive together share one.
 		long requestedAt = _time.GetTimestamp();
-		await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+		await _gate.EnterAsync(cancellationToken).ConfigureAwait(false);
 		try
 		{
 			_current ??= await this.LoadAsync(cancellationToken).ConfigureAwait(false);
@@ -110,7 +109,7 @@ public sealed class SolutionHost : IDisposable
 		}
 		finally
 		{
-			_ = _gate.Release();
+			_gate.Exit();
 		}
 	}
 
@@ -130,7 +129,7 @@ public sealed class SolutionHost : IDisposable
 	/// <exception cref="OperationCanceledException">Thrown when the operation is canceled.</exception>
 	public async Task ReloadAsync(CancellationToken cancellationToken)
 	{
-		await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+		await _gate.EnterAsync(cancellationToken).ConfigureAwait(false);
 		try
 		{
 			LoadedSolution replacement = await this.LoadAsync(cancellationToken).ConfigureAwait(false);
@@ -145,7 +144,7 @@ public sealed class SolutionHost : IDisposable
 		}
 		finally
 		{
-			_ = _gate.Release();
+			_gate.Exit();
 		}
 	}
 

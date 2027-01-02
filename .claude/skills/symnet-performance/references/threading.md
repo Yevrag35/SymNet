@@ -21,7 +21,11 @@ Each asynchronous method that a call goes through allocates, even if it only for
 - Return the task of another method directly if nothing has to happen after it completes. Keep the method `async` if it can throw before that, because the caller would otherwise get the exception from the call instead of from the task.
 - A lambda that captures variables allocates a closure and a delegate each time. When a shared method runs different operations, pass it the arguments separately for a static lambda. If that would add another layer, or the method needs to know more about the operation, use a struct that implements an interface, through a constrained type parameter.
 
-`System.Threading.Lock` and the `lock` statement can't be held across an `await`. Use a `SemaphoreSlim` where the protected code is asynchronous.
+`System.Threading.Lock` and the `lock` statement can't be held across an `await`. Use an `AsyncGate` where the protected code is asynchronous:
+
+- Start the `try` block right after the wait, and leave the gate in its `finally` block. A caller whose wait was canceled never got in, so it must not leave. One that got in and doesn't leave keeps everyone else out.
+- It lets one caller in at a time, in the order of arrival, with a wait that can be canceled. Where something needs more than that, such as several callers at once, a timeout, or a synchronous wait, use a `SemaphoreSlim` instead of extending it.
+- Its source lists the rules that keep it correct. A change to it has to preserve them, and needs tests that fail without each part that prevents a race.
 
 ## Shared state
 

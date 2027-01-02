@@ -13,8 +13,8 @@ namespace SymNet.Benchmarks;
 /// don't run that way.
 /// </para>
 /// <para>
-/// Every call has a token that can be canceled, like those that the MCP SDK makes. Waiting for the gate allocates much less
-/// without one.
+/// Every call has a token that can be canceled, like those that the MCP SDK makes. The calls share one, so the results don't
+/// include what a token allocates when something waits for its cancellation for the first time.
 /// </para>
 /// </remarks>
 internal static class OrchestrationBenchmark
