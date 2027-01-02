@@ -1,9 +1,15 @@
 {
   "env": { "CLAUDE_CODE_THRIFTY_SONIC": "0" },
   "permissions": {
+	"deny": [
+	  "Bash(rm *$*)",
+	  "Bash(rm -rf *)",
+	  "Bash(rm -fr *)"
+	],
 	"ask": [
       "Bash(git push *)",
-      "Bash(gh pr create *)"
+      "Bash(gh pr create *)",
+	  "Bash(rm *)"
 	],
     "allow": [
       "Bash(xargs grep:*)",
