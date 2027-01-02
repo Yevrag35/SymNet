@@ -18,7 +18,8 @@ namespace SymNet.Analysis;
 /// <param name="Elements">
 /// The XML elements of the documentation that come from there, such as <c>summary</c>. Those that can appear several times also have
 /// what they are about, such as <c>param index</c> or <c>exception System.ArgumentException</c>, in the form that the documentation
-/// has it in. Text outside every element is <c>text</c>. It is <see langword="null"/> if none come from there.
+/// has it in. Text outside every element is <c>text</c>. An element is also listed if only some of its text comes from there. It is
+/// <see langword="null"/> if none come from there.
 /// </param>
 /// <param name="OmittedElements">
 /// The XML elements that this one has too, but that the documentation has from something nearer: the comment itself, or one that it
@@ -29,10 +30,15 @@ namespace SymNet.Analysis;
 /// <see langword="true"/> if <see cref="DocumentationResult.ExtensionBlock"/> has the elements; otherwise,
 /// <see langword="false"/>, which JSON leaves out.
 /// </param>
+/// <param name="IsImplicit">
+/// <see langword="true"/> if the member has no comment, and only gets the documentation because it overrides or implements another
+/// one; otherwise, <see langword="false"/>, which JSON leaves out.
+/// </param>
 public sealed record InheritedDocumentation(
 	string Name,
 	SymbolIdentity? Id,
 	string? DocumentationId,
 	IReadOnlyList<string>? Elements,
 	IReadOnlyList<string>? OmittedElements,
-	[property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool IsExtensionBlock);
+	[property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool IsExtensionBlock,
+	[property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool IsImplicit);

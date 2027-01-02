@@ -26,9 +26,14 @@ namespace SymNet.Analysis;
 /// <see langword="true"/> if the extension block around the member would inherit it; otherwise, <see langword="false"/>, which JSON
 /// leaves out.
 /// </param>
+/// <param name="IsImplicit">
+/// <see langword="true"/> if the member has no comment, and would only inherit it because it overrides or implements another one;
+/// otherwise, <see langword="false"/>, which JSON leaves out.
+/// </param>
 public sealed record ConflictingDocumentation(
 	string Name,
 	SymbolIdentity? Id,
 	string? DocumentationId,
 	DocumentationSections Documentation,
-	[property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool IsExtensionBlock);
+	[property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool IsExtensionBlock,
+	[property: JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingDefault)] bool IsImplicit);

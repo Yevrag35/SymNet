@@ -6,7 +6,8 @@ namespace SymNet.Analysis;
 /// </summary>
 /// <param name="Documentation">
 /// The content of the comment, or <see langword="null"/> if there is no comment, it has no content, or the compiler ignores
-/// it. <paramref name="Problems"/> says if it is the last of these.
+/// it. <paramref name="Problems"/> says if it is the last of these. A member without a comment that overrides or implements another
+/// one has what it would inherit.
 /// </param>
 /// <param name="ExtensionBlock">
 /// The content of the comment on the extension block that declares the member, which describes the receiver and the type

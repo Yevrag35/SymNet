@@ -91,6 +91,27 @@ public static partial class SolutionQueries
 		}
 
 		/// <summary>
+		/// Determines whether a type or a member derives from, overrides, or implements anything that it could inherit from.
+		/// </summary>
+		/// <param name="symbol">The type or the member.</param>
+		/// <param name="cancellationToken">The token that cancels the query.</param>
+		/// <returns>
+		/// <see langword="true"/> if it does, whether that has documentation or not; otherwise, <see langword="false"/>.
+		/// </returns>
+		public static bool HasSource(ISymbol symbol, CancellationToken cancellationToken)
+		{
+			foreach (OneOrListOf<ISymbol> rank in GetRanks(symbol, cancellationToken))
+			{
+				if (rank.Count > 0)
+				{
+					return true;
+				}
+			}
+
+			return false;
+		}
+
+		/// <summary>
 		/// Adds what the comment of a type or a member inherits to it.
 		/// </summary>
 		/// <param name="symbol">The definition of the type or the member, which can be an extension block.</param>
@@ -99,13 +120,17 @@ public static partial class SolutionQueries
 		/// The comment, whose crefs are resolved. Each element that stands for inherited documentation is replaced by that, or removed
 		/// if there is none.
 		/// </param>
+		/// <param name="isImplicit">
+		/// Whether <paramref name="content"/> only stands for the comment that the member doesn't have.
+		/// </param>
 		/// <returns>The comment, with the problems and conflicts that came up, and what it doesn't inherit.</returns>
-		public InheritableComment Expand(ISymbol symbol, CSharpCompilation compilation, XElement content)
+		public InheritableComment Expand(ISymbol symbol, CSharpCompilation compilation, XElement content, bool isImplicit)
 		{
-			InheritableComment comment = new() { Content = content };
+			InheritableComment comment = new() { Content = content, IsImplicit = isImplicit };
 			SymbolKey key = _keys.Get(symbol);
 			_ = _path.Add(key);
-			this.ReplaceInheritdocs(new Inheritor(symbol, compilation, comment, content, TypeArguments: null, IsRequested: true));
+			this.ReplaceInheritdocs(
+				new Inheritor(symbol, compilation, comment, content, TypeArguments: null, isImplicit, IsRequested: true));
 			_ = _path.Remove(key);
 
 			return comment;
@@ -115,17 +140,34 @@ public static partial class SolutionQueries
 		/// Adds the conflicts of a source to those of a comment that inherits from it.
 		/// </summary>
 		/// <param name="comment">The comment that inherits.</param>
+		/// <param name="inheritdoc">The element of the comment that stands for what the source says.</param>
 		/// <param name="source">The comment that it inherits from.</param>
 		/// <param name="names">The names to change.</param>
-		private static void AddConflicts(
+		/// <returns>
+		/// <see langword="true"/> if there are any that <paramref name="inheritdoc"/> is about; otherwise, <see langword="false"/>.
+		/// </returns>
+		private static bool AddConflicts(
 			InheritableComment comment,
+			XElement inheritdoc,
 			InheritableComment source,
 			DocumentationInheritance.NameChanges names)
 		{
-			foreach ((CrefTarget candidate, XElement content) in source.Conflicts ?? [])
+			bool isConcerned = false;
+			foreach ((_, XElement content) in source.Conflicts ?? [])
 			{
-				comment.AddConflict(candidate, DocumentationInheritance.Copy(content, origin: null, names, inheriting: null));
+				isConcerned |= DocumentationInheritance.IsConcerned(inheritdoc, content, names);
 			}
+
+			if (isConcerned)
+			{
+				// If only one side has what the element stands for, that is what they disagree about, so this needs all of them.
+				foreach ((CrefTarget candidate, XElement content) in source.Conflicts!)
+				{
+					comment.AddConflict(candidate, DocumentationInheritance.Copy(content, names));
+				}
+			}
+
+			return isConcerned;
 		}
 
 		/// <summary>
@@ -282,6 +324,23 @@ public static partial class SolutionQueries
 			}
 
 			return interfaces;
+		}
+
+		/// <summary>
+		/// Gets what the source of a comment would need for an element of the comment to add anything.
+		/// </summary>
+		/// <param name="inheritor">The comment that has the element.</param>
+		/// <param name="inheritdoc">The element, which is still in its comment.</param>
+		/// <param name="inherited">What the element stands for.</param>
+		/// <param name="isExplained">Whether a problem or a conflict of the source can be the reason that this is nothing.</param>
+		/// <returns>
+		/// The rest of a sentence about the documentation of the source, or <see langword="null"/> if there is nothing to report.
+		/// </returns>
+		private static string? GetMissing(Inheritor inheritor, XElement inheritdoc, XElement inherited, bool isExplained)
+		{
+			return inheritor.IsRequested && !isExplained && !DocumentationInheritance.HasDocumentation(inherited)
+				? DocumentationInheritance.DescribeMissing(inheritdoc)
+				: null;
 		}
 
 		/// <summary>
@@ -504,6 +563,17 @@ public static partial class SolutionQueries
 		}
 
 		/// <summary>
+		/// Adds the problem that the path of an element can't select anything.
+		/// </summary>
+		/// <param name="inheritor">The comment that has the element.</param>
+		/// <param name="inheritdoc">The element.</param>
+		private void AddInvalidPath(Inheritor inheritor, XElement inheritdoc)
+		{
+			string path = inheritdoc.Attribute("path")!.Value;
+			this.AddProblem(inheritor, $"its path '{path}' isn't an XPath expression that selects elements or text.");
+		}
+
+		/// <summary>
 		/// Adds a problem that explains why an element of a comment adds nothing.
 		/// </summary>
 		/// <param name="inheritor">The comment that has the element.</param>
@@ -653,9 +723,10 @@ public static partial class SolutionQueries
 		/// Gets what a comment inherits from a type or a member that it names.
 		/// </summary>
 		/// <param name="inheritor">The comment that inherits, which problems, conflicts, and what it leaves out are added to.</param>
-		/// <param name="cref">The attribute that names the type or the member.</param>
+		/// <param name="inheritdoc">The element of the comment that stands for what it inherits.</param>
+		/// <param name="cref">The attribute of the element that names the type or the member.</param>
 		/// <returns>The parts to inherit, or <see langword="null"/> if there is nothing to inherit.</returns>
-		private XElement? InheritFromCref(Inheritor inheritor, XAttribute cref)
+		private XElement? InheritFromCref(Inheritor inheritor, XElement inheritdoc, XAttribute cref)
 		{
 			if (cref.Annotation<CrefTarget>() is not CrefTarget target)
 			{
@@ -685,31 +756,49 @@ public static partial class SolutionQueries
 				TypeArguments = inheritor.TypeArguments,
 			};
 			inheritor.Comment.AddProblems(source);
-			AddConflicts(inheritor.Comment, source, names);
-			if (source.Content is not null)
+			bool isExplained = source.Problems is not null;
+			isExplained |= AddConflicts(inheritor.Comment, inheritdoc, source, names);
+			if (!source.IsDocumented)
 			{
-				List<DocumentationInheritance.OmittedPart> omitted = [];
-				XElement inherited = DocumentationInheritance.Copy(source.Content, target, names, inheritor.Content, omitted);
-				DocumentationInheritance.AddOmitted(omitted, source.Omitted, names);
-				inheritor.Comment.AddOmitted(omitted);
+				if (inheritor.IsRequested && !isExplained)
+				{
+					this.AddProblem(inheritor, $"{target.FullName} has no documentation.");
+				}
 
-				return inherited;
+				return null;
 			}
 
-			if (inheritor.IsRequested && !source.IsDocumented && source.Problems is null)
+			List<DocumentationInheritance.SourcePart> omitted = [];
+			XElement? inherited = DocumentationInheritance.Inherit(
+				inheritdoc,
+				source.Content ?? new XElement(inheritor.Content.Name),
+				target,
+				names,
+				omitted,
+				source.Omitted);
+			if (inherited is null)
 			{
-				this.AddProblem(inheritor, $"{target.FullName} has no documentation.");
+				this.AddInvalidPath(inheritor, inheritdoc);
+
+				return null;
 			}
 
-			return null;
+			inheritor.Comment.AddOmitted(omitted);
+			if (GetMissing(inheritor, inheritdoc, inherited, isExplained) is string missing)
+			{
+				this.AddProblem(inheritor, $"the documentation of {target.FullName} {missing}.");
+			}
+
+			return inherited;
 		}
 
 		/// <summary>
 		/// Gets what a comment inherits from what its type or member derives from, overrides, or implements.
 		/// </summary>
 		/// <param name="inheritor">The comment that inherits, which problems, conflicts, and what it leaves out are added to.</param>
+		/// <param name="inheritdoc">The element of the comment that stands for what it inherits.</param>
 		/// <returns>The parts to inherit, or <see langword="null"/> if there is nothing to inherit.</returns>
-		private XElement? InheritFromHierarchy(Inheritor inheritor)
+		private XElement? InheritFromHierarchy(Inheritor inheritor, XElement inheritdoc)
 		{
 			bool isExplained = false;
 			foreach (OneOrListOf<ISymbol> rank in GetRanks(inheritor.Symbol, _cancellationToken))
@@ -717,11 +806,11 @@ public static partial class SolutionQueries
 				List<(ISymbol Symbol, InheritableComment Comment)> sources = this.GetSources(inheritor, rank, ref isExplained);
 				if (sources.Count > 0)
 				{
-					return this.InheritFromSources(inheritor, sources);
+					return this.InheritFromSources(inheritor, inheritdoc, sources);
 				}
 			}
 
-			if (inheritor.IsRequested && !isExplained)
+			if (inheritor is { IsRequested: true, IsImplicit: false } && !isExplained)
 			{
 				this.AddProblem(inheritor, "nothing that it could inherit from has documentation.");
 			}
@@ -732,24 +821,41 @@ public static partial class SolutionQueries
 		/// <summary>
 		/// Gets what a comment inherits from sources of the same rank.
 		/// </summary>
-		/// <param name="inheritor">The comment that inherits, which conflicts and what it leaves out are added to.</param>
+		/// <param name="inheritor">The comment that inherits, which problems, conflicts, and what it leaves out are added to.</param>
+		/// <param name="inheritdoc">The element of the comment that stands for what it inherits.</param>
 		/// <param name="sources">The sources, of which there is at least one.</param>
-		/// <returns>The parts to inherit, or <see langword="null"/> if the sources disagree about them.</returns>
-		private XElement? InheritFromSources(Inheritor inheritor, List<(ISymbol Symbol, InheritableComment Comment)> sources)
+		/// <returns>The parts to inherit, or <see langword="null"/> if there are none or the sources disagree about them.</returns>
+		private XElement? InheritFromSources(
+			Inheritor inheritor,
+			XElement inheritdoc,
+			List<(ISymbol Symbol, InheritableComment Comment)> sources)
 		{
 			XElement? inherited = null;
-			List<DocumentationInheritance.OmittedPart> omitted = [];
+			List<DocumentationInheritance.SourcePart> omitted = [];
 			bool areEqual = true;
+			bool isExplained = false;
 			foreach ((ISymbol symbol, InheritableComment comment) in sources)
 			{
 				DocumentationInheritance.NameChanges names = GetRelatedNames(inheritor.Symbol, symbol, _cancellationToken);
-				AddConflicts(inheritor.Comment, comment, names);
+				isExplained |= comment.Problems is not null;
+				isExplained |= AddConflicts(inheritor.Comment, inheritdoc, comment, names);
 
-				// What the comment has itself is never inherited, so it makes no difference whether the sources agree about that.
-				XElement parts = comment.Content is null
-					? new XElement(inheritor.Content.Name)
-					: DocumentationInheritance.Copy(comment.Content, _crefs.GetTarget(symbol), names, inheritor.Content, omitted);
-				DocumentationInheritance.AddOmitted(omitted, comment.Omitted, names);
+				// What the comment has itself is never inherited, so it makes no difference whether the sources agree about that. The
+				// same goes for everything that a path doesn't select.
+				XElement? parts = DocumentationInheritance.Inherit(
+					inheritdoc,
+					comment.Content ?? new XElement(inheritor.Content.Name),
+					_crefs.GetTarget(symbol),
+					names,
+					omitted,
+					comment.Omitted);
+				if (parts is null)
+				{
+					this.AddInvalidPath(inheritor, inheritdoc);
+
+					return null;
+				}
+
 				if (inherited is null)
 				{
 					inherited = parts;
@@ -767,6 +873,13 @@ public static partial class SolutionQueries
 			if (areEqual)
 			{
 				inheritor.Comment.AddOmitted(omitted);
+				if (GetMissing(inheritor, inheritdoc, inherited!, isExplained) is string missing)
+				{
+					string source = sources.Count == 1
+						? this.Describe(sources[0].Symbol)
+						: "every interface that it could inherit from";
+					this.AddProblem(inheritor, $"the documentation of {source} {missing}.");
+				}
 
 				return inherited;
 			}
@@ -780,9 +893,7 @@ public static partial class SolutionQueries
 						_crefs.GetTarget(symbol),
 						DocumentationInheritance.Copy(
 							comment.Content,
-							origin: null,
-							GetRelatedNames(inheritor.Symbol, symbol, _cancellationToken),
-							inheriting: null));
+							GetRelatedNames(inheritor.Symbol, symbol, _cancellationToken)));
 				}
 			}
 
@@ -818,37 +929,33 @@ public static partial class SolutionQueries
 
 			Dictionary<string, (string Name, bool IsTypeParameter)>? typeArguments = GetTypeArguments(symbol);
 			XElement? content = documentation.Content;
-			bool isImplicit = content is null || !DocumentationInheritance.HasDocumentation(content);
+			bool isImplicit = InheritsImplicitly(definition, documentation);
 			if (isImplicit)
 			{
-				// A member without documentation passes on that of what it overrides or implements. Nothing else does.
-				if (symbol is not (IMethodSymbol { MethodKind: not MethodKind.Constructor } or IPropertySymbol or IEventSymbol))
-				{
-					return comment;
-				}
-
-				content = new XElement("member", new XElement("inheritdoc"));
+				content = DocumentationInheritance.CreateInheriting();
+			}
+			else if (content is null || !DocumentationInheritance.HasDocumentation(content))
+			{
+				return comment;
 			}
 			else
 			{
-				_crefs.Resolve(compilation, definition, content!);
+				_crefs.Resolve(compilation, definition, content);
 				if (typeArguments is not null)
 				{
 					content = DocumentationInheritance.Copy(
-						content!,
-						origin: null,
-						new DocumentationInheritance.NameChanges { TypeArguments = typeArguments },
-						inheriting: null);
+						content,
+						new DocumentationInheritance.NameChanges { TypeArguments = typeArguments });
 				}
 			}
 
-			this.ReplaceInheritdocs(new Inheritor(symbol, compilation, comment, content!, typeArguments, IsImplicit: isImplicit));
+			this.ReplaceInheritdocs(new Inheritor(symbol, compilation, comment, content, typeArguments, isImplicit, IsRequested: false));
 			if (documentation.Xml is not null && IsIncludeMissing(definition, documentation.Xml, _cancellationToken))
 			{
 				comment.AddProblem(MISSING_INCLUDE);
 			}
 
-			if (DocumentationInheritance.HasDocumentation(content!))
+			if (DocumentationInheritance.HasDocumentation(content))
 			{
 				comment.Content = content;
 			}
@@ -862,15 +969,16 @@ public static partial class SolutionQueries
 		/// <param name="inheritor">The comment.</param>
 		private void ReplaceInheritdocs(Inheritor inheritor)
 		{
-			// The first one wins if several have the same part, because what a comment has already inherited is its own for the next.
+			// The comment can have a part itself, ask for it with a path, or get it because it stands for everything. This order makes the
+			// first of these win, wherever the elements are. After that, what was inherited first wins over what comes later.
 			foreach (XElement inheritdoc in DocumentationInheritance.FindInheritdocs(inheritor.Content) ?? [])
 			{
 				DocumentationInheritance.MoveNodes(from: inheritdoc, before: inheritdoc);
 				DocumentationInheritance.Replace(
 					inheritdoc,
 					inheritdoc.Attribute("cref") is XAttribute cref
-						? this.InheritFromCref(inheritor, cref)
-						: this.InheritFromHierarchy(inheritor));
+						? this.InheritFromCref(inheritor, inheritdoc, cref)
+						: this.InheritFromHierarchy(inheritor, inheritdoc));
 			}
 		}
 	}
@@ -904,6 +1012,15 @@ public static partial class SolutionQueries
 		public bool IsDocumented => this.Content is not null || this.Conflicts is not null;
 
 		/// <summary>
+		/// Gets a value that indicates whether nobody wrote this comment.
+		/// </summary>
+		/// <value>
+		/// <see langword="true"/> if it only has what the member overrides or implements; otherwise, <see langword="false"/>, also if
+		/// that is the case for a comment that it inherits from.
+		/// </value>
+		public bool IsImplicit { get; init; }
+
+		/// <summary>
 		/// Gets what the comment doesn't inherit because something nearer already has the same part.
 		/// </summary>
 		/// <remarks>
@@ -912,7 +1029,7 @@ public static partial class SolutionQueries
 		/// <value>
 		/// The parts without repetitions, those of nearer sources first, or <see langword="null"/> if there are none.
 		/// </value>
-		public List<DocumentationInheritance.OmittedPart>? Omitted { get; private set; }
+		public List<DocumentationInheritance.SourcePart>? Omitted { get; private set; }
 
 		/// <summary>
 		/// Gets the reasons that the comment doesn't have everything that it should inherit.
@@ -943,9 +1060,9 @@ public static partial class SolutionQueries
 		/// Adds the parts that this comment doesn't inherit, unless they are already there.
 		/// </summary>
 		/// <param name="omitted">The parts.</param>
-		public void AddOmitted(List<DocumentationInheritance.OmittedPart> omitted)
+		public void AddOmitted(List<DocumentationInheritance.SourcePart> omitted)
 		{
-			foreach (DocumentationInheritance.OmittedPart part in omitted)
+			foreach (DocumentationInheritance.SourcePart part in omitted)
 			{
 				this.Omitted ??= [];
 				if (!this.Omitted.Contains(part))
@@ -999,6 +1116,6 @@ public static partial class SolutionQueries
 		InheritableComment Comment,
 		XElement Content,
 		Dictionary<string, (string Name, bool IsTypeParameter)>? TypeArguments,
-		bool IsImplicit = false,
-		bool IsRequested = false);
+		bool IsImplicit,
+		bool IsRequested);
 }

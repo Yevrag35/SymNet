@@ -4,8 +4,7 @@ namespace SymNet.Analysis;
 /// Represents a part of a documentation comment that has no field of its own in <see cref="DocumentationSections"/>.
 /// </summary>
 /// <param name="Element">
-/// The name of the XML element, such as <c>inheritdoc</c> or a custom one, or <see langword="null"/> for text that isn't in
-/// any element.
+/// The name of the XML element, which is usually a custom one, or <see langword="null"/> for text that isn't in any element.
 /// </param>
 /// <param name="Attributes">
 /// The attributes of the element by their names, in the order that they are written in, or <see langword="null"/> if it has

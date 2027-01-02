@@ -214,27 +214,29 @@ public sealed partial class SolutionTools
 	[McpServerTool(Name = "get_documentation", ReadOnly = true, OpenWorld = false)]
 	[Description("""
 		Gets the XML documentation comment of a type or a member as plain text, divided into summary, remarks, parameters,
-		exceptions, safety, and so on. An answer without documentation means that there is no comment, or an empty one, unless
-		problems or conflictingDocumentation says something else. For a member of an extension block, extensionBlock has the
-		comment of the block, which describes the receiver. other has custom elements and text outside every element.
+		exceptions, safety, and so on. An answer without documentation means that there is no comment, or an empty one, and nothing
+		to inherit, unless problems or conflictingDocumentation says something else. For a member of an extension block,
+		extensionBlock has the comment of the block, which describes the receiver. other has custom elements and text outside every
+		element.
 		Documentation that the comment includes from an XML file is part of the answer, and problems says if it couldn't be
 		included.
 		If the comment has an inheritdoc, the answer has what that stands for, with the parameter names and type arguments of the
 		type or member that you asked about. inheritedFrom lists the types and members that the text was written for, each with
-		the elements that come from it. One without an id is from .NET or a NuGet package. Everything else is from the comment
-		itself, which always wins. If a source has an element too that the comment or a nearer source already has, its text is
-		left out, and omittedElements of that source names it. It can be a part of the contract that the answer doesn't have,
-		such as the remarks of an interface, so ask about the id of the source when that matters. When several interfaces could
-		be meant and disagree, nothing is inherited from them, and conflictingDocumentation has what each one says. Don't treat
-		any of those as the contract without looking at the code. problems says why an inheritdoc adds nothing.
+		the elements that come from it, in whole or in part. One without an id is from .NET or a NuGet package. Everything else is
+		from the comment itself. If a source has an element too that the comment or a nearer source already has, its text is left
+		out, and omittedElements of that source names it. It can be a part of the contract that the answer doesn't have, such as
+		the remarks of an interface, so ask about the id of the source when that matters. An inheritdoc with a path, or inside
+		another element, only adds what it asks for, and always adds that. When several interfaces could be meant and disagree,
+		nothing is inherited from them, and conflictingDocumentation has what each one says. Don't treat any of those as the
+		contract without looking at the code. problems says why an inheritdoc adds nothing.
+		A member without a comment gets the documentation of what it overrides or implements. isImplicit marks every source of
+		that, and means that nobody wrote that the text holds for this member. Its behavior can differ, so look at the code when
+		that matters. A type or a constructor without a comment inherits nothing.
 		references lists the types and members of the solution that the text names, each with an id that the other tools accept
 		unchanged. If a name is ambiguous, it has candidates instead of an id, because nothing says which one the author meant.
 		What .NET and NuGet packages declare, and members that the compiler adds, are only named in the text and never listed.
 		unresolvedReferences has names that the compiler can't resolve. They are usually mistakes in the comment, so don't
 		search for them.
-		An inheritdoc in other isn't followed, because it has a path or is inside another element. Look its cref up in references
-		for the id to ask about next. A member without a comment inherits nothing here, but relatedMembers from find_references
-		lists what it overrides or implements.
 		Documentation says what the author intended, and the code can differ from it.
 		""")]
 	public Task<DocumentationResult> GetDocumentationAsync(

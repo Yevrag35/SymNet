@@ -18,13 +18,13 @@ public static partial class SolutionQueries
 	/// </summary>
 	/// <remarks>
 	/// <para>
-	/// A comment only inherits if it has an <c>inheritdoc</c> element, and what it says itself always stays. The result says which
-	/// type or member each inherited element was written for, and which elements of it are left out because the comment already has
-	/// them. If interfaces that are equally near disagree, nothing is inherited from any of them, and the result has what each one says
-	/// instead.
+	/// What a comment says itself always stays, and an <c>inheritdoc</c> element adds to it. The result says which type or member each
+	/// inherited element was written for, and which elements of it are left out because the comment already has them. If interfaces
+	/// that are equally near disagree, nothing is inherited from any of them, and the result has what each one says instead.
 	/// </para>
 	/// <para>
-	/// An <c>inheritdoc</c> element with a <c>path</c>, and one inside another element, isn't followed. The result lists it instead.
+	/// A member without a comment gets what such an element would give it if it overrides or implements another one. The result marks
+	/// that, because nobody wrote that it holds for this member.
 	/// </para>
 	/// </remarks>
 	/// <param name="loaded">The solution that contains the symbol.</param>
@@ -58,6 +58,14 @@ public static partial class SolutionQueries
 
 		DocumentationComment comment = GetDocumentationComment(symbol, cancellationToken);
 		DocumentationComment blockComment = block is null ? default : GetDocumentationComment(block, cancellationToken);
+
+		// Most members without a comment have nothing to inherit from, and finding that out first is cheaper than the rest.
+		bool isImplicit = InheritsImplicitly(symbol, comment) && InheritanceResolver.HasSource(symbol, cancellationToken);
+		if (isImplicit)
+		{
+			comment = comment with { Content = DocumentationInheritance.CreateInheriting() };
+		}
+
 		SymbolKeys keys = new(loaded, cancellationToken);
 		CrefResolver crefs = new(keys, compilation, type, cancellationToken);
 		if (comment.Content is not null)
@@ -80,8 +88,10 @@ public static partial class SolutionQueries
 				keys,
 				crefs,
 				cancellationToken);
-			inheriting = comment.Content is null ? null : inheritance.Expand(symbol, compilation, comment.Content);
-			blockInheriting = blockComment.Content is null ? null : inheritance.Expand(block!, compilation, blockComment.Content);
+			inheriting = comment.Content is null ? null
+				: inheritance.Expand(symbol, compilation, comment.Content, isImplicit);
+			blockInheriting = blockComment.Content is null ? null
+				: inheritance.Expand(block!, compilation, blockComment.Content, isImplicit: false);
 		}
 
 		// The names in the text depend on everything that the whole answer refers to, so that comes before reading any of it.
@@ -164,7 +174,8 @@ public static partial class SolutionQueries
 					source.Id,
 					source.Id is null ? source.DocumentationId : null,
 					documentation,
-					isExtensionBlock));
+					isExtensionBlock,
+					comment.IsImplicit));
 			}
 		}
 	}
@@ -196,7 +207,8 @@ public static partial class SolutionQueries
 				source.Id is null ? source.DocumentationId : null,
 				elements.Count > 0 ? elements : null,
 				omitted.Count > 0 ? omitted : null,
-				isExtensionBlock));
+				isExtensionBlock,
+				comment.IsImplicit));
 		}
 	}
 
@@ -233,7 +245,7 @@ public static partial class SolutionQueries
 
 		foreach (XNode node in comment.Content.Nodes())
 		{
-			foreach (CrefTarget source in node.Annotations<CrefTarget>())
+			foreach ((CrefTarget source, _) in node.Annotations<DocumentationInheritance.SourcePart>())
 			{
 				crefs.AddSource(source);
 			}
@@ -355,6 +367,21 @@ public static partial class SolutionQueries
 	}
 
 	/// <summary>
+	/// Determines whether a member gets the documentation of what it overrides or implements although it doesn't say so.
+	/// </summary>
+	/// <param name="symbol">The type or the member. Nothing but a member that could have such a relation inherits like this.</param>
+	/// <param name="comment">Its comment.</param>
+	/// <returns>
+	/// <see langword="true"/> if there is no comment, or only one without text; otherwise, <see langword="false"/>, also if the
+	/// compiler ignores the comment.
+	/// </returns>
+	private static bool InheritsImplicitly(ISymbol symbol, DocumentationComment comment)
+	{
+		return symbol is IMethodSymbol { MethodKind: not MethodKind.Constructor } or IPropertySymbol or IEventSymbol
+			&& (comment.Content is null ? comment.Xml is null : !DocumentationInheritance.HasDocumentation(comment.Content));
+	}
+
+	/// <summary>
 	/// Determines whether the compiler removed an include from a comment without putting anything in its place.
 	/// </summary>
 	/// <remarks>
@@ -401,21 +428,19 @@ public static partial class SolutionQueries
 		ref List<string>? problems,
 		CancellationToken cancellationToken)
 	{
-		if (comment.Xml is null)
-		{
-			return null;
-		}
-
 		if (comment.Content is null)
 		{
-			problems ??= [];
-			problems.Add(malformedProblem);
+			if (comment.Xml is not null)
+			{
+				problems ??= [];
+				problems.Add(malformedProblem);
+			}
 
 			return null;
 		}
 
 		DocumentationSections? documentation = DocumentationReader.Read(comment.Content, typeId, ref problems);
-		if (IsIncludeMissing(comment.Symbol, comment.Xml, cancellationToken))
+		if (comment.Xml is not null && IsIncludeMissing(comment.Symbol, comment.Xml, cancellationToken))
 		{
 			problems ??= [];
 			problems.Add(MISSING_INCLUDE);
@@ -440,7 +465,7 @@ public static partial class SolutionQueries
 	/// <param name="Xml">The XML, or <see langword="null"/> if there is no comment.</param>
 	/// <param name="Content">
 	/// The elements of the XML, or <see langword="null"/> if there is no comment or the compiler ignores it. Unlike
-	/// <paramref name="Xml"/>, they change when inherited documentation is added.
+	/// <paramref name="Xml"/>, they change when inherited documentation is added, which can also be all that there is.
 	/// </param>
 	private readonly record struct DocumentationComment(ISymbol Symbol, string? Xml, XElement? Content);
 }
