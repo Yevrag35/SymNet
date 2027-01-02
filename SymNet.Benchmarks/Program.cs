@@ -8,8 +8,8 @@ namespace SymNet.Benchmarks;
 
 /// <summary>
 /// Measures how long reference searches take, how much memory they allocate and hold on to, and how long the answers are.
-/// It also measures how long it takes to find out whether files have changed, and to convert the answers to JSON, and what calls
-/// cost apart from their queries.
+/// It also measures questions about documentation in the same way, how long it takes to find out whether files have changed, and to
+/// convert the answers to JSON, and what calls cost apart from their queries.
 /// </summary>
 /// <remarks>
 /// Every run is a process of its own, because a search is faster when an earlier one already looked at the same code.
@@ -19,6 +19,7 @@ internal static class Program
 {
 	private const string USAGE = """
 		Usage: SymNet.Benchmarks <stress | solution file> [--unresolved]
+		       SymNet.Benchmarks documentation <stress | solution file>
 		       SymNet.Benchmarks freshness <stress | solution file>
 		       SymNet.Benchmarks reload <stress | solution file>
 		       SymNet.Benchmarks orchestration [synchronous | suspended | contended]
@@ -27,6 +28,8 @@ internal static class Program
 		  stress           Generates a solution that is much worse than real code, and searches it.
 		  solution file    Searches for 500 different types and members, chosen at random but always the same ones.
 		  --unresolved     Also looks for uses of the names that the compiler can't resolve.
+		  documentation    Asks for the documentation of 500 different types and members, for each of them once and then again. In
+		                   the generated solution, it first asks about those whose documentation is the most work.
 		  freshness        Measures checks for changed files, and queries with and without one. It only changes a file, to measure
 		                   that too, in the generated solution.
 		  reload           Measures the first load and the ones after it, and what stays in memory from one to the next.
@@ -48,6 +51,15 @@ internal static class Program
 		if (args is ["serialization", .. string[] rest])
 		{
 			return SerializationProgram.Run(rest);
+		}
+
+		if (args is ["documentation", string documented])
+		{
+			await (documented == "stress"
+				? DocumentationBenchmark.RunAsync(StressSolution.Create(), StressSolution.Documented)
+				: DocumentationBenchmark.RunAsync(documented, worstCases: []));
+
+			return 0;
 		}
 
 		if (args is ["freshness", string solution])
@@ -103,11 +115,11 @@ internal static class Program
 	}
 
 	/// <summary>
-	/// Chooses the types and members to search for in a solution.
+	/// Chooses the types and members of a solution to ask about.
 	/// </summary>
 	/// <param name="loaded">The solution.</param>
 	/// <returns>The IDs, which are the same every time as long as the solution doesn't change.</returns>
-	private static async Task<SymbolIdentity[]> ChooseSymbolsAsync(LoadedSolution loaded)
+	internal static async Task<SymbolIdentity[]> ChooseSymbolsAsync(LoadedSolution loaded)
 	{
 		List<SymbolIdentity> all = [];
 		foreach (Project project in loaded.Solution.Projects)
@@ -139,7 +151,7 @@ internal static class Program
 	/// Describes the memory in use after everything that isn't needed anymore is gone.
 	/// </summary>
 	/// <returns>The description.</returns>
-	private static string GetMemory()
+	internal static string GetMemory()
 	{
 		GC.Collect(GC.MaxGeneration, GCCollectionMode.Aggressive, blocking: true, compacting: true);
 		GC.WaitForPendingFinalizers();
@@ -150,9 +162,10 @@ internal static class Program
 	/// <summary>
 	/// Describes how long answers are when the server sends them to a client.
 	/// </summary>
+	/// <typeparam name="T">The type of the answers.</typeparam>
 	/// <param name="results">The answers.</param>
 	/// <returns>The description.</returns>
-	private static string GetSizes(IEnumerable<ReferencesResult> results)
+	internal static string GetSizes<T>(IEnumerable<T> results)
 	{
 		int[] sizes = [.. results
 			.Select(static result => JsonSerializer.Serialize(result, SolutionTools.SerializerOptions).Length)
@@ -218,10 +231,9 @@ internal static class Program
 	/// <returns>The task that completes when the results have been written.</returns>
 	private static async Task RunStressAsync(LoadedSolution loaded, bool includeUnresolved)
 	{
-		ProjectIdentity library = new("Library/Library.csproj", "net11.0");
 		foreach (string memberId in StressSolution.Searches)
 		{
-			SymbolIdentity id = new(library, memberId);
+			SymbolIdentity id = new(StressSolution.Library, memberId);
 			(double first, double firstSize, ReferencesResult result) = await SearchAsync(loaded, id, includeUnresolved);
 			(double again, double againSize, _) = await SearchAsync(loaded, id, includeUnresolved);
 			Console.WriteLine(

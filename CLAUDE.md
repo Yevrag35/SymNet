@@ -28,6 +28,7 @@ Spokes:
 - Run all tests: `dotnet test`
 - Run one test class: `dotnet test --filter-class SymNet.Tests.<class name>`
 - Measure reference searches: `dotnet run --project SymNet.Benchmarks -c Release -- stress`. The generated solution is a worst case. For a representative workload, replace `stress` with the path of a real solution that the user has authorized.
+- Measure questions about documentation: `dotnet run --project SymNet.Benchmarks -c Release -- documentation stress`, or with the path of a solution that the user has authorized in place of `stress`.
 - Measure checks for changed files: `dotnet run --project SymNet.Benchmarks -c Release -- freshness stress`, or with the path of a solution that the user has authorized in place of `stress`.
 - Measure loading a solution again: `dotnet run --project SymNet.Benchmarks -c Release -- reload stress`, or with the path of a solution that the user has authorized in place of `stress`. It also shows what stays in memory from one load to the next.
 - Measure what a tool call costs apart from its query: `dotnet run --project SymNet.Benchmarks -c Release -- orchestration`. Add `synchronous`, `suspended`, or `contended` to run only that scenario, in a process of its own. It doesn't need another solution.
