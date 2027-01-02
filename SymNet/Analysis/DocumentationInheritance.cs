@@ -13,12 +13,12 @@ namespace SymNet.Analysis;
 /// say the same. Which comment to inherit from is for the caller to find out.
 /// </para>
 /// <para>
-/// A node that a comment inherits has a <see cref="SourcePart"/> as an annotation, which says what type or member it was written
-/// for. If several say the same, it has one for each. Nodes without one are the comment's own. Inherited nodes are always copies, so
+/// A node that a comment inherits has a <see cref="SourceList"/> as an annotation, which says what type or member it was written
+/// for. If several say the same, it has all of them. Nodes without one are the comment's own. Inherited nodes are always copies, so
 /// a comment stays the same whoever inherits from it.
 /// </para>
 /// <para>
-/// If only something inside an element is inherited, the element directly below the comment has the annotations for all of it, and
+/// If only something inside an element is inherited, the element directly below the comment has the annotation for all of it, and
 /// an <see cref="OwnContent"/> if the comment wrote the rest. What a path selects from such an element therefore counts as coming
 /// from everything that the element comes from.
 /// </para>
@@ -31,27 +31,39 @@ internal static class DocumentationInheritance
 	private const int STACK_LENGTH = 256;
 
 	/// <summary>
-	/// Adds the sources of a comment to those of another one that says the same.
+	/// Adds the sources of comments to those of another one that says the same.
 	/// </summary>
 	/// <param name="comment">The comment to add them to, which consists of inherited nodes.</param>
-	/// <param name="same">The other comment, which <see cref="AreEqual"/> is <see langword="true"/> for.</param>
-	public static void AddSources(XElement comment, XElement same)
+	/// <param name="same">
+	/// All other comments that <see cref="AreEqual"/> is <see langword="true"/> for. Their sources are added in this order.
+	/// </param>
+	public static void AddSources(XElement comment, List<XElement> same)
 	{
-		for (XNode? node = comment.FirstNode; node is not null; node = node.NextNode)
+		Dictionary<Part, List<SourceList>> inherited = [];
+		foreach (XElement other in same)
 		{
-			if (GetPart(node, NameChanges.None) is not Part part)
+			for (XNode? node = other.FirstNode; node is not null; node = node.NextNode)
 			{
-				continue;
-			}
-
-			for (XNode? other = same.FirstNode; other is not null; other = other.NextNode)
-			{
-				if (GetPart(other, NameChanges.None) != part)
+				if (GetPart(node, NameChanges.None) is not Part part || node.Annotation<SourceList>() is not SourceList sources)
 				{
 					continue;
 				}
 
-				AddMissingSources(node, other);
+				if (!inherited.TryGetValue(part, out List<SourceList>? lists))
+				{
+					lists = new List<SourceList>(same.Count);
+					inherited.Add(part, lists);
+				}
+
+				lists.Add(sources);
+			}
+		}
+
+		for (XNode? node = comment.FirstNode; node is not null; node = node.NextNode)
+		{
+			if (GetPart(node, NameChanges.None) is Part part && inherited.TryGetValue(part, out List<SourceList>? lists))
+			{
+				AddMissingSources(node, lists);
 			}
 		}
 	}
@@ -197,7 +209,7 @@ internal static class DocumentationInheritance
 		for (XNode? node = comment.FirstNode; node is not null; node = node.NextNode)
 		{
 			string? name = null;
-			foreach (SourcePart part in node.Annotations<SourcePart>())
+			foreach (SourcePart part in GetSources(node))
 			{
 				name ??= GetName(node);
 				if (name is null)
@@ -229,6 +241,18 @@ internal static class DocumentationInheritance
 		}
 
 		return sources;
+	}
+
+	/// <summary>
+	/// Gets what types or members a node was written for.
+	/// </summary>
+	/// <param name="node">The node directly below its comment.</param>
+	/// <returns>
+	/// The types or members, each with the part of its comment, or an empty sequence if the comment with the node wrote all of it.
+	/// </returns>
+	public static OneOrListOf<SourcePart> GetSources(XNode node)
+	{
+		return node.Annotation<SourceList>()?.Parts ?? default;
 	}
 
 	/// <summary>
@@ -360,10 +384,16 @@ internal static class DocumentationInheritance
 					section.AddAnnotation(OwnContent.Instance);
 				}
 
+				List<SourceList> lists = [];
 				for (XNode? node = inherited.FirstNode; node is not null; node = node.NextNode)
 				{
-					AddMissingSources(section, node);
+					if (node.Annotation<SourceList>() is SourceList sources)
+					{
+						lists.Add(sources);
+					}
 				}
+
+				AddMissingSources(section, lists);
 			}
 
 			MoveNodes(from: inherited, before: inheritdoc);
@@ -373,25 +403,62 @@ internal static class DocumentationInheritance
 	}
 
 	/// <summary>
-	/// Adds what type or member each part of a node was written for to another node.
+	/// Adds what types or members other nodes were written for to a node.
 	/// </summary>
-	/// <param name="node">The node to add it to. What it already has isn't added again.</param>
-	/// <param name="inherited">The inherited node.</param>
-	private static void AddMissingSources(XNode node, XNode inherited)
+	/// <param name="node">The node to add them to. What it already has comes first, and isn't added again.</param>
+	/// <param name="inherited">The sources of each of the other nodes, in the order to add them in.</param>
+	private static void AddMissingSources(XNode node, List<SourceList> inherited)
 	{
-		foreach (SourcePart source in inherited.Annotations<SourcePart>())
+		SourceList? own = node.Annotation<SourceList>();
+		SourceList? previous = own;
+		OneOrListOf<SourcePart> missing = default;
+		HashSet<SourcePart>? known = null;
+		foreach (SourceList sources in inherited)
 		{
-			bool isKnown = false;
-			foreach (SourcePart known in node.Annotations<SourcePart>())
+			// Comments that say the same often inherited it from the same sources, and the nodes of one comment share their list.
+			if (sources == previous || sources.HasSameParts(own))
 			{
-				isKnown |= known == source;
+				continue;
 			}
 
-			if (!isKnown)
+			previous = sources;
+			if (known is null)
 			{
-				node.AddAnnotation(source);
+				known = [];
+				foreach (SourcePart source in GetSources(node))
+				{
+					_ = known.Add(source);
+				}
+			}
+
+			foreach (SourcePart source in sources.Parts)
+			{
+				if (known.Add(source))
+				{
+					missing = missing.Add(source);
+				}
 			}
 		}
+
+		if (missing.Count == 0)
+		{
+			return;
+		}
+
+		// Other nodes can share the list that the node has now, so that one has to stay the same.
+		OneOrListOf<SourcePart> all = default;
+		foreach (SourcePart source in GetSources(node))
+		{
+			all = all.Add(source);
+		}
+
+		foreach (SourcePart source in missing)
+		{
+			all = all.Add(source);
+		}
+
+		node.RemoveAnnotations<SourceList>();
+		node.AddAnnotation(new SourceList(all));
 	}
 
 	/// <summary>
@@ -409,7 +476,7 @@ internal static class DocumentationInheritance
 			omitted.Add(new SourcePart(origin, part));
 		}
 
-		foreach (SourcePart known in node.Annotations<SourcePart>())
+		foreach (SourcePart known in GetSources(node))
 		{
 			omitted.Add(known.Rename(names));
 		}
@@ -641,6 +708,8 @@ internal static class DocumentationInheritance
 		XElement copy = new(source.Name);
 		HashSet<Part> parts = [];
 		XNode? previous = null;
+		XNode? previousSection = null;
+		SourceList? sources = null;
 		foreach (XNode node in nodes)
 		{
 			XNode section = node.Parent == source ? node : GetSection(node);
@@ -657,7 +726,14 @@ internal static class DocumentationInheritance
 			}
 
 			XNode copied = node is XElement element ? CopyElement(element, names) : new XText(((XText)node).Value);
-			SetSources(copied, section, origin, GetPart(section, names), names);
+			if (section != previousSection)
+			{
+				// A path can select many nodes of one element, and a long list for each of them would take a lot of memory.
+				sources = GetCopiedSources(section, origin, GetPart(section, names), names);
+				previousSection = section;
+			}
+
+			copied.AddAnnotation(sources!);
 			copy.Add(copied);
 			previous = node;
 			if (GetPart(section, NameChanges.None) is Part part)
@@ -684,6 +760,36 @@ internal static class DocumentationInheritance
 		}
 
 		return copy;
+	}
+
+	/// <summary>
+	/// Gets what type or member a copy of a node was written for.
+	/// </summary>
+	/// <param name="node">The node directly below its comment that is copied, or that has what is copied in it.</param>
+	/// <param name="origin">
+	/// The type or the member that the comment belongs to, or <see langword="null"/> if the copy is for the same one.
+	/// </param>
+	/// <param name="part">The part that <paramref name="node"/> belongs to, with the changed names, if it is one.</param>
+	/// <param name="names">The names to change.</param>
+	/// <returns>
+	/// The sources, or <see langword="null"/> if the copy is for the same type or member and nothing in the node is inherited.
+	/// </returns>
+	private static SourceList? GetCopiedSources(XNode node, CrefTarget? origin, Part? part, NameChanges names)
+	{
+		SourceList? known = node.Annotation<SourceList>()?.Rename(names);
+		if (origin is null || !IsOwn(node))
+		{
+			return known;
+		}
+
+		OneOrListOf<SourcePart> sources = default(OneOrListOf<SourcePart>)
+			.Add(new SourcePart(origin, part ?? new Part((node as XElement)?.Name.LocalName ?? "", Subject: null)));
+		foreach (SourcePart source in known?.Parts ?? default)
+		{
+			sources = sources.Add(source);
+		}
+
+		return new SourceList(sources);
 	}
 
 	/// <summary>
@@ -865,7 +971,7 @@ internal static class DocumentationInheritance
 	{
 		for (XNode? node = element.FirstNode; node is not null; node = node.NextNode)
 		{
-			bool isOwn = node.Annotation<SourcePart>() is null && node switch
+			bool isOwn = node.Annotation<SourceList>() is null && node switch
 			{
 				XText text => !string.IsNullOrWhiteSpace(text.Value),
 				XElement { HasElements: true } child => HasOwnContent(child),
@@ -909,7 +1015,7 @@ internal static class DocumentationInheritance
 		(string element, object? subject) = part.Part;
 		for (XNode? node = comment.FirstNode; node is not null; node = node.NextNode)
 		{
-			foreach (SourcePart known in node.Annotations<SourcePart>())
+			foreach (SourcePart known in GetSources(node))
 			{
 				if (known.Source == part.Source
 					&& known.Part.Element == element
@@ -940,7 +1046,7 @@ internal static class DocumentationInheritance
 	/// <returns><see langword="false"/> if all of it is inherited; otherwise, <see langword="true"/>.</returns>
 	private static bool IsOwn(XNode node)
 	{
-		return node.Annotation<SourcePart>() is null || node.Annotation<OwnContent>() is not null;
+		return node.Annotation<SourceList>() is null || node.Annotation<OwnContent>() is not null;
 	}
 
 	/// <summary>
@@ -1034,7 +1140,7 @@ internal static class DocumentationInheritance
 	/// Adds what type or member a node was written for to a copy of it.
 	/// </summary>
 	/// <param name="copy">The copy, which doesn't have any annotations yet.</param>
-	/// <param name="node">The node directly below its comment that was copied, or that has what was copied in it.</param>
+	/// <param name="node">The node directly below its comment that was copied.</param>
 	/// <param name="origin">
 	/// The type or the member that the comment belongs to, or <see langword="null"/> if the copy is for the same one.
 	/// </param>
@@ -1042,18 +1148,14 @@ internal static class DocumentationInheritance
 	/// <param name="names">The names to change.</param>
 	private static void SetSources(XNode copy, XNode node, CrefTarget? origin, Part? part, NameChanges names)
 	{
-		if (origin is not null && IsOwn(node))
-		{
-			copy.AddAnnotation(new SourcePart(origin, part ?? new Part((node as XElement)?.Name.LocalName ?? "", Subject: null)));
-		}
-		else if (node.Annotation<OwnContent>() is OwnContent own)
+		if (origin is null && node.Annotation<OwnContent>() is OwnContent own)
 		{
 			copy.AddAnnotation(own);
 		}
 
-		foreach (SourcePart known in node.Annotations<SourcePart>())
+		if (GetCopiedSources(node, origin, part, names) is SourceList sources)
 		{
-			copy.AddAnnotation(known.Rename(names));
+			copy.AddAnnotation(sources);
 		}
 	}
 
@@ -1228,6 +1330,89 @@ internal static class DocumentationInheritance
 			string changed = names.GetName(this.Part.Element, name);
 
 			return changed == name ? this : this with { Part = new Part(this.Part.Element, changed) };
+		}
+	}
+
+	/// <summary>
+	/// Represents the annotation of an inherited node, which says what types or members it was written for.
+	/// </summary>
+	/// <remarks>
+	/// An instance never changes, so a copy of a node shares the one of the original unless a name in it is different. A hierarchy can
+	/// pass the same long list on through many comments.
+	/// </remarks>
+	private sealed class SourceList
+	{
+		/// <summary>
+		/// Gets the types or members, each with the part of its comment.
+		/// </summary>
+		/// <value>The sources in a fixed order, of which there is at least one. Nothing can be added to them.</value>
+		public OneOrListOf<SourcePart> Parts { get; }
+
+		/// <summary>
+		/// Initializes a new <see cref="SourceList"/> instance with the sources of a node.
+		/// </summary>
+		/// <param name="parts">The sources, which nothing else uses.</param>
+		public SourceList(OneOrListOf<SourcePart> parts)
+		{
+			this.Parts = parts;
+		}
+
+		/// <summary>
+		/// Determines whether another list has the same sources in the same order.
+		/// </summary>
+		/// <param name="other">The other list, or <see langword="null"/> if there is none.</param>
+		/// <returns>
+		/// <see langword="true"/> if it does; otherwise, <see langword="false"/>, also if only the order is different.
+		/// </returns>
+		public bool HasSameParts(SourceList? other)
+		{
+			if (other is null || other.Parts.Count != this.Parts.Count)
+			{
+				return false;
+			}
+
+			OneOrListOf<SourcePart>.Enumerator others = other.Parts.GetEnumerator();
+			foreach (SourcePart part in this.Parts)
+			{
+				if (!others.MoveNext() || others.Current != part)
+				{
+					return false;
+				}
+			}
+
+			return true;
+		}
+
+		/// <summary>
+		/// Gets the same sources with other names.
+		/// </summary>
+		/// <param name="names">The names to change.</param>
+		/// <returns>The sources, which is this instance if nothing changes.</returns>
+		public SourceList Rename(NameChanges names)
+		{
+			if (names is { Parameters: null, TypeArguments: null, TypeParameters: null })
+			{
+				return this;
+			}
+
+			bool isChanged = false;
+			foreach (SourcePart part in this.Parts)
+			{
+				isChanged |= part.Rename(names) != part;
+			}
+
+			if (!isChanged)
+			{
+				return this;
+			}
+
+			OneOrListOf<SourcePart> renamed = default;
+			foreach (SourcePart part in this.Parts)
+			{
+				renamed = renamed.Add(part.Rename(names));
+			}
+
+			return new SourceList(renamed);
 		}
 	}
 

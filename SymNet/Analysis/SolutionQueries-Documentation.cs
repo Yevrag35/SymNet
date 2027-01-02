@@ -245,7 +245,7 @@ public static partial class SolutionQueries
 
 		foreach (XNode node in comment.Content.Nodes())
 		{
-			foreach ((CrefTarget source, _) in node.Annotations<DocumentationInheritance.SourcePart>())
+			foreach ((CrefTarget source, _) in DocumentationInheritance.GetSources(node))
 			{
 				crefs.AddSource(source);
 			}
@@ -446,10 +446,10 @@ public static partial class SolutionQueries
 			problems.Add(MISSING_INCLUDE);
 		}
 
-		if (inheriting?.Problems is not null)
+		if (inheriting?.GetProblems() is List<string> inherited)
 		{
 			problems ??= [];
-			problems.AddRange(inheriting.Problems);
+			problems.AddRange(inherited);
 		}
 
 		return documentation;

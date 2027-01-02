@@ -9,6 +9,15 @@ namespace SymNet.Analysis;
 public static partial class SolutionQueries
 {
 	/// <summary>
+	/// The number of comments that a comment can inherit from in a row, each from the next one.
+	/// </summary>
+	/// <remarks>
+	/// A stack of 1.5 MB has space for at least 600. How many more depends on how the runtime compiled this code (.NET 11.0.1), so only
+	/// a limit below that makes the answer the same every time.
+	/// </remarks>
+	private const int MAX_INHERITANCE_DEPTH = 400;
+
+	/// <summary>
 	/// Gets the compilations of a project and of all projects that it refers to, directly or through others.
 	/// </summary>
 	/// <param name="solution">The solution.</param>
@@ -54,6 +63,11 @@ public static partial class SolutionQueries
 	/// </remarks>
 	private sealed class InheritanceResolver
 	{
+		/// <summary>
+		/// What stands for every comment that is beyond the limit. It makes whatever inherits from it exceed the limit too.
+		/// </summary>
+		private static readonly InheritableComment s_tooDeep = new() { Depth = MAX_INHERITANCE_DEPTH };
+
 		private static readonly SymbolDisplayFormat s_typeArgumentFormat = new(
 			typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameOnly,
 			genericsOptions: SymbolDisplayGenericsOptions.IncludeTypeParameters,
@@ -133,6 +147,13 @@ public static partial class SolutionQueries
 			this.ReplaceInheritdocs(
 				new Inheritor(symbol, compilation, comment, content, TypeArguments: null, isImplicit, IsRequested: true));
 			_ = _path.Remove(key);
+			if (comment.Depth > MAX_INHERITANCE_DEPTH)
+			{
+				// Where the limit was reached depends on the order of the interfaces, and it can be in many places, so the problem is only
+				// about this comment.
+				comment.AddProblem($"Some of what {this.DescribeOwner(symbol)} inherits can be missing, because more than "
+					+ $"{MAX_INHERITANCE_DEPTH} comments inherit from each other.");
+			}
 
 			return comment;
 		}
@@ -567,10 +588,8 @@ public static partial class SolutionQueries
 		/// <param name="reason">The rest of the sentence after the word because.</param>
 		private void AddProblem(Inheritor inheritor, string reason)
 		{
-			string owner = inheritor.Symbol is INamedTypeSymbol { TypeKind: TypeKind.Extension }
-				? "the extension block around the member"
-				: this.Describe(inheritor.Symbol);
-			inheritor.Comment.AddProblem($"The inheritdoc in the comment of {owner} adds nothing, because {reason}");
+			inheritor.Comment.AddProblem(
+				$"The inheritdoc in the comment of {this.DescribeOwner(inheritor.Symbol)} adds nothing, because {reason}");
 		}
 
 		/// <summary>
@@ -609,6 +628,18 @@ public static partial class SolutionQueries
 		}
 
 		/// <summary>
+		/// Gets the name of what a comment belongs to for a message.
+		/// </summary>
+		/// <param name="symbol">The type, the member, or the extension block.</param>
+		/// <returns>The name, or words that say which extension block it is.</returns>
+		private string DescribeOwner(ISymbol symbol)
+		{
+			return symbol is INamedTypeSymbol { TypeKind: TypeKind.Extension }
+				? "the extension block around the member"
+				: this.Describe(symbol);
+		}
+
+		/// <summary>
 		/// Gets the comment of a type or a member to inherit from, with what it inherits itself.
 		/// </summary>
 		/// <param name="symbol">The type or the member, with its type arguments.</param>
@@ -622,14 +653,10 @@ public static partial class SolutionQueries
 			}
 
 			_cancellationToken.ThrowIfCancellationRequested();
-			if (!RuntimeHelpers.TryEnsureSufficientExecutionStack())
+			if (_path.Count > MAX_INHERITANCE_DEPTH || !RuntimeHelpers.TryEnsureSufficientExecutionStack())
 			{
-				// Each comment can name the next one, and nothing limits how many do.
-				comment = new InheritableComment();
-				comment.AddProblem(
-					$"Nothing is inherited from {this.Describe(symbol)}, because too many comments inherit from each other.");
-
-				return comment;
+				// This isn't finished, because there can be a shorter way to the same comment.
+				return s_tooDeep;
 			}
 
 			SymbolKey key = _keys.Get(symbol);
@@ -679,13 +706,24 @@ public static partial class SolutionQueries
 			if (sources.Count > 1)
 			{
 				this.RemoveHidden(sources);
+			}
+
+			foreach ((_, InheritableComment comment) in sources)
+			{
+				inheritor.Comment.AddDepth(comment);
+				isExplained |= comment.IsIncomplete;
+			}
+
+			// Only what adds something needs an order. In a large hierarchy without documentation, nothing does.
+			_ = sources.RemoveAll(static source => !source.Comment.IsDocumented && !source.Comment.HasProblems);
+			if (sources.Count > 1)
+			{
 				sources.Sort((x, y) => this.CompareSources(x.Symbol, y.Symbol));
 			}
 
 			foreach ((_, InheritableComment comment) in sources)
 			{
 				inheritor.Comment.AddProblems(comment);
-				isExplained |= comment.Problems is not null;
 			}
 
 			_ = sources.RemoveAll(static source => !source.Comment.IsDocumented);
@@ -729,8 +767,9 @@ public static partial class SolutionQueries
 				KnownTypeParameters = GetTypeParameterNames(inheritor.Symbol, _cancellationToken),
 				TypeArguments = inheritor.TypeArguments,
 			};
+			inheritor.Comment.AddDepth(source);
 			inheritor.Comment.AddProblems(source);
-			bool isExplained = source.Problems is not null;
+			bool isExplained = source.IsIncomplete;
 			isExplained |= AddConflicts(inheritor.Comment, inheritdoc, source, names);
 			if (!source.IsDocumented)
 			{
@@ -805,13 +844,14 @@ public static partial class SolutionQueries
 			List<(ISymbol Symbol, InheritableComment Comment)> sources)
 		{
 			XElement? inherited = null;
+			List<XElement>? same = null;
 			List<DocumentationInheritance.SourcePart> omitted = [];
 			bool areEqual = true;
 			bool isExplained = false;
 			foreach ((ISymbol symbol, InheritableComment comment) in sources)
 			{
 				DocumentationInheritance.NameChanges names = GetRelatedNames(inheritor.Symbol, symbol, _cancellationToken);
-				isExplained |= comment.Problems is not null;
+				isExplained |= comment.IsIncomplete;
 				isExplained |= AddConflicts(inheritor.Comment, inheritdoc, comment, names);
 
 				// What the comment has itself is never inherited, so it makes no difference whether the sources agree about that. The
@@ -836,7 +876,8 @@ public static partial class SolutionQueries
 				}
 				else if (areEqual && DocumentationInheritance.AreEqual(inherited, parts))
 				{
-					DocumentationInheritance.AddSources(inherited, parts);
+					same ??= [];
+					same.Add(parts);
 				}
 				else
 				{
@@ -846,6 +887,11 @@ public static partial class SolutionQueries
 
 			if (areEqual)
 			{
+				if (same is not null)
+				{
+					DocumentationInheritance.AddSources(inherited!, same);
+				}
+
 				inheritor.Comment.AddOmitted(omitted);
 				if (GetMissing(inheritor, inheritdoc, inherited!, isExplained) is string missing)
 				{
@@ -989,6 +1035,8 @@ public static partial class SolutionQueries
 	/// </summary>
 	private sealed class InheritableComment
 	{
+		private List<(string? Problem, InheritableComment? Source)>? _problems;
+
 		/// <summary>
 		/// Gets the documentation that interfaces disagree about.
 		/// </summary>
@@ -1002,6 +1050,21 @@ public static partial class SolutionQueries
 		/// </summary>
 		/// <value>The element that contains them, or <see langword="null"/> if the comment says nothing.</value>
 		public XElement? Content { get; set; }
+
+		/// <summary>
+		/// Gets or sets the number of comments that this one inherits from in a row, each from the next one.
+		/// </summary>
+		/// <remarks>
+		/// This is the longest way down, also if a part of it was already finished. So it doesn't depend on which way came first.
+		/// </remarks>
+		/// <value>The number, which is zero if the comment inherits nothing. It is above the limit if anything was left out.</value>
+		public int Depth { get; set; }
+
+		/// <summary>
+		/// Gets a value that indicates whether <see cref="GetProblems"/> has anything to return.
+		/// </summary>
+		/// <value><see langword="true"/> if it does; otherwise, <see langword="false"/>.</value>
+		public bool HasProblems => _problems is not null;
 
 		/// <summary>
 		/// Gets a value that indicates whether there is anything to inherit from this comment.
@@ -1022,6 +1085,15 @@ public static partial class SolutionQueries
 		public bool IsImplicit { get; init; }
 
 		/// <summary>
+		/// Gets a value that indicates whether anything explains why this comment or one that inherits from it is missing something.
+		/// </summary>
+		/// <value>
+		/// <see langword="true"/> if there is a problem, or if inheriting from this comment exceeds the limit; otherwise,
+		/// <see langword="false"/>.
+		/// </value>
+		public bool IsIncomplete => this.HasProblems || this.Depth >= MAX_INHERITANCE_DEPTH;
+
+		/// <summary>
 		/// Gets what the comment doesn't inherit because something nearer already has the same part.
 		/// </summary>
 		/// <remarks>
@@ -1031,12 +1103,6 @@ public static partial class SolutionQueries
 		/// The parts without repetitions, those of nearer sources first, or <see langword="null"/> if there are none.
 		/// </value>
 		public List<DocumentationInheritance.SourcePart>? Omitted { get; private set; }
-
-		/// <summary>
-		/// Gets the reasons that the comment doesn't have everything that it should inherit.
-		/// </summary>
-		/// <value>The problems, without repetitions, or <see langword="null"/> if there are none.</value>
-		public List<string>? Problems { get; private set; }
 
 		/// <summary>
 		/// Adds one side of a disagreement, unless it is already there.
@@ -1058,6 +1124,15 @@ public static partial class SolutionQueries
 		}
 
 		/// <summary>
+		/// Adds the comments below another one that this one inherits from to <see cref="Depth"/>.
+		/// </summary>
+		/// <param name="source">The other comment, which has to be finished.</param>
+		public void AddDepth(InheritableComment source)
+		{
+			this.Depth = Math.Max(this.Depth, source.Depth + 1);
+		}
+
+		/// <summary>
 		/// Adds the parts that this comment doesn't inherit, unless they are already there.
 		/// </summary>
 		/// <param name="omitted">The parts.</param>
@@ -1074,28 +1149,76 @@ public static partial class SolutionQueries
 		}
 
 		/// <summary>
-		/// Adds a problem, unless it is already there.
+		/// Adds a problem.
 		/// </summary>
 		/// <param name="problem">The problem.</param>
 		public void AddProblem(string problem)
 		{
-			this.Problems ??= [];
-			if (!this.Problems.Contains(problem))
-			{
-				this.Problems.Add(problem);
-			}
+			_problems ??= [];
+			_problems.Add((problem, null));
 		}
 
 		/// <summary>
 		/// Adds the problems of another comment that this one inherits from.
 		/// </summary>
-		/// <param name="source">The other comment.</param>
+		/// <remarks>
+		/// This only remembers the other comment. Many comments can pass on the same problems, and only the comment that was asked about
+		/// needs them.
+		/// </remarks>
+		/// <param name="source">The other comment, which has to be finished.</param>
 		public void AddProblems(InheritableComment source)
 		{
-			foreach (string problem in source.Problems ?? [])
+			if (source.HasProblems)
 			{
-				this.AddProblem(problem);
+				_problems ??= [];
+				_problems.Add((null, source));
 			}
+		}
+
+		/// <summary>
+		/// Gets the reasons that the comment doesn't have everything that it should inherit.
+		/// </summary>
+		/// <remarks>
+		/// Each comment is only looked at once, however many others inherit from it.
+		/// </remarks>
+		/// <returns>
+		/// The problems in the order that they came up in, without repetitions, or <see langword="null"/> if there are none.
+		/// </returns>
+		public List<string>? GetProblems()
+		{
+			if (_problems is null)
+			{
+				return null;
+			}
+
+			List<string> problems = [];
+			HashSet<string> known = new(StringComparer.Ordinal);
+			HashSet<InheritableComment> visited = [];
+			Stack<(InheritableComment Comment, int Next)> path = [];
+			path.Push((this, 0));
+			while (path.TryPop(out (InheritableComment Comment, int Next) current))
+			{
+				if (current.Next == current.Comment._problems!.Count)
+				{
+					continue;
+				}
+
+				path.Push((current.Comment, current.Next + 1));
+				(string? problem, InheritableComment? source) = current.Comment._problems[current.Next];
+				if (problem is null)
+				{
+					if (visited.Add(source!))
+					{
+						path.Push((source!, 0));
+					}
+				}
+				else if (known.Add(problem))
+				{
+					problems.Add(problem);
+				}
+			}
+
+			return problems;
 		}
 	}
 

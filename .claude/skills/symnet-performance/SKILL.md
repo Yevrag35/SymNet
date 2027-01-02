@@ -24,7 +24,7 @@ Preserve intentional optimizations while remaining willing to remove or simplify
 Read the references relevant to the work being performed, regardless of whether the affected code is a hot path.
 
 - `references/buffers.md`: whether a buffer is needed, stack allocation, pooling, and building strings.
-- `references/unchecked-access.md`: access to the storage of collections, unchecked access, and removing bounds checks.
+- `references/unchecked-access.md`: access to the storage of collections, boxing of struct collections, unchecked access, and removing bounds checks.
 - `references/unsafe-code.md`: memory-safety contracts, unsafe contexts, generated code, and access to private members.
 - `references/codegen.md`: disassembly of a method, span loops, inlining, structs passed by reference, static interface members, and throw helpers.
 - `references/threading.md`: parallel work in a query, the cost of asynchronous code, synchronization, and shared state.

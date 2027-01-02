@@ -21,6 +21,19 @@ Exposing storage isn't interchangeable with copying it. Respect aliasing, lifeti
 - Never write to the array behind an `ImmutableArray<T>` that came from Roslyn or that other code can see. Everything that holds the immutable array shares it.
 - When changing the size of a collection directly, as with `CollectionsMarshal.SetCount`, assign every new element before anything reads it.
 
+## Struct collections and interfaces
+
+A collection that is a struct, such as `ImmutableArray<T>`, is boxed whenever it is converted to an interface. That allocates 24 bytes each time, and the call doesn't always show it:
+
+- A parameter such as `IEnumerable<T>` boxes the array, and so does every LINQ method that `ImmutableArrayExtensions` has no overload for.
+- `ImmutableArray<T>.Contains(item, comparer)` boxes it inside .NET, to call an extension method for `IImmutableList<T>`. `array.IndexOf(item, comparer)` is that extension method. `Contains(item)`, without a comparer, doesn't box (.NET 11.0.1, 2027-01-01).
+
+Search the span instead. `array.AsSpan().Contains(item, comparer)` finds the same items without an allocation, and treats a `default` array as an empty one.
+
+Confirm it in the real caller, not in a small test. If the JIT inlines the call, it can put the box on the stack, so a test can report no allocations for code that allocates in the server.
+
+Avoiding the box doesn't make a repeated search cheap. To look for many items in the same collection, put it in a set once.
+
 ## Keep what the type guarantees
 
 - `MemoryMarshal.GetReference` returns a writable reference even for a `ReadOnlySpan<T>`. `SpanMarshal.Ref` returns a read-only one, so writing through it doesn't compile.
