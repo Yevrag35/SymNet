@@ -30,6 +30,7 @@ Spokes:
 - Measure reference searches: `dotnet run --project SymNet.Benchmarks -c Release -- stress`. The generated solution is a worst case. For a representative workload, replace `stress` with the path of a real solution that the user has authorized.
 - Measure checks for changed files: `dotnet run --project SymNet.Benchmarks -c Release -- freshness stress`, or with the path of a solution that the user has authorized in place of `stress`.
 - Measure loading a solution again: `dotnet run --project SymNet.Benchmarks -c Release -- reload stress`, or with the path of a solution that the user has authorized in place of `stress`. It also shows what stays in memory from one load to the next.
+- Measure what a tool call costs apart from its query: `dotnet run --project SymNet.Benchmarks -c Release -- orchestration`. Add `synchronous`, `suspended`, or `contended` to run only that scenario, in a process of its own. It doesn't need another solution.
 - Measure how enums are converted to JSON: `dotnet run --project SymNet.Benchmarks -c Release -- serialization --filter "*"`. It doesn't load a solution.
 
 ## Build configuration

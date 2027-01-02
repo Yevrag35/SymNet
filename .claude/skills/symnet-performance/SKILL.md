@@ -32,8 +32,10 @@ Read the references relevant to the work being performed, regardless of whether 
 
 ## Measuring
 
-- `SymNet.Benchmarks` measures reference searches, checks for changed files, reloads, and conversion to JSON. Run it in Release, without arguments to see what it offers.
+- `SymNet.Benchmarks` measures reference searches, checks for changed files, reloads, the path of a call to its query, and conversion to JSON. Run it in Release, without arguments to see what it offers.
 - Compare the same workload before and after a change, each in a process of its own. Look at time, allocations, and the memory that stays in use separately.
+- Measure asynchronous code separately for calls that complete synchronously and for calls that wait, and check that they really do. Pass what the server passes, such as a token that can be canceled, because libraries often have a cheaper path without it.
+- What a parallel query allocates differs from call to call. To find out what a small part of it costs, alternate between calls with and without that part, and compare the medians.
 - A benchmark keeps the exact operations that it measures, even where other code would use something simpler.
 - Load a solution from outside this repository only if the user authorized that solution.
 

@@ -8,7 +8,8 @@ namespace SymNet.Benchmarks;
 
 /// <summary>
 /// Measures how long reference searches take, how much memory they allocate and hold on to, and how long the answers are.
-/// It also measures how long it takes to find out whether files have changed, and to convert the answers to JSON.
+/// It also measures how long it takes to find out whether files have changed, and to convert the answers to JSON, and what calls
+/// cost apart from their queries.
 /// </summary>
 /// <remarks>
 /// Every run is a process of its own, because a search is faster when an earlier one already looked at the same code.
@@ -20,6 +21,7 @@ internal static class Program
 		Usage: SymNet.Benchmarks <stress | solution file> [--unresolved]
 		       SymNet.Benchmarks freshness <stress | solution file>
 		       SymNet.Benchmarks reload <stress | solution file>
+		       SymNet.Benchmarks orchestration [synchronous | suspended | contended]
 		       SymNet.Benchmarks serialization [check | loop <strategy> | BenchmarkDotNet arguments]
 
 		  stress           Generates a solution that is much worse than real code, and searches it.
@@ -28,6 +30,9 @@ internal static class Program
 		  freshness        Measures checks for changed files, and queries with and without one. It only changes a file, to measure
 		                   that too, in the generated solution.
 		  reload           Measures the first load and the ones after it, and what stays in memory from one to the next.
+		  orchestration    Measures what a call costs on its way from a tool to the query and back, without a query to speak of.
+		                   The calls never wait, wait for their query, or wait for another one. Without the name of one of these
+		                   scenarios, it runs all of them in one process.
 		  serialization    Measures ways to convert enum values in answers to JSON, without loading a solution. With check, it
 		                   compares their output instead. With loop, it only runs one of them for a while.
 		""";
@@ -58,6 +63,13 @@ internal static class Program
 		if (args is ["reload", string reloaded])
 		{
 			await ReloadBenchmark.RunAsync(reloaded == "stress" ? StressSolution.Create() : reloaded);
+
+			return 0;
+		}
+
+		if (args is ["orchestration"] or ["orchestration", "synchronous" or "suspended" or "contended"])
+		{
+			await OrchestrationBenchmark.RunAsync(args is [_, string scenario] ? scenario : null);
 
 			return 0;
 		}
