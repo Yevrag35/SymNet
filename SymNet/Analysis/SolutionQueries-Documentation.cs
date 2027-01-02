@@ -8,12 +8,6 @@ namespace SymNet.Analysis;
 public static partial class SolutionQueries
 {
 	/// <summary>
-	/// The problem that <see cref="IsIncludeMissing"/> finds.
-	/// </summary>
-	private const string MISSING_INCLUDE =
-		"The documentation that an include refers to is missing, because its path selects something other than elements.";
-
-	/// <summary>
 	/// Gets what the documentation comment of a type or a member says, and what it inherits.
 	/// </summary>
 	/// <remarks>
@@ -58,6 +52,11 @@ public static partial class SolutionQueries
 
 		DocumentationComment comment = GetDocumentationComment(symbol, cancellationToken);
 		DocumentationComment blockComment = block is null ? default : GetDocumentationComment(block, cancellationToken);
+		SymbolKeys keys = new(loaded, cancellationToken);
+		CrefResolver crefs = new(keys, compilation, type, cancellationToken);
+		IncludeLocator includes = new(loaded, keys, crefs, cancellationToken);
+		List<string>? missing = includes.Locate(compilation, comment);
+		List<string>? blockMissing = includes.Locate(compilation, blockComment);
 
 		// Most members without a comment have nothing to inherit from, and finding that out first is cheaper than the rest.
 		bool isImplicit = InheritsImplicitly(symbol, comment) && InheritanceResolver.HasSource(symbol, cancellationToken);
@@ -66,8 +65,6 @@ public static partial class SolutionQueries
 			comment = comment with { Content = DocumentationInheritance.CreateInheriting() };
 		}
 
-		SymbolKeys keys = new(loaded, cancellationToken);
-		CrefResolver crefs = new(keys, compilation, type, cancellationToken);
 		if (comment.Content is not null)
 		{
 			crefs.Resolve(compilation, symbol, comment.Content);
@@ -87,6 +84,7 @@ public static partial class SolutionQueries
 				await GetReferencedCompilationsAsync(loaded.Solution, project, cancellationToken).ConfigureAwait(false),
 				keys,
 				crefs,
+				includes,
 				cancellationToken);
 			inheriting = comment.Content is null ? null
 				: inheritance.Expand(symbol, compilation, comment.Content, isImplicit);
@@ -108,16 +106,16 @@ public static partial class SolutionQueries
 			typeId,
 			"The compiler ignores the documentation comment because its XML isn't well-formed. If this is a partial type or member, "
 				+ "one malformed part is enough for that.",
-			ref problems,
-			cancellationToken);
+			missing,
+			ref problems);
 		DocumentationSections? blockDocumentation = ReadDocumentation(
 			blockComment,
 			blockInheriting,
 			typeId,
 			"The compiler ignores the documentation comment of the extension block around the member because its XML isn't "
 				+ "well-formed.",
-			ref problems,
-			cancellationToken);
+			blockMissing,
+			ref problems);
 		List<InheritedDocumentation>? inherited = null;
 		AddInherited(ref inherited, inheriting, isExtensionBlock: false);
 		AddInherited(ref inherited, blockInheriting, isExtensionBlock: true);
@@ -382,33 +380,6 @@ public static partial class SolutionQueries
 	}
 
 	/// <summary>
-	/// Determines whether the compiler removed an include from a comment without putting anything in its place.
-	/// </summary>
-	/// <remarks>
-	/// It does that if the path of the include selects something other than elements. An XML comment is then all that is left. Every
-	/// other include that fails has such a comment in front of it. The comments of the included files themselves are never in
-	/// the XML.
-	/// </remarks>
-	/// <param name="symbol">The symbol.</param>
-	/// <param name="xml">The XML of its comment, with the included files.</param>
-	/// <param name="cancellationToken">The token that cancels the query.</param>
-	/// <returns><see langword="true"/> if an include is missing; otherwise, <see langword="false"/>.</returns>
-	private static bool IsIncludeMissing(ISymbol symbol, string xml, CancellationToken cancellationToken)
-	{
-		const string COMMENT = "<!--";
-
-		int comments = xml.AsSpan().Count(COMMENT);
-		if (comments == 0)
-		{
-			return false;
-		}
-
-		string original = symbol.GetDocumentationCommentXml(cancellationToken: cancellationToken)!;
-
-		return comments - original.AsSpan().Count(COMMENT) > xml.AsSpan().Count("--><include");
-	}
-
-	/// <summary>
 	/// Reads a documentation comment.
 	/// </summary>
 	/// <param name="comment">The comment, whose crefs already have the names to use.</param>
@@ -417,16 +388,16 @@ public static partial class SolutionQueries
 	/// </param>
 	/// <param name="typeId">The documentation ID of the type that the comment belongs to.</param>
 	/// <param name="malformedProblem">The problem to add if the compiler ignores the comment.</param>
+	/// <param name="missing">The problems to add for includes that aren't in the comment anymore, if any.</param>
 	/// <param name="problems">The list to add problems to, which is created for the first one.</param>
-	/// <param name="cancellationToken">The token that cancels the query.</param>
 	/// <returns>The content of the comment, if there is any that the compiler doesn't ignore.</returns>
 	private static DocumentationSections? ReadDocumentation(
 		DocumentationComment comment,
 		InheritableComment? inheriting,
 		string typeId,
 		string malformedProblem,
-		ref List<string>? problems,
-		CancellationToken cancellationToken)
+		List<string>? missing,
+		ref List<string>? problems)
 	{
 		if (comment.Content is null)
 		{
@@ -440,10 +411,10 @@ public static partial class SolutionQueries
 		}
 
 		DocumentationSections? documentation = DocumentationReader.Read(comment.Content, typeId, ref problems);
-		if (comment.Xml is not null && IsIncludeMissing(comment.Symbol, comment.Xml, cancellationToken))
+		if (missing is not null)
 		{
 			problems ??= [];
-			problems.Add(MISSING_INCLUDE);
+			problems.AddRange(missing);
 		}
 
 		if (inheriting?.GetProblems() is List<string> inherited)

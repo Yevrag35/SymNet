@@ -112,6 +112,108 @@ public static partial class SolutionQueries
 	}
 
 	/// <summary>
+	/// Gets the crefs and the includes in the source of a comment.
+	/// </summary>
+	/// <param name="compilation">The compilation that declares the symbol.</param>
+	/// <param name="documented">The symbol that the comment belongs to.</param>
+	/// <param name="cancellationToken">The token that cancels the query.</param>
+	/// <returns>Both in the order that the XML has them in.</returns>
+	private static (List<XmlAttributeSyntax> Crefs, List<XmlNodeSyntax> Includes) GetWrittenParts(
+		CSharpCompilation compilation,
+		ISymbol documented,
+		CancellationToken cancellationToken)
+	{
+		List<XmlAttributeSyntax> crefs = [];
+		List<XmlNodeSyntax> includes = [];
+		bool isPositional = IsPositional(documented, cancellationToken);
+		foreach (DocumentationCommentTriviaSyntax comment in GetComments(compilation, documented, cancellationToken))
+		{
+			if (!isPositional)
+			{
+				Collect(comment);
+
+				continue;
+			}
+
+			// Only what the record says about the parameter is the documentation of the property.
+			foreach (XmlNodeSyntax section in comment.Content)
+			{
+				if (section is XmlElementSyntax element && IsParameter(element, documented.Name))
+				{
+					foreach (XmlNodeSyntax content in element.Content)
+					{
+						Collect(content);
+					}
+				}
+			}
+		}
+
+		return (crefs, includes);
+
+		void Collect(SyntaxNode root)
+		{
+			foreach (SyntaxNode node in root.DescendantNodesAndSelf(static node => node is not (XmlAttributeSyntax or XmlTextSyntax)))
+			{
+				switch (node)
+				{
+					case XmlCrefAttributeSyntax cref:
+						crefs.Add(cref);
+						break;
+
+					case XmlTextAttributeSyntax attribute when IsIdCref(attribute):
+						crefs.Add(attribute);
+						break;
+
+					case XmlEmptyElementSyntax { Name: XmlNameSyntax name } empty when IsInclude(name):
+						includes.Add(empty);
+						break;
+
+					case XmlElementSyntax { StartTag.Name: XmlNameSyntax name } element when IsInclude(name):
+						includes.Add(element);
+						break;
+
+					default:
+						break;
+				}
+			}
+		}
+	}
+
+	/// <summary>
+	/// Determines whether an element is an include.
+	/// </summary>
+	/// <param name="name">The name of the element.</param>
+	/// <returns><see langword="true"/> if it is; otherwise, <see langword="false"/>.</returns>
+	private static bool IsInclude(XmlNameSyntax name)
+	{
+		return name is { Prefix: null, LocalName.ValueText: "include" };
+	}
+
+	/// <summary>
+	/// Determines whether an element describes a parameter with a specific name.
+	/// </summary>
+	/// <param name="element">The element.</param>
+	/// <param name="name">The name of the parameter.</param>
+	/// <returns><see langword="true"/> if it does; otherwise, <see langword="false"/>.</returns>
+	private static bool IsParameter(XmlElementSyntax element, string name)
+	{
+		if (element.StartTag.Name is not { Prefix: null, LocalName.ValueText: "param" })
+		{
+			return false;
+		}
+
+		foreach (XmlAttributeSyntax attribute in element.StartTag.Attributes)
+		{
+			if (attribute is XmlNameAttributeSyntax parameter && parameter.Identifier.Identifier.ValueText == name)
+			{
+				return true;
+			}
+		}
+
+		return false;
+	}
+
+	/// <summary>
 	/// Determines whether a parameter of a record declares a property.
 	/// </summary>
 	/// <param name="symbol">The symbol.</param>
@@ -238,6 +340,20 @@ public static partial class SolutionQueries
 		}
 
 		/// <summary>
+		/// Gets the name of what a comment belongs to for a message.
+		/// </summary>
+		/// <param name="symbol">The type, the member, or the extension block.</param>
+		/// <returns>
+		/// The name with its namespace and the types of its parameters, or words that say which extension block it is.
+		/// </returns>
+		public string DescribeOwner(ISymbol symbol)
+		{
+			return symbol is INamedTypeSymbol { TypeKind: TypeKind.Extension }
+				? "the extension block around the member"
+				: this.GetTarget(symbol).FullName;
+		}
+
+		/// <summary>
 		/// Finds out what the crefs in a comment refer to.
 		/// </summary>
 		/// <param name="compilation">
@@ -269,7 +385,8 @@ public static partial class SolutionQueries
 				_model = null;
 			}
 
-			(List<XmlAttributeSyntax> sources, List<XmlNodeSyntax> includes) = this.GetSources(documented);
+			(List<XmlAttributeSyntax> sources, List<XmlNodeSyntax> includes) =
+				GetWrittenParts(_compilation, documented, _cancellationToken);
 			OneOrListOf<ISymbol>[]? symbols = includes.Count > 0 && crefs.Count != sources.Count
 				? this.BindWithIncludes(documented, crefs, sources, includes)
 				: this.Bind(crefs, sources);
@@ -401,40 +518,6 @@ public static partial class SolutionQueries
 					isConfirmed |= definition.GetDocumentationCommentId() == id;
 				}
 			}
-		}
-
-		/// <summary>
-		/// Determines whether an element is an include.
-		/// </summary>
-		/// <param name="name">The name of the element.</param>
-		/// <returns><see langword="true"/> if it is; otherwise, <see langword="false"/>.</returns>
-		private static bool IsInclude(XmlNameSyntax name)
-		{
-			return name is { Prefix: null, LocalName.ValueText: "include" };
-		}
-
-		/// <summary>
-		/// Determines whether an element describes a parameter with a specific name.
-		/// </summary>
-		/// <param name="element">The element.</param>
-		/// <param name="name">The name of the parameter.</param>
-		/// <returns><see langword="true"/> if it does; otherwise, <see langword="false"/>.</returns>
-		private static bool IsParameter(XmlElementSyntax element, string name)
-		{
-			if (element.StartTag.Name is not { Prefix: null, LocalName.ValueText: "param" })
-			{
-				return false;
-			}
-
-			foreach (XmlAttributeSyntax attribute in element.StartTag.Attributes)
-			{
-				if (attribute is XmlNameAttributeSyntax parameter && parameter.Identifier.Identifier.ValueText == name)
-				{
-					return true;
-				}
-			}
-
-			return false;
 		}
 
 		/// <summary>
@@ -703,69 +786,6 @@ public static partial class SolutionQueries
 			_ambiguous.Add((keys, target));
 
 			return target;
-		}
-
-		/// <summary>
-		/// Gets the crefs and the includes in the source of a comment.
-		/// </summary>
-		/// <param name="documented">The symbol that the comment belongs to.</param>
-		/// <returns>Both in the order that the XML has them in.</returns>
-		private (List<XmlAttributeSyntax> Crefs, List<XmlNodeSyntax> Includes) GetSources(ISymbol documented)
-		{
-			List<XmlAttributeSyntax> crefs = [];
-			List<XmlNodeSyntax> includes = [];
-			bool isPositional = IsPositional(documented, _cancellationToken);
-			foreach (DocumentationCommentTriviaSyntax comment in GetComments(_compilation, documented, _cancellationToken))
-			{
-				if (!isPositional)
-				{
-					Collect(comment);
-
-					continue;
-				}
-
-				// Only what the record says about the parameter is the documentation of the property.
-				foreach (XmlNodeSyntax section in comment.Content)
-				{
-					if (section is XmlElementSyntax element && IsParameter(element, documented.Name))
-					{
-						foreach (XmlNodeSyntax content in element.Content)
-						{
-							Collect(content);
-						}
-					}
-				}
-			}
-
-			return (crefs, includes);
-
-			void Collect(SyntaxNode root)
-			{
-				foreach (SyntaxNode node in root.DescendantNodesAndSelf(static node => node is not (XmlAttributeSyntax or XmlTextSyntax)))
-				{
-					switch (node)
-					{
-						case XmlCrefAttributeSyntax cref:
-							crefs.Add(cref);
-							break;
-
-						case XmlTextAttributeSyntax attribute when IsIdCref(attribute):
-							crefs.Add(attribute);
-							break;
-
-						case XmlEmptyElementSyntax { Name: XmlNameSyntax name } empty when IsInclude(name):
-							includes.Add(empty);
-							break;
-
-						case XmlElementSyntax { StartTag.Name: XmlNameSyntax name } element when IsInclude(name):
-							includes.Add(element);
-							break;
-
-						default:
-							break;
-					}
-				}
-			}
 		}
 
 		/// <summary>

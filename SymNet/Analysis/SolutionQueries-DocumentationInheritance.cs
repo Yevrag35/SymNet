@@ -9,15 +9,6 @@ namespace SymNet.Analysis;
 public static partial class SolutionQueries
 {
 	/// <summary>
-	/// The number of comments that a comment can inherit from in a row, each from the next one.
-	/// </summary>
-	/// <remarks>
-	/// A stack of 1.5 MB has space for at least 600. How many more depends on how the runtime compiled this code (.NET 11.0.1), so only
-	/// a limit below that makes the answer the same every time.
-	/// </remarks>
-	private const int MAX_INHERITANCE_DEPTH = 400;
-
-	/// <summary>
 	/// Gets the compilations of a project and of all projects that it refers to, directly or through others.
 	/// </summary>
 	/// <param name="solution">The solution.</param>
@@ -57,28 +48,40 @@ public static partial class SolutionQueries
 	/// has the right type arguments too, however many types are in between.
 	/// </para>
 	/// <para>
-	/// The path has each type and member that is being expanded, and only those close a cycle. Everything that is finished is kept and
-	/// used again, so referring to the same source twice is neither a problem nor slow.
+	/// Each comment is only put together after every comment that it inherits from is finished. Which one is next is on a stack of its
+	/// own, and not on that of the thread, so any number of comments can inherit from each other in a row. Everything that is finished
+	/// is kept and used again, so referring to the same source twice is neither a problem nor slow.
+	/// </para>
+	/// <para>
+	/// The path has each type and member that is being expanded, and only those close a cycle. What a comment of a cycle inherits
+	/// depends on which one of them was needed first, because that is where the cycle is cut off. So only the first one is finished then,
+	/// as if the question had been about it. The others are only used for that one, and start again when something outside of the cycle
+	/// needs them. This finds the cycles in the way that Tarjan's algorithm does.
 	/// </para>
 	/// </remarks>
 	private sealed class InheritanceResolver
 	{
-		/// <summary>
-		/// What stands for every comment that is beyond the limit. It makes whatever inherits from it exceed the limit too.
-		/// </summary>
-		private static readonly InheritableComment s_tooDeep = new() { Depth = MAX_INHERITANCE_DEPTH };
-
 		private readonly CancellationToken _cancellationToken;
 		private readonly Dictionary<ProjectId, CSharpCompilation> _compilations;
 		private readonly CrefResolver _crefs;
 		private readonly Dictionary<ISymbol, InheritableComment> _finished = new(SymbolEqualityComparer.Default);
 		private readonly HashSet<ISymbol> _hidden = new(SymbolEqualityComparer.Default);
+		private readonly IncludeLocator _includes;
 		private readonly SymbolKeys _keys;
-		private readonly HashSet<SymbolKey> _path = [];
 		private readonly Solution _solution;
+
+		// The number of each type and member that is being expanded, in the order that they were started in.
+		private readonly Dictionary<SymbolKey, int> _path = [];
+
+		// The comments that are cut off at one on the path, in the order that they were finished in, and the lowest number of those.
+		private readonly List<ISymbol> _cutOff = [];
+		private Dictionary<ISymbol, (InheritableComment Comment, int Lowest)>? _provisional;
+		private Dictionary<SymbolKey, Cycle>? _cycles;
 
 		// Whether each path selects anything of a comment that is a side of a disagreement. Every comment below it asks that again.
 		private Dictionary<(string Path, XElement Content), bool>? _concernedPaths;
+		private bool _isOrdered;
+		private int _started;
 
 		/// <summary>
 		/// Initializes a new <see cref="InheritanceResolver"/> instance for an answer.
@@ -87,17 +90,20 @@ public static partial class SolutionQueries
 		/// <param name="compilations">The compilations of every project that can declare something to inherit from.</param>
 		/// <param name="keys">The identities of the symbols that the query knows.</param>
 		/// <param name="crefs">What finds out what the crefs in inherited comments refer to.</param>
+		/// <param name="includes">What finds the includes that failed in inherited comments.</param>
 		/// <param name="cancellationToken">The token that cancels the query.</param>
 		public InheritanceResolver(
 			Solution solution,
 			Dictionary<ProjectId, CSharpCompilation> compilations,
 			SymbolKeys keys,
 			CrefResolver crefs,
+			IncludeLocator includes,
 			CancellationToken cancellationToken)
 		{
 			_cancellationToken = cancellationToken;
 			_compilations = compilations;
 			_crefs = crefs;
+			_includes = includes;
 			_keys = keys;
 			_solution = solution;
 		}
@@ -140,16 +146,20 @@ public static partial class SolutionQueries
 		{
 			InheritableComment comment = new() { Content = content, IsImplicit = isImplicit };
 			SymbolKey key = _keys.Get(symbol);
-			_ = _path.Add(key);
-			this.ReplaceInheritdocs(
-				new Inheritor(symbol, compilation, comment, content, TypeArguments: null, isImplicit, IsRequested: true));
-			_ = _path.Remove(key);
-			if (comment.Depth > MAX_INHERITANCE_DEPTH)
+			DocumentationInheritance.IdentifySections(content, key);
+			if (DocumentationInheritance.FindInheritdocs(content) is List<XElement> inheritdocs)
 			{
-				// Where the limit was reached depends on the order of the interfaces, and it can be in many places, so the problem is only
-				// about this comment.
-				comment.AddProblem($"Some of what {this.DescribeOwner(symbol)} inherits can be missing, because more than "
-					+ $"{MAX_INHERITANCE_DEPTH} comments inherit from each other.");
+				this.ExpandAll(new Inheritor
+				{
+					Comment = comment,
+					Compilation = compilation,
+					Content = content,
+					Inheritdocs = inheritdocs,
+					IsImplicit = isImplicit,
+					IsRequested = true,
+					Key = key,
+					Symbol = symbol,
+				});
 			}
 
 			return comment;
@@ -586,7 +596,59 @@ public static partial class SolutionQueries
 		private void AddProblem(Inheritor inheritor, string reason)
 		{
 			inheritor.Comment.AddProblem(
-				$"The inheritdoc in the comment of {this.DescribeOwner(inheritor.Symbol)} adds nothing, because {reason}");
+				$"The inheritdoc in the comment of {_crefs.DescribeOwner(inheritor.Symbol)} adds nothing, because {reason}");
+		}
+
+		/// <summary>
+		/// Finds the comments that a comment inherits from if it doesn't name one.
+		/// </summary>
+		/// <param name="inheritor">
+		/// The comment that inherits, which the problems of the others are added to. It gets those of the nearest rank that have
+		/// documentation, in an order that is always the same. An interface that another one of them inherits from isn't included.
+		/// </param>
+		private void ChooseSources(Inheritor inheritor)
+		{
+			inheritor.Sources = [];
+			foreach (List<(ISymbol Symbol, InheritableComment? Comment)> rank in inheritor.Ranks)
+			{
+				List<(ISymbol Symbol, InheritableComment Comment)> sources = new(rank.Count);
+				foreach ((ISymbol symbol, InheritableComment? comment) in rank)
+				{
+					if (comment is not null)
+					{
+						sources.Add((symbol, comment));
+					}
+					else if (!inheritor.IsImplicit)
+					{
+						this.AddProblem(inheritor, $"the documentation of {this.Describe(symbol)} depends on it in turn.");
+						inheritor.IsExplained = true;
+					}
+				}
+
+				if (sources.Count > 1)
+				{
+					this.RemoveHidden(sources);
+				}
+
+				if (sources.Count > 1)
+				{
+					sources.Sort((x, y) => this.CompareSources(x.Symbol, y.Symbol));
+				}
+
+				foreach ((_, InheritableComment comment) in sources)
+				{
+					inheritor.Comment.AddProblems(comment);
+					inheritor.IsExplained |= comment.HasProblems;
+				}
+
+				_ = sources.RemoveAll(static source => !source.Comment.IsDocumented);
+				if (sources.Count > 0)
+				{
+					inheritor.Sources = sources;
+
+					return;
+				}
+			}
 		}
 
 		/// <summary>
@@ -625,107 +687,161 @@ public static partial class SolutionQueries
 		}
 
 		/// <summary>
-		/// Gets the name of what a comment belongs to for a message.
+		/// Finishes a comment after everything that it inherits from.
 		/// </summary>
-		/// <param name="symbol">The type, the member, or the extension block.</param>
-		/// <returns>The name, or words that say which extension block it is.</returns>
-		private string DescribeOwner(ISymbol symbol)
+		/// <param name="requested">The comment that the question is about.</param>
+		private void ExpandAll(Inheritor requested)
 		{
-			return symbol is INamedTypeSymbol { TypeKind: TypeKind.Extension }
-				? "the extension block around the member"
-				: this.Describe(symbol);
+			Stack<Inheritor> unfinished = [];
+			this.Start(requested, unfinished);
+			while (unfinished.TryPeek(out Inheritor? inheritor))
+			{
+				if (inheritor.Needed!.MoveNext())
+				{
+					ISymbol source = inheritor.Needed.Current;
+					if (!this.TryGetSource(inheritor, source, out InheritableComment? found)
+						&& this.ReadSource(source, inheritor.Compilation, out found) is Inheritor next)
+					{
+						this.Start(next, unfinished);
+					}
+
+					inheritor.Found = found;
+
+					continue;
+				}
+
+				bool isCycle = inheritor.Lowest == inheritor.Number && _cutOff.Count > inheritor.FirstCutOff;
+				if (isCycle && !inheritor.IsOrdered)
+				{
+					// In a cycle, it matters which interface comes first, and Roslyn doesn't always have them in the same order. Ordering
+					// them takes much longer than everything else, so that only happens if there is a cycle.
+					_isOrdered = true;
+					inheritor.IsOrdered = true;
+					_ = this.RemoveCutOff(inheritor.FirstCutOff);
+					inheritor.LookFor(this.FindSources(inheritor));
+
+					continue;
+				}
+
+				this.ReplaceInheritdocs(inheritor);
+				this.Finish(inheritor, isCycle);
+				_ = unfinished.Pop();
+				if (unfinished.TryPeek(out Inheritor? waiting))
+				{
+					waiting.Found = inheritor.Comment;
+					waiting.Lowest = Math.Min(waiting.Lowest, inheritor.Lowest);
+				}
+			}
 		}
 
 		/// <summary>
-		/// Gets the comment of a type or a member to inherit from, with what it inherits itself.
+		/// Finds the types and members whose comments have to be finished before a comment that inherits from them.
 		/// </summary>
-		/// <param name="symbol">The type or the member, with its type arguments.</param>
-		/// <param name="compilation">The compilation of the comment that inherits.</param>
-		/// <returns>The comment, or <see langword="null"/> if it depends on the comment that inherits.</returns>
-		private InheritableComment? GetSource(ISymbol symbol, CSharpCompilation compilation)
+		/// <remarks>
+		/// The caller sets <see cref="Inheritor.Found"/> before it asks for the next one. Which ones are needed depends on that, because a
+		/// comment only inherits from the nearest rank that has any documentation.
+		/// </remarks>
+		/// <param name="inheritor">The comment that inherits, which gets the comments to inherit from.</param>
+		/// <returns>The types and members in the order that the comment asks for them.</returns>
+		private IEnumerator<ISymbol> FindSources(Inheritor inheritor)
 		{
-			if (_finished.TryGetValue(symbol, out InheritableComment? comment))
+			bool isHierarchyKnown = false;
+			foreach (XElement inheritdoc in inheritor.Inheritdocs)
 			{
-				return comment;
+				if (inheritdoc.Attribute("cref") is XAttribute cref)
+				{
+					if (cref.Annotation<CrefTarget>() is CrefTarget { IsAmbiguous: false } target)
+					{
+						inheritdoc.RemoveAnnotations<InheritableComment>();
+						yield return target.Symbol;
+						if (inheritor.Found is InheritableComment source)
+						{
+							inheritdoc.AddAnnotation(source);
+						}
+					}
+
+					continue;
+				}
+
+				if (isHierarchyKnown)
+				{
+					continue;
+				}
+
+				isHierarchyKnown = true;
+				foreach (OneOrListOf<ISymbol> rank in GetRanks(inheritor.Symbol, _cancellationToken))
+				{
+					bool isDocumented = false;
+					List<(ISymbol Symbol, InheritableComment? Comment)>? sources = null;
+					foreach (ISymbol symbol in inheritor.IsOrdered ? this.Order(rank) : rank)
+					{
+						yield return symbol;
+						if (inheritor.Found is null or { IsDocumented: true } or { HasProblems: true })
+						{
+							sources ??= new List<(ISymbol Symbol, InheritableComment? Comment)>(rank.Count);
+							sources.Add((symbol, inheritor.Found));
+							isDocumented |= inheritor.Found is { IsDocumented: true };
+						}
+					}
+
+					if (sources is not null)
+					{
+						inheritor.Ranks = inheritor.Ranks.Add(sources);
+					}
+
+					if (isDocumented)
+					{
+						break;
+					}
+				}
 			}
-
-			_cancellationToken.ThrowIfCancellationRequested();
-			if (_path.Count > MAX_INHERITANCE_DEPTH || !RuntimeHelpers.TryEnsureSufficientExecutionStack())
-			{
-				// This isn't finished, because there can be a shorter way to the same comment.
-				return s_tooDeep;
-			}
-
-			SymbolKey key = _keys.Get(symbol);
-			if (!_path.Add(key))
-			{
-				return null;
-			}
-
-			comment = this.ReadSource(symbol, compilation);
-			_ = _path.Remove(key);
-			_finished.Add(symbol, comment);
-
-			return comment;
 		}
 
 		/// <summary>
-		/// Gets the comments of one rank that a comment can inherit from.
+		/// Ends the expansion of a comment that has everything that it inherits.
 		/// </summary>
-		/// <param name="inheritor">The comment that inherits, which the problems of the others are added to.</param>
-		/// <param name="rank">The types or members of the rank.</param>
-		/// <param name="isExplained">
-		/// Set to <see langword="true"/> if a problem says why one of them has no documentation; otherwise, it stays the same.
+		/// <param name="inheritor">The comment.</param>
+		/// <param name="isCycle">
+		/// Whether a cycle was cut off at this comment, so that every comment since then is only right for this one.
 		/// </param>
-		/// <returns>
-		/// Those that have documentation, in an order that is always the same. An interface that another one of them inherits from
-		/// isn't included.
-		/// </returns>
-		private List<(ISymbol Symbol, InheritableComment Comment)> GetSources(
-			Inheritor inheritor,
-			OneOrListOf<ISymbol> rank,
-			ref bool isExplained)
+		private void Finish(Inheritor inheritor, bool isCycle)
 		{
-			List<(ISymbol Symbol, InheritableComment Comment)> sources = new(rank.Count);
-			foreach (ISymbol symbol in rank)
+			InheritableComment comment = inheritor.Comment;
+			if (!inheritor.IsRequested)
 			{
-				if (this.GetSource(symbol, inheritor.Compilation) is InheritableComment comment)
+				comment.Complete(inheritor.Content, inheritor.MissingIncludes);
+			}
+
+			_ = _path.Remove(inheritor.Key);
+			if (inheritor.Cycle is not null)
+			{
+				inheritor.Cycle.Expanding--;
+			}
+
+			if (inheritor.Lowest < inheritor.Number)
+			{
+				_provisional ??= new Dictionary<ISymbol, (InheritableComment Comment, int Lowest)>(SymbolEqualityComparer.Default);
+				_provisional.Add(inheritor.Symbol, (comment, inheritor.Lowest));
+				_cutOff.Add(inheritor.Symbol);
+
+				return;
+			}
+
+			if (isCycle)
+			{
+				comment.Cycle = inheritor.Cycle ?? new Cycle();
+				_cycles ??= [];
+				_cycles[inheritor.Key] = comment.Cycle;
+				foreach (ISymbol symbol in this.RemoveCutOff(inheritor.FirstCutOff))
 				{
-					sources.Add((symbol, comment));
-				}
-				else if (!inheritor.IsImplicit)
-				{
-					this.AddProblem(inheritor, $"the documentation of {this.Describe(symbol)} depends on it in turn.");
-					isExplained = true;
+					_cycles[_keys.Get(symbol)] = comment.Cycle;
 				}
 			}
 
-			if (sources.Count > 1)
+			if (!inheritor.IsRequested)
 			{
-				this.RemoveHidden(sources);
+				_finished[inheritor.Symbol] = comment;
 			}
-
-			foreach ((_, InheritableComment comment) in sources)
-			{
-				inheritor.Comment.AddDepth(comment);
-				isExplained |= comment.IsIncomplete;
-			}
-
-			// Only what adds something needs an order. In a large hierarchy without documentation, nothing does.
-			_ = sources.RemoveAll(static source => !source.Comment.IsDocumented && !source.Comment.HasProblems);
-			if (sources.Count > 1)
-			{
-				sources.Sort((x, y) => this.CompareSources(x.Symbol, y.Symbol));
-			}
-
-			foreach ((_, InheritableComment comment) in sources)
-			{
-				inheritor.Comment.AddProblems(comment);
-			}
-
-			_ = sources.RemoveAll(static source => !source.Comment.IsDocumented);
-
-			return sources;
 		}
 
 		/// <summary>
@@ -756,16 +872,15 @@ public static partial class SolutionQueries
 				return null;
 			}
 
-			if (this.GetSource(target.Symbol, inheritor.Compilation) is not InheritableComment source)
+			if (inheritdoc.Annotation<InheritableComment>() is not InheritableComment source)
 			{
 				this.AddProblem(inheritor, $"the documentation of {target.FullName} depends on it in turn.");
 
 				return null;
 			}
 
-			inheritor.Comment.AddDepth(source);
 			inheritor.Comment.AddProblems(source);
-			bool isExplained = source.IsIncomplete;
+			bool isExplained = source.HasProblems;
 			isExplained |= this.AddConflicts(inheritor.Comment, inheritdoc, source, names);
 			if (!source.IsDocumented)
 			{
@@ -807,17 +922,17 @@ public static partial class SolutionQueries
 		/// <returns>The parts to inherit, or <see langword="null"/> if there is nothing to inherit.</returns>
 		private XElement? InheritFromHierarchy(Inheritor inheritor, XElement inheritdoc)
 		{
-			bool isExplained = false;
-			foreach (OneOrListOf<ISymbol> rank in GetRanks(inheritor.Symbol, _cancellationToken))
+			if (inheritor.Sources is null)
 			{
-				List<(ISymbol Symbol, InheritableComment Comment)> sources = this.GetSources(inheritor, rank, ref isExplained);
-				if (sources.Count > 0)
-				{
-					return this.InheritFromSources(inheritor, inheritdoc, sources);
-				}
+				this.ChooseSources(inheritor);
 			}
 
-			if (inheritor is { IsRequested: true, IsImplicit: false } && !isExplained)
+			if (inheritor.Sources!.Count > 0)
+			{
+				return this.InheritFromSources(inheritor, inheritdoc, inheritor.Sources);
+			}
+
+			if (inheritor is { IsRequested: true, IsImplicit: false, IsExplained: false })
 			{
 				this.AddProblem(inheritor, "nothing that it could inherit from has documentation.");
 			}
@@ -846,7 +961,7 @@ public static partial class SolutionQueries
 			foreach ((ISymbol symbol, InheritableComment comment) in sources)
 			{
 				DocumentationInheritance.NameChanges names = GetNames(symbol);
-				isExplained |= comment.IsIncomplete;
+				isExplained |= comment.HasProblems;
 				isExplained |= this.AddConflicts(inheritor.Comment, inheritdoc, comment, names);
 
 				// What the comment has itself is never inherited, so it makes no difference whether the sources agree about that. The
@@ -947,12 +1062,43 @@ public static partial class SolutionQueries
 		}
 
 		/// <summary>
-		/// Reads the comment of a type or a member to inherit from, and adds what it inherits itself.
+		/// Sorts the types or members of a rank, so that their order doesn't depend on how the solution was loaded.
+		/// </summary>
+		/// <param name="rank">The types or members.</param>
+		/// <returns>The same ones in their order.</returns>
+		private OneOrListOf<ISymbol> Order(OneOrListOf<ISymbol> rank)
+		{
+			if (rank.Count < 2)
+			{
+				return rank;
+			}
+
+			List<ISymbol> symbols = new(rank.Count);
+			foreach (ISymbol symbol in rank)
+			{
+				symbols.Add(symbol);
+			}
+
+			symbols.Sort(this.CompareSources);
+			OneOrListOf<ISymbol> ordered = default;
+			foreach (ISymbol symbol in symbols)
+			{
+				ordered = ordered.Add(symbol);
+			}
+
+			return ordered;
+		}
+
+		/// <summary>
+		/// Reads the comment of a type or a member to inherit from.
 		/// </summary>
 		/// <param name="symbol">The type or the member, with its type arguments.</param>
 		/// <param name="compilation">The compilation of the comment that inherits.</param>
-		/// <returns>The comment.</returns>
-		private InheritableComment ReadSource(ISymbol symbol, CSharpCompilation compilation)
+		/// <param name="comment">Gets the comment, which doesn't have anything yet if it still has to be expanded.</param>
+		/// <returns>
+		/// What to expand, or <see langword="null"/> if the comment inherits nothing and is therefore finished.
+		/// </returns>
+		private Inheritor? ReadSource(ISymbol symbol, CSharpCompilation compilation, out InheritableComment comment)
 		{
 			// What a package or .NET declares isn't in any compilation of the solution, so its crefs are looked up in this one.
 			if (_solution.GetProject(symbol.ContainingAssembly, _cancellationToken) is Project project
@@ -961,7 +1107,7 @@ public static partial class SolutionQueries
 				compilation = declaring;
 			}
 
-			InheritableComment comment = new();
+			comment = new InheritableComment();
 			ISymbol definition = symbol.OriginalDefinition;
 			DocumentationComment documentation = GetDocumentationComment(definition, _cancellationToken);
 			if (documentation is { Xml: not null, Content: null })
@@ -969,24 +1115,25 @@ public static partial class SolutionQueries
 				comment.AddProblem(
 					$"Nothing is inherited from {this.Describe(symbol)}, because the compiler ignores its documentation comment. "
 						+ "The XML of the comment isn't well-formed.");
+				_finished[symbol] = comment;
 
-				return comment;
+				return null;
 			}
 
-			Dictionary<string, DocumentationInheritance.TypeArgument>? typeArguments = GetTypeArguments(symbol);
+			SymbolKey key = _keys.Get(symbol);
+			List<string>? missingIncludes = _includes.Locate(compilation, documentation);
+			Dictionary<string, DocumentationInheritance.TypeArgument>? typeArguments = null;
 			XElement? content = documentation.Content;
 			bool isImplicit = InheritsImplicitly(definition, documentation);
 			if (isImplicit)
 			{
 				content = DocumentationInheritance.CreateInheriting();
 			}
-			else if (content is null || !DocumentationInheritance.HasDocumentation(content))
+			else if (content is not null && DocumentationInheritance.HasDocumentation(content))
 			{
-				return comment;
-			}
-			else
-			{
+				DocumentationInheritance.IdentifySections(content, key);
 				_crefs.Resolve(compilation, definition, content);
+				typeArguments = GetTypeArguments(symbol);
 				if (typeArguments is not null)
 				{
 					content = DocumentationInheritance.Copy(
@@ -995,18 +1142,43 @@ public static partial class SolutionQueries
 				}
 			}
 
-			this.ReplaceInheritdocs(new Inheritor(symbol, compilation, comment, content, typeArguments, isImplicit, IsRequested: false));
-			if (documentation.Xml is not null && IsIncludeMissing(definition, documentation.Xml, _cancellationToken))
+			if (content is null || DocumentationInheritance.FindInheritdocs(content) is not List<XElement> inheritdocs)
 			{
-				comment.AddProblem(MISSING_INCLUDE);
+				comment.Complete(content, missingIncludes);
+				_finished[symbol] = comment;
+
+				return null;
 			}
 
-			if (DocumentationInheritance.HasDocumentation(content))
+			return new Inheritor
 			{
-				comment.Content = content;
+				Comment = comment,
+				Compilation = compilation,
+				Content = content,
+				Inheritdocs = inheritdocs,
+				IsImplicit = isImplicit,
+				Key = key,
+				MissingIncludes = missingIncludes,
+				Symbol = symbol,
+				TypeArguments = typeArguments,
+			};
+		}
+
+		/// <summary>
+		/// Removes the latest comments that are cut off at one on the path.
+		/// </summary>
+		/// <param name="start">The number of comments that stay, which are the earliest ones.</param>
+		/// <returns>The types or members whose comments were removed.</returns>
+		private List<ISymbol> RemoveCutOff(int start)
+		{
+			List<ISymbol> removed = _cutOff.GetRange(start, _cutOff.Count - start);
+			_cutOff.RemoveRange(start, removed.Count);
+			foreach (ISymbol symbol in removed)
+			{
+				_ = _provisional!.Remove(symbol);
 			}
 
-			return comment;
+			return removed;
 		}
 
 		/// <summary>
@@ -1045,7 +1217,7 @@ public static partial class SolutionQueries
 			// The comment can have a part itself, ask for it with a path, or get it because it stands for everything. This order makes the
 			// first of these win, wherever the elements are. After that, what was inherited first wins over what comes later.
 			DocumentationInheritance.NameChanges? crefNames = null;
-			foreach (XElement inheritdoc in DocumentationInheritance.FindInheritdocs(inheritor.Content) ?? [])
+			foreach (XElement inheritdoc in inheritor.Inheritdocs)
 			{
 				DocumentationInheritance.MoveNodes(from: inheritdoc, before: inheritdoc);
 				XElement? inherited;
@@ -1064,9 +1236,87 @@ public static partial class SolutionQueries
 					inherited = this.InheritFromHierarchy(inheritor, inheritdoc);
 				}
 
+				if (inherited is not null && DocumentationInheritance.IsNestedTooDeep(inheritdoc, inherited))
+				{
+					this.AddProblem(
+						inheritor,
+						$"more than {DocumentationInheritance.MAX_NESTING} elements would be inside each other.");
+					inherited = null;
+				}
+
 				DocumentationInheritance.Replace(inheritdoc, inherited);
 			}
 		}
+
+		/// <summary>
+		/// Starts to expand a comment.
+		/// </summary>
+		/// <param name="inheritor">The comment.</param>
+		/// <param name="unfinished">The comments that wait for it, which it is added to.</param>
+		private void Start(Inheritor inheritor, Stack<Inheritor> unfinished)
+		{
+			_cancellationToken.ThrowIfCancellationRequested();
+			inheritor.Number = ++_started;
+			inheritor.FirstCutOff = _cutOff.Count;
+			inheritor.IsOrdered = _isOrdered;
+			inheritor.LookFor(this.FindSources(inheritor));
+			_path.Add(inheritor.Key, inheritor.Number);
+			if (_cycles?.GetValueOrDefault(inheritor.Key) is Cycle cycle)
+			{
+				inheritor.Cycle = cycle;
+				cycle.Expanding++;
+			}
+
+			unfinished.Push(inheritor);
+		}
+
+		/// <summary>
+		/// Gets the comment of a type or a member to inherit from, if it can be used as it is.
+		/// </summary>
+		/// <param name="inheritor">The comment that inherits.</param>
+		/// <param name="symbol">The type or the member, with its type arguments.</param>
+		/// <param name="comment">
+		/// Gets the comment, or <see langword="null"/> if it depends on the comment that inherits, or has to be read first.
+		/// </param>
+		/// <returns><see langword="true"/> if nothing has to be read; otherwise, <see langword="false"/>.</returns>
+		private bool TryGetSource(Inheritor inheritor, ISymbol symbol, out InheritableComment? comment)
+		{
+			// A comment of a cycle that is being expanded again would bring what was inherited from there in the other direction.
+			if (_finished.TryGetValue(symbol, out comment) && comment.Cycle is not { Expanding: > 0 })
+			{
+				return true;
+			}
+
+			if (_provisional is not null && _provisional.TryGetValue(symbol, out (InheritableComment Comment, int Lowest) provisional))
+			{
+				comment = provisional.Comment;
+				inheritor.Lowest = Math.Min(inheritor.Lowest, provisional.Lowest);
+
+				return true;
+			}
+
+			comment = null;
+			if (!_path.TryGetValue(_keys.Get(symbol), out int number))
+			{
+				return false;
+			}
+
+			inheritor.Lowest = Math.Min(inheritor.Lowest, number);
+
+			return true;
+		}
+	}
+
+	/// <summary>
+	/// Represents comments that all inherit from each other.
+	/// </summary>
+	private sealed class Cycle
+	{
+		/// <summary>
+		/// Gets or sets how many of the comments are being expanded at the moment.
+		/// </summary>
+		/// <value>The number. While it isn't zero, none of those that are finished can be used.</value>
+		public int Expanding { get; set; }
 	}
 
 	/// <summary>
@@ -1094,13 +1344,10 @@ public static partial class SolutionQueries
 		public XElement? Content { get; set; }
 
 		/// <summary>
-		/// Gets or sets the number of comments that this one inherits from in a row, each from the next one.
+		/// Gets or sets the comments that this one inherits from and that inherit from it.
 		/// </summary>
-		/// <remarks>
-		/// This is the longest way down, also if a part of it was already finished. So it doesn't depend on which way came first.
-		/// </remarks>
-		/// <value>The number, which is zero if the comment inherits nothing. It is above the limit if anything was left out.</value>
-		public int Depth { get; set; }
+		/// <value>The cycle, or <see langword="null"/> if there is none.</value>
+		public Cycle? Cycle { get; set; }
 
 		/// <summary>
 		/// Gets a value that indicates whether <see cref="GetProblems"/> has anything to return.
@@ -1125,15 +1372,6 @@ public static partial class SolutionQueries
 		/// that is the case for a comment that it inherits from.
 		/// </value>
 		public bool IsImplicit { get; init; }
-
-		/// <summary>
-		/// Gets a value that indicates whether anything explains why this comment or one that inherits from it is missing something.
-		/// </summary>
-		/// <value>
-		/// <see langword="true"/> if there is a problem, or if inheriting from this comment exceeds the limit; otherwise,
-		/// <see langword="false"/>.
-		/// </value>
-		public bool IsIncomplete => this.HasProblems || this.Depth >= MAX_INHERITANCE_DEPTH;
 
 		/// <summary>
 		/// Gets or sets what the comment doesn't inherit because something nearer already has the same part.
@@ -1164,15 +1402,6 @@ public static partial class SolutionQueries
 			sides = sides.Add(content);
 			this.Conflicts ??= [];
 			this.Conflicts.Add((source, content));
-		}
-
-		/// <summary>
-		/// Adds the comments below another one that this one inherits from to <see cref="Depth"/>.
-		/// </summary>
-		/// <param name="source">The other comment, which has to be finished.</param>
-		public void AddDepth(InheritableComment source)
-		{
-			this.Depth = Math.Max(this.Depth, source.Depth + 1);
 		}
 
 		/// <summary>
@@ -1218,6 +1447,20 @@ public static partial class SolutionQueries
 			{
 				_problems ??= [];
 				_problems.Add((null, source));
+			}
+		}
+
+		/// <summary>
+		/// Sets what the comment says after everything that it inherits was added.
+		/// </summary>
+		/// <param name="content">The elements of the comment, or <see langword="null"/> if it has none.</param>
+		/// <param name="missingIncludes">The problems for includes that aren't in the comment anymore, if any.</param>
+		public void Complete(XElement? content, List<string>? missingIncludes)
+		{
+			this.Content = content is not null && DocumentationInheritance.HasDocumentation(content) ? content : null;
+			foreach (string problem in missingIncludes ?? [])
+			{
+				this.AddProblem(problem);
 			}
 		}
 
@@ -1282,23 +1525,145 @@ public static partial class SolutionQueries
 	}
 
 	/// <summary>
-	/// Represents a comment that inherits, while what it inherits is being added to it.
+	/// Represents a comment that inherits, until it has everything that it inherits.
 	/// </summary>
-	/// <param name="Symbol">The type or the member that the comment belongs to, with its type arguments.</param>
-	/// <param name="Compilation">The compilation that declares it, or one that refers to it if no project does.</param>
-	/// <param name="Comment">What to add problems, conflicts, and omitted parts to.</param>
-	/// <param name="Content">The elements of the comment.</param>
-	/// <param name="TypeArguments">
-	/// What the type parameters of the type stand for, or <see langword="null"/> if it has no type arguments.
-	/// </param>
-	/// <param name="IsImplicit">Whether nobody wrote that the type or the member inherits documentation.</param>
-	/// <param name="IsRequested">Whether the query is about this comment, and not only about one that inherits from it.</param>
-	private readonly record struct Inheritor(
-		ISymbol Symbol,
-		CSharpCompilation Compilation,
-		InheritableComment Comment,
-		XElement Content,
-		Dictionary<string, DocumentationInheritance.TypeArgument>? TypeArguments,
-		bool IsImplicit,
-		bool IsRequested);
+	private sealed class Inheritor
+	{
+		/// <summary>
+		/// Gets what to add problems, conflicts, and omitted parts to.
+		/// </summary>
+		/// <value>The comment, which doesn't have any content yet unless the query is about it.</value>
+		public required InheritableComment Comment { get; init; }
+
+		/// <summary>
+		/// Gets the compilation that declares the type or the member, or one that refers to it if no project does.
+		/// </summary>
+		/// <value>The compilation.</value>
+		public required CSharpCompilation Compilation { get; init; }
+
+		/// <summary>
+		/// Gets the elements of the comment.
+		/// </summary>
+		/// <value>The element that contains them.</value>
+		public required XElement Content { get; init; }
+
+		/// <summary>
+		/// Gets or sets the cycle that the comment is known to be in, because another comment of it was expanded before.
+		/// </summary>
+		/// <value>The cycle, or <see langword="null"/> if none is known.</value>
+		public Cycle? Cycle { get; set; }
+
+		/// <summary>
+		/// Gets or sets the number of comments that were already cut off at one on the path when this one was started.
+		/// </summary>
+		/// <value>The number. Those that were added later are cut off at this comment or at one in front of it.</value>
+		public int FirstCutOff { get; set; }
+
+		/// <summary>
+		/// Gets or sets the comment of the last type or member that <see cref="Needed"/> returned.
+		/// </summary>
+		/// <value>The comment, or <see langword="null"/> if it depends on this one in turn.</value>
+		public InheritableComment? Found { get; set; }
+
+		/// <summary>
+		/// Gets the elements of the comment that stand for what it inherits.
+		/// </summary>
+		/// <value>
+		/// The elements in the order to replace them in. Each one with a cref gets the <see cref="InheritableComment"/> to inherit from as
+		/// an annotation.
+		/// </value>
+		public required List<XElement> Inheritdocs { get; init; }
+
+		/// <summary>
+		/// Gets or sets a value that indicates whether a problem says why one of the sources has no documentation.
+		/// </summary>
+		/// <value><see langword="true"/> if it does; otherwise, <see langword="false"/>.</value>
+		public bool IsExplained { get; set; }
+
+		/// <summary>
+		/// Gets a value that indicates whether nobody wrote that the type or the member inherits documentation.
+		/// </summary>
+		/// <value><see langword="true"/> if nobody did; otherwise, <see langword="false"/>.</value>
+		public bool IsImplicit { get; init; }
+
+		/// <summary>
+		/// Gets or sets a value that indicates whether the sources of each rank are expanded in an order that is always the same.
+		/// </summary>
+		/// <value><see langword="true"/> if they are; otherwise, <see langword="false"/>.</value>
+		public bool IsOrdered { get; set; }
+
+		/// <summary>
+		/// Gets a value that indicates whether the query is about this comment, and not only about one that inherits from it.
+		/// </summary>
+		/// <value><see langword="true"/> if it is; otherwise, <see langword="false"/>.</value>
+		public bool IsRequested { get; init; }
+
+		/// <summary>
+		/// Gets what identifies the type or the member.
+		/// </summary>
+		/// <value>The identity of its definition.</value>
+		public required SymbolKey Key { get; init; }
+
+		/// <summary>
+		/// Gets or sets the lowest <see cref="Number"/> of the comments that anything was cut off at.
+		/// </summary>
+		/// <value>The number, which is that of this comment if it doesn't depend on any in front of it.</value>
+		public int Lowest { get; set; }
+
+		/// <summary>
+		/// Gets the problems for includes that aren't in the comment anymore.
+		/// </summary>
+		/// <value>The problems, or <see langword="null"/> if there are none.</value>
+		public List<string>? MissingIncludes { get; init; }
+
+		/// <summary>
+		/// Gets the types and members whose comments this one still needs.
+		/// </summary>
+		/// <value>An enumerator that is in front of the next one, or <see langword="null"/> before the comment is started.</value>
+		public IEnumerator<ISymbol>? Needed { get; private set; }
+
+		/// <summary>
+		/// Gets or sets how many comments were started before this one, and this one.
+		/// </summary>
+		/// <value>The number, which no other comment has.</value>
+		public int Number { get; set; }
+
+		/// <summary>
+		/// Gets or sets the types and members that the comment can inherit from if it doesn't name one.
+		/// </summary>
+		/// <value>
+		/// Those of each rank, up to the first one that has documentation, with their comments. A comment is <see langword="null"/> if it
+		/// depends on this one in turn. Those without documentation or a problem aren't included, because they add nothing.
+		/// </value>
+		public OneOrListOf<List<(ISymbol Symbol, InheritableComment? Comment)>> Ranks { get; set; }
+
+		/// <summary>
+		/// Gets or sets the sources among <see cref="Ranks"/> that the comment inherits from.
+		/// </summary>
+		/// <value>The sources, of which there can be none, or <see langword="null"/> if they weren't chosen yet.</value>
+		public List<(ISymbol Symbol, InheritableComment Comment)>? Sources { get; set; }
+
+		/// <summary>
+		/// Gets the type or the member that the comment belongs to.
+		/// </summary>
+		/// <value>The symbol, with its type arguments.</value>
+		public required ISymbol Symbol { get; init; }
+
+		/// <summary>
+		/// Gets what the type parameters of the type stand for.
+		/// </summary>
+		/// <value>The type arguments by name, or <see langword="null"/> if the type has none.</value>
+		public Dictionary<string, DocumentationInheritance.TypeArgument>? TypeArguments { get; init; }
+
+		/// <summary>
+		/// Starts to look for the sources, and forgets what was found so far.
+		/// </summary>
+		/// <param name="needed">The types and members whose comments this one needs.</param>
+		public void LookFor(IEnumerator<ISymbol> needed)
+		{
+			this.Lowest = this.Number;
+			this.Needed = needed;
+			this.Ranks = default;
+		}
+	}
 }

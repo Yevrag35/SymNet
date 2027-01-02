@@ -9,8 +9,9 @@ namespace SymNet.Analysis;
 /// <remarks>
 /// It only knows the XML and the type that the comment belongs to. What a cref refers to has to be an annotation of its
 /// attribute, as a <see cref="CrefTarget"/>. Without one, the name comes from the documentation ID, which doesn't have the names
-/// of type parameters: <c>Map&lt;TKey, TValue&gt;</c> becomes <c>Map&lt;,&gt;</c>. Everything that stands for inherited
-/// documentation has to be replaced already.
+/// of type parameters: <c>Map&lt;TKey, TValue&gt;</c> becomes <c>Map&lt;,&gt;</c>. Where an include is that failed has to be an
+/// annotation too, as a <see cref="WrittenElement"/>. Everything that stands for inherited documentation has to be replaced
+/// already.
 /// </remarks>
 internal struct DocumentationReader
 {
@@ -413,10 +414,11 @@ internal struct DocumentationReader
 	/// <param name="include">The element, which is only still there in this case.</param>
 	private void AddFailedInclude(XElement include)
 	{
+		string place = include.Annotation<WrittenElement>()?.Place is string known ? $" in {known}" : "";
 		string problem = include.Attribute("file")?.Value is string file && include.Attribute("path")?.Value is string path
-			? $"The documentation at '{path}' in the file '{file}' couldn't be included. Either the file doesn't exist, can't be read, or "
-				+ "isn't well-formed XML, or nothing in it matches the path."
-			: "An include was ignored because it doesn't have both a file and a path.";
+			? $"The documentation at '{path}' in the file '{file}' couldn't be included{place}. Either the file doesn't exist, can't be "
+				+ "read, or isn't well-formed XML, or nothing in it matches the path."
+			: $"An include{place} was ignored because it doesn't have both a file and a path.";
 
 		// Every element that inherits from a comment with such an include brings a copy of it.
 		_problems ??= [];

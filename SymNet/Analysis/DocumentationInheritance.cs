@@ -27,6 +27,16 @@ namespace SymNet.Analysis;
 internal static class DocumentationInheritance
 {
 	/// <summary>
+	/// The number of elements that can be inside each other before a comment doesn't inherit any more of them.
+	/// </summary>
+	/// <remarks>
+	/// This isn't about how many comments inherit from each other, which has no limit, but about elements in elements, such as what
+	/// the path <c>/summary</c> selects for the inside of a summary. Reading and copying them takes more of the stack with each one.
+	/// A stack of 1.5 MB has space for over 1,000, or 2,000 in an optimized build (.NET 11.0.1).
+	/// </remarks>
+	public const int MAX_NESTING = 500;
+
+	/// <summary>
 	/// The number of characters that fit on the stack, which is enough for most texts.
 	/// </summary>
 	private const int STACK_LENGTH = 256;
@@ -304,6 +314,25 @@ internal static class DocumentationInheritance
 	}
 
 	/// <summary>
+	/// Adds a <see cref="WrittenElement"/> to each section of a comment that nothing in the XML tells apart from others.
+	/// </summary>
+	/// <param name="comment">The comment as its author wrote it.</param>
+	/// <param name="key">What identifies the comment.</param>
+	public static void IdentifySections(XElement comment, object key)
+	{
+		int exceptions = 0;
+		int related = 0;
+		for (XNode? node = comment.FirstNode; node is not null; node = node.NextNode)
+		{
+			if (node is XElement { Name.LocalName: "exception" or "seealso" } section && GetPart(section, NameChanges.None) is null)
+			{
+				string name = section.Name.LocalName;
+				section.AddAnnotation(new WrittenElement(key, name, name == "exception" ? exceptions++ : related++));
+			}
+		}
+	}
+
+	/// <summary>
 	/// Creates a copy of what an element of a comment stands for.
 	/// </summary>
 	/// <remarks>
@@ -372,6 +401,56 @@ internal static class DocumentationInheritance
 		}
 
 		return false;
+	}
+
+	/// <summary>
+	/// Determines whether putting nodes in the place of an element would nest more than <see cref="MAX_NESTING"/> elements.
+	/// </summary>
+	/// <param name="inheritdoc">The element, which is still in its comment.</param>
+	/// <param name="inherited">What <see cref="Inherit"/> returned for it.</param>
+	/// <returns><see langword="true"/> if it would; otherwise, <see langword="false"/>.</returns>
+	public static bool IsNestedTooDeep(XElement inheritdoc, XElement inherited)
+	{
+		if (!IsNested(inheritdoc) || !inherited.HasElements)
+		{
+			// Elements that end up directly below the comment are at least as deep in the one that they are from.
+			return false;
+		}
+
+		int depth = 0;
+		for (XElement? parent = inheritdoc.Parent; parent is not null; parent = parent.Parent)
+		{
+			depth++;
+		}
+
+		// This can't call itself for each level, because it is what makes sure that there aren't too many of them.
+		XNode node = inherited.FirstNode!;
+		while (true)
+		{
+			if (node is XElement { HasElements: true } element)
+			{
+				node = element.FirstNode!;
+				depth++;
+				if (depth > MAX_NESTING)
+				{
+					return true;
+				}
+
+				continue;
+			}
+
+			while (node.NextNode is null)
+			{
+				node = node.Parent!;
+				depth--;
+				if (node == inherited)
+				{
+					return false;
+				}
+			}
+
+			node = node.NextNode;
+		}
 	}
 
 	/// <summary>
@@ -445,7 +524,7 @@ internal static class DocumentationInheritance
 			}
 			else if (!IsNested(inheritdoc))
 			{
-				RemoveKnownIncludes(inheritdoc, inherited);
+				RemoveKnown(inheritdoc, inherited);
 			}
 
 			MoveNodes(from: inherited, before: inheritdoc);
@@ -691,7 +770,7 @@ internal static class DocumentationInheritance
 	/// </summary>
 	/// <param name="element">The element.</param>
 	/// <param name="names">The names to change in the copy.</param>
-	/// <returns>The copy, whose attributes still have their annotations. An include also knows which one it is a copy of.</returns>
+	/// <returns>The copy, whose attributes still have their annotations. It also still says which element it is a copy of.</returns>
 	private static XElement CopyElement(XElement element, NameChanges names)
 	{
 		if (names.GetTypeArgument(element) is string argument)
@@ -714,9 +793,9 @@ internal static class DocumentationInheritance
 			copy.Add(copied);
 		}
 
-		if (element.Name.LocalName == "include")
+		if (element.Annotation<WrittenElement>() is WrittenElement written)
 		{
-			copy.AddAnnotation(GetWrittenInclude(element));
+			copy.AddAnnotation(written);
 		}
 
 		if (!element.HasElements)
@@ -1008,17 +1087,26 @@ internal static class DocumentationInheritance
 	}
 
 	/// <summary>
-	/// Gets the include that an author wrote, for it or any copy of it.
+	/// Gets the elements with a <see cref="WrittenElement"/> that a comment has directly below it.
 	/// </summary>
-	/// <remarks>
-	/// Only this says whether two of them are the same. The same file and path can mean something else in another place, because a
-	/// file is relative to the folder of the source that has the include. Even the parts of one type can be in different folders.
-	/// </remarks>
-	/// <param name="include">The element.</param>
-	/// <returns>The element that was read from the comment with the include.</returns>
-	private static XElement GetWrittenInclude(XElement include)
+	/// <param name="inheritdoc">An element directly below the comment.</param>
+	/// <returns>
+	/// The first copy of each element, and whether it is behind <paramref name="inheritdoc"/>.
+	/// </returns>
+	private static Dictionary<WrittenElement, (XElement Element, bool IsBehind)> GetWritten(XElement inheritdoc)
 	{
-		return include.Annotation<XElement>() ?? include;
+		Dictionary<WrittenElement, (XElement Element, bool IsBehind)> known = [];
+		bool isBehind = false;
+		for (XNode? node = inheritdoc.Parent!.FirstNode; node is not null; node = node.NextNode)
+		{
+			isBehind |= node == inheritdoc;
+			if (node is XElement element && element.Annotation<WrittenElement>() is WrittenElement written)
+			{
+				_ = known.TryAdd(written, (element, isBehind));
+			}
+		}
+
+		return known;
 	}
 
 	/// <summary>
@@ -1096,48 +1184,58 @@ internal static class DocumentationInheritance
 	}
 
 	/// <summary>
-	/// Removes each include that failed if it would be in a comment twice, so that only the first one stays.
+	/// Removes each element that a comment would get twice, although its author only asked for it once.
 	/// </summary>
 	/// <remarks>
-	/// Every element that inherits from a comment brings all of them, whatever it stands for. With two such elements in each comment
-	/// of a hierarchy, their number would double at each level, although nobody asked for them twice.
+	/// <para>
+	/// With two elements in each comment of a hierarchy that bring the same one, the number of its copies would double at each level.
+	/// Only a copy of the same <see cref="WrittenElement"/> is removed, never another element with the same text.
+	/// </para>
+	/// <para>
+	/// Every element that inherits brings all includes that failed, whatever it stands for, so only the first copy of them stays.
+	/// Other sections come twice if two elements stand for everything, and what was inherited first stays. What a path selects is
+	/// always added, and if a source has a section twice because of that, so does a comment that inherits from it.
+	/// </para>
 	/// </remarks>
 	/// <param name="inheritdoc">The element directly below its comment that is going to be replaced.</param>
 	/// <param name="inherited">What to replace it with. An include that stays gets the sources of those that are removed.</param>
-	private static void RemoveKnownIncludes(XElement inheritdoc, XElement inherited)
+	private static void RemoveKnown(XElement inheritdoc, XElement inherited)
 	{
-		Dictionary<XElement, (XElement Include, bool IsBehind)>? known = null;
+		Dictionary<WrittenElement, (XElement Element, bool IsBehind)>? known = null;
+		bool isWhole = IsWhole(inheritdoc);
 		XNode? next;
 		for (XNode? node = inherited.FirstNode; node is not null; node = next)
 		{
 			next = node.NextNode;
-			if (node is not XElement { Name.LocalName: "include" } include)
+			if (node is not XElement element || element.Annotation<WrittenElement>() is not WrittenElement written)
 			{
 				continue;
 			}
 
-			if (known is null)
+			bool isInclude = element.Name.LocalName == "include";
+			if (!isInclude && !isWhole)
 			{
-				known = [];
-				bool isPassed = false;
-				for (XNode? other = inheritdoc.Parent!.FirstNode; other is not null; other = other.NextNode)
-				{
-					isPassed |= other == inheritdoc;
-					if (other is XElement { Name.LocalName: "include" } own)
-					{
-						_ = known.TryAdd(GetWrittenInclude(own), (own, isPassed));
-					}
-				}
+				continue;
 			}
 
-			XElement written = GetWrittenInclude(include);
-			if (known.TryAdd(written, (include, false)))
+			known ??= GetWritten(inheritdoc);
+			if (!isInclude)
+			{
+				if (known.ContainsKey(written))
+				{
+					element.Remove();
+				}
+
+				continue;
+			}
+
+			if (known.TryAdd(written, (element, false)))
 			{
 				continue;
 			}
 
 			(XElement existing, bool isBehind) = known[written];
-			(XElement kept, XElement removed) = isBehind ? (include, existing) : (existing, include);
+			(XElement kept, XElement removed) = isBehind ? (element, existing) : (existing, element);
 			known[written] = (kept, false);
 			if ((IsOwn(kept) || IsOwn(removed)) && kept.Annotation<OwnContent>() is null)
 			{
