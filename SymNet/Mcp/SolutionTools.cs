@@ -222,7 +222,9 @@ public sealed partial class SolutionTools
 		If the comment has an inheritdoc, the answer has what that stands for, with the parameter names and type arguments of the
 		type or member that you asked about. inheritedFrom lists the types and members that the text was written for, each with
 		the elements that come from it. One without an id is from .NET or a NuGet package. Everything else is from the comment
-		itself, which always wins: if it has remarks of its own, the inherited ones are left out. When several interfaces could
+		itself, which always wins. If a source has an element too that the comment or a nearer source already has, its text is
+		left out, and omittedElements of that source names it. It can be a part of the contract that the answer doesn't have,
+		such as the remarks of an interface, so ask about the id of the source when that matters. When several interfaces could
 		be meant and disagree, nothing is inherited from them, and conflictingDocumentation has what each one says. Don't treat
 		any of those as the contract without looking at the code. problems says why an inheritdoc adds nothing.
 		references lists the types and members of the solution that the text names, each with an id that the other tools accept

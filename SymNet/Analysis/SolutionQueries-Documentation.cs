@@ -19,8 +19,9 @@ public static partial class SolutionQueries
 	/// <remarks>
 	/// <para>
 	/// A comment only inherits if it has an <c>inheritdoc</c> element, and what it says itself always stays. The result says which
-	/// type or member each inherited element was written for. If interfaces that are equally near disagree, nothing is inherited from
-	/// any of them, and the result has what each one says instead.
+	/// type or member each inherited element was written for, and which elements of it are left out because the comment already has
+	/// them. If interfaces that are equally near disagree, nothing is inherited from any of them, and the result has what each one says
+	/// instead.
 	/// </para>
 	/// <para>
 	/// An <c>inheritdoc</c> element with a <c>path</c>, and one inside another element, isn't followed. The result lists it instead.
@@ -169,7 +170,7 @@ public static partial class SolutionQueries
 	}
 
 	/// <summary>
-	/// Adds where the inherited parts of a comment come from to an answer.
+	/// Adds where the inherited parts of a comment come from to an answer, and what else those sources have.
 	/// </summary>
 	/// <param name="inherited">The list to add to, which is created for the first one.</param>
 	/// <param name="comment">
@@ -186,13 +187,15 @@ public static partial class SolutionQueries
 			return;
 		}
 
-		foreach ((CrefTarget source, List<string> elements) in DocumentationInheritance.GetInherited(comment.Content) ?? [])
+		foreach ((CrefTarget source, (List<string> elements, List<string> omitted)) in
+			DocumentationInheritance.GetInherited(comment.Content, comment.Omitted) ?? [])
 		{
 			(inherited ??= []).Add(new InheritedDocumentation(
 				source.Name,
 				source.Id,
 				source.Id is null ? source.DocumentationId : null,
-				elements,
+				elements.Count > 0 ? elements : null,
+				omitted.Count > 0 ? omitted : null,
 				isExtensionBlock));
 		}
 	}
@@ -217,7 +220,7 @@ public static partial class SolutionQueries
 	}
 
 	/// <summary>
-	/// Adds the types and members that the documentation of a comment comes from.
+	/// Adds the types and members that the documentation of a comment comes from, or would if the comment didn't have its own.
 	/// </summary>
 	/// <param name="crefs">What to add them to.</param>
 	/// <param name="comment">The comment, or <see langword="null"/> if it inherits nothing.</param>
@@ -234,6 +237,11 @@ public static partial class SolutionQueries
 			{
 				crefs.AddSource(source);
 			}
+		}
+
+		foreach ((CrefTarget source, _) in comment.Omitted ?? [])
+		{
+			crefs.AddSource(source);
 		}
 
 		foreach ((CrefTarget source, _) in comment.Conflicts ?? [])

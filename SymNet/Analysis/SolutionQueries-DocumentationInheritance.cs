@@ -99,7 +99,7 @@ public static partial class SolutionQueries
 		/// The comment, whose crefs are resolved. Each element that stands for inherited documentation is replaced by that, or removed
 		/// if there is none.
 		/// </param>
-		/// <returns>The comment, with the problems and conflicts that came up.</returns>
+		/// <returns>The comment, with the problems and conflicts that came up, and what it doesn't inherit.</returns>
 		public InheritableComment Expand(ISymbol symbol, CSharpCompilation compilation, XElement content)
 		{
 			InheritableComment comment = new() { Content = content };
@@ -652,7 +652,7 @@ public static partial class SolutionQueries
 		/// <summary>
 		/// Gets what a comment inherits from a type or a member that it names.
 		/// </summary>
-		/// <param name="inheritor">The comment that inherits, which problems and conflicts are added to.</param>
+		/// <param name="inheritor">The comment that inherits, which problems, conflicts, and what it leaves out are added to.</param>
 		/// <param name="cref">The attribute that names the type or the member.</param>
 		/// <returns>The parts to inherit, or <see langword="null"/> if there is nothing to inherit.</returns>
 		private XElement? InheritFromCref(Inheritor inheritor, XAttribute cref)
@@ -688,7 +688,12 @@ public static partial class SolutionQueries
 			AddConflicts(inheritor.Comment, source, names);
 			if (source.Content is not null)
 			{
-				return DocumentationInheritance.Copy(source.Content, target, names, inheritor.Content);
+				List<DocumentationInheritance.OmittedPart> omitted = [];
+				XElement inherited = DocumentationInheritance.Copy(source.Content, target, names, inheritor.Content, omitted);
+				DocumentationInheritance.AddOmitted(omitted, source.Omitted, names);
+				inheritor.Comment.AddOmitted(omitted);
+
+				return inherited;
 			}
 
 			if (inheritor.IsRequested && !source.IsDocumented && source.Problems is null)
@@ -702,7 +707,7 @@ public static partial class SolutionQueries
 		/// <summary>
 		/// Gets what a comment inherits from what its type or member derives from, overrides, or implements.
 		/// </summary>
-		/// <param name="inheritor">The comment that inherits, which problems and conflicts are added to.</param>
+		/// <param name="inheritor">The comment that inherits, which problems, conflicts, and what it leaves out are added to.</param>
 		/// <returns>The parts to inherit, or <see langword="null"/> if there is nothing to inherit.</returns>
 		private XElement? InheritFromHierarchy(Inheritor inheritor)
 		{
@@ -727,12 +732,13 @@ public static partial class SolutionQueries
 		/// <summary>
 		/// Gets what a comment inherits from sources of the same rank.
 		/// </summary>
-		/// <param name="inheritor">The comment that inherits, which conflicts are added to.</param>
+		/// <param name="inheritor">The comment that inherits, which conflicts and what it leaves out are added to.</param>
 		/// <param name="sources">The sources, of which there is at least one.</param>
 		/// <returns>The parts to inherit, or <see langword="null"/> if the sources disagree about them.</returns>
 		private XElement? InheritFromSources(Inheritor inheritor, List<(ISymbol Symbol, InheritableComment Comment)> sources)
 		{
 			XElement? inherited = null;
+			List<DocumentationInheritance.OmittedPart> omitted = [];
 			bool areEqual = true;
 			foreach ((ISymbol symbol, InheritableComment comment) in sources)
 			{
@@ -742,7 +748,8 @@ public static partial class SolutionQueries
 				// What the comment has itself is never inherited, so it makes no difference whether the sources agree about that.
 				XElement parts = comment.Content is null
 					? new XElement(inheritor.Content.Name)
-					: DocumentationInheritance.Copy(comment.Content, _crefs.GetTarget(symbol), names, inheritor.Content);
+					: DocumentationInheritance.Copy(comment.Content, _crefs.GetTarget(symbol), names, inheritor.Content, omitted);
+				DocumentationInheritance.AddOmitted(omitted, comment.Omitted, names);
 				if (inherited is null)
 				{
 					inherited = parts;
@@ -759,9 +766,12 @@ public static partial class SolutionQueries
 
 			if (areEqual)
 			{
+				inheritor.Comment.AddOmitted(omitted);
+
 				return inherited;
 			}
 
+			// The conflicts have everything that the sources say, so nothing of it is left out.
 			foreach ((ISymbol symbol, InheritableComment comment) in sources)
 			{
 				if (comment.Content is not null)
@@ -894,6 +904,17 @@ public static partial class SolutionQueries
 		public bool IsDocumented => this.Content is not null || this.Conflicts is not null;
 
 		/// <summary>
+		/// Gets what the comment doesn't inherit because something nearer already has the same part.
+		/// </summary>
+		/// <remarks>
+		/// That is either the comment itself or one between it and the source. Only the name of each part is known here, not its text.
+		/// </remarks>
+		/// <value>
+		/// The parts without repetitions, those of nearer sources first, or <see langword="null"/> if there are none.
+		/// </value>
+		public List<DocumentationInheritance.OmittedPart>? Omitted { get; private set; }
+
+		/// <summary>
 		/// Gets the reasons that the comment doesn't have everything that it should inherit.
 		/// </summary>
 		/// <value>The problems, without repetitions, or <see langword="null"/> if there are none.</value>
@@ -916,6 +937,22 @@ public static partial class SolutionQueries
 			}
 
 			this.Conflicts.Add((source, content));
+		}
+
+		/// <summary>
+		/// Adds the parts that this comment doesn't inherit, unless they are already there.
+		/// </summary>
+		/// <param name="omitted">The parts.</param>
+		public void AddOmitted(List<DocumentationInheritance.OmittedPart> omitted)
+		{
+			foreach (DocumentationInheritance.OmittedPart part in omitted)
+			{
+				this.Omitted ??= [];
+				if (!this.Omitted.Contains(part))
+				{
+					this.Omitted.Add(part);
+				}
+			}
 		}
 
 		/// <summary>
@@ -949,7 +986,7 @@ public static partial class SolutionQueries
 	/// </summary>
 	/// <param name="Symbol">The type or the member that the comment belongs to, with its type arguments.</param>
 	/// <param name="Compilation">The compilation that declares it, or one that refers to it if no project does.</param>
-	/// <param name="Comment">What to add problems and conflicts to.</param>
+	/// <param name="Comment">What to add problems, conflicts, and omitted parts to.</param>
 	/// <param name="Content">The elements of the comment.</param>
 	/// <param name="TypeArguments">
 	/// What the type parameters of the type stand for, or <see langword="null"/> if it has no type arguments.

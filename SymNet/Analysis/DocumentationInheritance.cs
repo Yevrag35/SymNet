@@ -25,6 +25,28 @@ internal static class DocumentationInheritance
 	private const int STACK_LENGTH = 256;
 
 	/// <summary>
+	/// Adds what a comment left out to what one that inherits from it leaves out.
+	/// </summary>
+	/// <param name="omitted">The list to add to.</param>
+	/// <param name="source">The parts that the comment to inherit from left out, if any.</param>
+	/// <param name="names">The names to change.</param>
+	public static void AddOmitted(List<OmittedPart> omitted, List<OmittedPart>? source, NameChanges names)
+	{
+		foreach (OmittedPart known in source ?? [])
+		{
+			(string element, object? subject) = known.Part;
+			if (element is not ("param" or "typeparam") || subject is not string name)
+			{
+				omitted.Add(known);
+			}
+			else if (names.IsKept(element, name))
+			{
+				omitted.Add(known with { Part = new Part(element, names.GetName(element, name)) });
+			}
+		}
+	}
+
+	/// <summary>
 	/// Adds the sources of a comment to those of another one that says the same.
 	/// </summary>
 	/// <param name="comment">The comment to add them to, which consists of inherited nodes.</param>
@@ -113,27 +135,48 @@ internal static class DocumentationInheritance
 	/// <param name="inheriting">
 	/// The comment that inherits, whose own parts are left out of the copy, or <see langword="null"/> to copy every part.
 	/// </param>
+	/// <param name="omitted">
+	/// The list to add each part to that is only left out because <paramref name="inheriting"/> has it, or <see langword="null"/> if
+	/// that doesn't matter. What <paramref name="inheriting"/> has no use for, such as the description of a parameter that is missing
+	/// there, isn't added.
+	/// </param>
 	/// <returns>The parts to inherit, in their original order. It has no nodes if there are none.</returns>
-	public static XElement Copy(XElement source, CrefTarget? origin, NameChanges names, XElement? inheriting)
+	public static XElement Copy(
+		XElement source,
+		CrefTarget? origin,
+		NameChanges names,
+		XElement? inheriting,
+		List<OmittedPart>? omitted = null)
 	{
 		HashSet<Part> own = inheriting is null ? [] : GetParts(inheriting);
 		bool includesText = !own.Contains(Part.Text) && GetParts(source).Contains(Part.Text);
 		XElement copy = new(source.Name);
 		for (XNode? node = source.FirstNode; node is not null; node = node.NextNode)
 		{
-			XNode? copied = null;
-			if (node is not XElement section || DocumentationReader.IsPartOfText(section.Name.LocalName))
+			if (node is XElement section
+				&& !DocumentationReader.IsPartOfText(section.Name.LocalName)
+				&& (IsEmpty(section) || !names.IsKept(section.Name.LocalName, section.Attribute("name")?.Value)))
 			{
-				copied = !includesText ? null
-					: node is XText text ? new XText(text.Value)
-					: node is XElement inline ? CopyElement(inline, names)
-					: null;
-			}
-			else if (!IsEmpty(section) && names.IsKept(section) && (GetPart(section, names) is not Part part || !own.Contains(part)))
-			{
-				copied = CopyElement(section, names);
+				continue;
 			}
 
+			if (GetPart(node, names) is Part part && own.Contains(part))
+			{
+				if (omitted is not null)
+				{
+					AddOmitted(omitted, node, origin, part);
+				}
+
+				continue;
+			}
+
+			XNode? copied = node switch
+			{
+				XElement element when includesText || !DocumentationReader.IsPartOfText(element.Name.LocalName)
+					=> CopyElement(element, names),
+				XText characters when includesText => new XText(characters.Value),
+				_ => null,
+			};
 			if (copied is null)
 			{
 				continue;
@@ -180,16 +223,23 @@ internal static class DocumentationInheritance
 	}
 
 	/// <summary>
-	/// Gets what a comment inherited, by where it is from.
+	/// Gets what a comment inherited and what it left out, by where it is from.
 	/// </summary>
+	/// <remarks>
+	/// Two ways can lead to the same source, and only one of them to a comment that has the same part itself. What the comment
+	/// inherited in the other way isn't missing, so it doesn't count as left out.
+	/// </remarks>
 	/// <param name="comment">The comment.</param>
+	/// <param name="omitted">The parts that were left out, if any.</param>
 	/// <returns>
-	/// The names of the elements for each type or member that they were written for, in the order of the comment, or
-	/// <see langword="null"/> if the comment inherited nothing.
+	/// The names of the elements for each type or member that they were written for, or <see langword="null"/> if there is nothing to
+	/// inherit. Those that the comment has something of come first, in the order of the comment.
 	/// </returns>
-	public static OrderedDictionary<CrefTarget, List<string>>? GetInherited(XElement comment)
+	public static OrderedDictionary<CrefTarget, (List<string> Inherited, List<string> Omitted)>? GetInherited(
+		XElement comment,
+		List<OmittedPart>? omitted)
 	{
-		OrderedDictionary<CrefTarget, List<string>>? inherited = null;
+		OrderedDictionary<CrefTarget, (List<string> Inherited, List<string> Omitted)>? sources = null;
 		for (XNode? node = comment.FirstNode; node is not null; node = node.NextNode)
 		{
 			string? name = null;
@@ -201,13 +251,7 @@ internal static class DocumentationInheritance
 					break;
 				}
 
-				inherited ??= [];
-				if (!inherited.TryGetValue(source, out List<string>? names))
-				{
-					names = [];
-					inherited.Add(source, names);
-				}
-
+				List<string> names = GetNames(ref sources, source).Inherited;
 				if (!names.Contains(name))
 				{
 					names.Add(name);
@@ -215,7 +259,17 @@ internal static class DocumentationInheritance
 			}
 		}
 
-		return inherited;
+		foreach ((CrefTarget source, Part part) in omitted ?? [])
+		{
+			string name = part.GetName();
+			(List<string> inherited, List<string> names) = GetNames(ref sources, source);
+			if (!inherited.Contains(name) && !names.Contains(name))
+			{
+				names.Add(name);
+			}
+		}
+
+		return sources;
 	}
 
 	/// <summary>
@@ -269,6 +323,28 @@ internal static class DocumentationInheritance
 		}
 
 		inheritdoc.Remove();
+	}
+
+	/// <summary>
+	/// Adds a part that a comment leaves out for each type or member that it was written for.
+	/// </summary>
+	/// <param name="omitted">The list to add to.</param>
+	/// <param name="node">The node of the comment to inherit from.</param>
+	/// <param name="origin">The type or the member that the comment belongs to, if the node isn't inherited itself.</param>
+	/// <param name="part">The part that the node belongs to, with the names of the comment that inherits.</param>
+	private static void AddOmitted(List<OmittedPart> omitted, XNode node, CrefTarget? origin, Part part)
+	{
+		bool isInherited = false;
+		foreach (CrefTarget known in node.Annotations<CrefTarget>())
+		{
+			omitted.Add(new OmittedPart(known, part));
+			isInherited = true;
+		}
+
+		if (!isInherited && origin is not null)
+		{
+			omitted.Add(new OmittedPart(origin, part));
+		}
 	}
 
 	/// <summary>
@@ -428,26 +504,29 @@ internal static class DocumentationInheritance
 	/// </returns>
 	private static string? GetName(XNode node)
 	{
-		if (node is XText text)
+		return GetPart(node, NameChanges.None) is Part part ? part.GetName()
+			: node is XElement { Name.LocalName: not "include" } element ? element.Name.LocalName
+			: null;
+	}
+
+	/// <summary>
+	/// Gets the lists with the names of the elements from one source.
+	/// </summary>
+	/// <param name="sources">The lists for each source, which are created for the first one.</param>
+	/// <param name="source">The type or the member that the elements were written for.</param>
+	/// <returns>The lists, which are empty if the source is a new one.</returns>
+	private static (List<string> Inherited, List<string> Omitted) GetNames(
+		ref OrderedDictionary<CrefTarget, (List<string> Inherited, List<string> Omitted)>? sources,
+		CrefTarget source)
+	{
+		sources ??= [];
+		if (!sources.TryGetValue(source, out (List<string> Inherited, List<string> Omitted) names))
 		{
-			return string.IsNullOrWhiteSpace(text.Value) ? null : "text";
+			names = ([], []);
+			sources.Add(source, names);
 		}
 
-		if (node is not XElement element)
-		{
-			return null;
-		}
-
-		string name = element.Name.LocalName;
-
-		return name switch
-		{
-			_ when DocumentationReader.IsPartOfText(name) => "text",
-			"include" => null,
-			"param" or "typeparam" when element.Attribute("name")?.Value is string parameter => $"{name} {parameter}",
-			"exception" when element.Attribute("cref") is XAttribute cref => $"{name} {DocumentationReader.GetExceptionType(cref)}",
-			_ => name,
-		};
+		return names;
 	}
 
 	/// <summary>
@@ -664,15 +743,15 @@ internal static class DocumentationInheritance
 		/// <summary>
 		/// Determines whether the inheriting type or member has what a section describes.
 		/// </summary>
-		/// <param name="section">The section of the comment to inherit from.</param>
+		/// <param name="element">The name of the element in the comment to inherit from.</param>
+		/// <param name="name">The name before the change, or <see langword="null"/> if the element doesn't have one.</param>
 		/// <returns>
 		/// <see langword="false"/> if it describes a parameter or a type parameter that is missing there; otherwise,
 		/// <see langword="true"/>.
 		/// </returns>
-		public bool IsKept(XElement section)
+		public bool IsKept(string element, string? name)
 		{
-			string element = section.Name.LocalName;
-			if (element is not ("param" or "typeparam") || section.Attribute("name")?.Value is not string name)
+			if (element is not ("param" or "typeparam") || name is null)
 			{
 				return true;
 			}
@@ -695,6 +774,13 @@ internal static class DocumentationInheritance
 	}
 
 	/// <summary>
+	/// Represents a part that a comment doesn't inherit because it already has it.
+	/// </summary>
+	/// <param name="Source">The type or the member that the part was written for.</param>
+	/// <param name="Part">The part, with the names of the comment that doesn't inherit it.</param>
+	internal readonly record struct OmittedPart(CrefTarget Source, Part Part);
+
+	/// <summary>
 	/// Represents a part of a comment that a comment only inherits if it doesn't have it itself.
 	/// </summary>
 	/// <param name="Element">The name of the element, or an empty string for text outside every element.</param>
@@ -702,12 +788,30 @@ internal static class DocumentationInheritance
 	/// What tells it apart from other parts with the same element, such as the name of a parameter or the type of an exception, or
 	/// <see langword="null"/> if all of them are one part.
 	/// </param>
-	private readonly record struct Part(string Element, object? Subject)
+	internal readonly record struct Part(string Element, object? Subject)
 	{
 		/// <summary>
 		/// Gets the part that all text outside every element belongs to.
 		/// </summary>
 		/// <value>The part.</value>
 		public static Part Text => new("", Subject: null);
+
+		/// <summary>
+		/// Gets the name of the part in the form that results have it in.
+		/// </summary>
+		/// <remarks>
+		/// The name of an exception is only final after <see cref="CrefTarget.Distinguish"/> was called.
+		/// </remarks>
+		/// <returns>The name of the element, with what it is about if an answer can have it several times.</returns>
+		public string GetName()
+		{
+			return this.Element switch
+			{
+				"" => "text",
+				"param" or "typeparam" when this.Subject is string name => $"{this.Element} {name}",
+				"exception" => $"exception {DocumentationReader.GetExceptionType(this.Subject as CrefTarget, this.Subject as string ?? "")}",
+				_ => this.Element,
+			};
+		}
 	}
 }

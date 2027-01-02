@@ -81,11 +81,12 @@ internal struct DocumentationReader
 	/// <summary>
 	/// Gets the name of the type of an exception.
 	/// </summary>
-	/// <param name="cref">The attribute that refers to the type.</param>
+	/// <param name="target">The type, or <see langword="null"/> if only its ID is known.</param>
+	/// <param name="cref">The value of the attribute that refers to the type, which only matters without the type itself.</param>
 	/// <returns>The name with its namespace, or the cref as it is written if it doesn't refer to anything.</returns>
-	public static string GetExceptionType(XAttribute cref)
+	public static string GetExceptionType(CrefTarget? target, string cref)
 	{
-		return cref.Annotation<CrefTarget>()?.FullName ?? (cref.Value is [_, ':', _, ..] id ? id[2..] : cref.Value);
+		return target?.FullName ?? (cref is [_, ':', _, ..] ? cref[2..] : cref);
 	}
 
 	/// <summary>
@@ -938,7 +939,7 @@ internal struct DocumentationReader
 
 			case "exception" when section.Attribute("cref") is XAttribute cref:
 				_exceptions ??= [];
-				_exceptions.Add(new ExceptionDocumentation(GetExceptionType(cref), content));
+				_exceptions.Add(new ExceptionDocumentation(GetExceptionType(cref.Annotation<CrefTarget>(), cref.Value), content));
 				break;
 
 			default:

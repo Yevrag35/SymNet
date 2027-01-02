@@ -23,8 +23,8 @@ namespace SymNet.Analysis;
 /// there are none. They are as the author wrote them.
 /// </param>
 /// <param name="InheritedFrom">
-/// The types and members that inherited parts of the documentation were written for, or <see langword="null"/> if nothing is
-/// inherited.
+/// The types and members that inherited parts of the documentation were written for, and those with parts that are left out because
+/// something nearer has its own, or <see langword="null"/> if there is nothing to inherit.
 /// </param>
 /// <param name="ConflictingDocumentation">
 /// What each of several interfaces, or members of them, says if they are equally near but disagree, or <see langword="null"/> if none
