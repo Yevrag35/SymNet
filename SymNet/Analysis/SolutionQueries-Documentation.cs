@@ -90,6 +90,8 @@ public static partial class SolutionQueries
 				: inheritance.Expand(symbol, compilation, comment.Content, isImplicit);
 			blockInheriting = blockComment.Content is null ? null
 				: inheritance.Expand(block!, compilation, blockComment.Content, isImplicit: false);
+			comment = comment with { Content = inheriting?.Content };
+			blockComment = blockComment with { Content = blockInheriting?.Content };
 		}
 
 		// The names in the text depend on everything that the whole answer refers to, so that comes before reading any of it.

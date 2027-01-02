@@ -27,6 +27,7 @@ internal struct DocumentationReader
 	private OrderedDictionary<string, string>? _parameters;
 	private List<string>? _problems;
 	private string? _remarks;
+	private Dictionary<(string Element, string? Name), List<string>>? _repeated;
 	private string? _returns;
 	private string? _safety;
 	private List<string>? _seeAlso;
@@ -158,21 +159,6 @@ internal struct DocumentationReader
 		problems = reader._problems;
 
 		return sections;
-	}
-
-	/// <summary>
-	/// Adds the description of a parameter or a type parameter.
-	/// </summary>
-	/// <param name="descriptions">The descriptions so far, which are created for the first one.</param>
-	/// <param name="name">The name of the parameter.</param>
-	/// <param name="description">The description, if the element has one.</param>
-	private static void Add(ref OrderedDictionary<string, string>? descriptions, string name, string? description)
-	{
-		if (description is not null)
-		{
-			descriptions ??= new OrderedDictionary<string, string>(StringComparer.Ordinal);
-			descriptions[name] = Join(descriptions.GetValueOrDefault(name), description)!;
-		}
 	}
 
 	/// <summary>
@@ -371,17 +357,6 @@ internal struct DocumentationReader
 	}
 
 	/// <summary>
-	/// Joins the texts of an element that appears several times in a comment.
-	/// </summary>
-	/// <param name="first">The text so far, if any.</param>
-	/// <param name="second">The text to add, if any.</param>
-	/// <returns>Both texts with an empty line in between, or the only one that there is.</returns>
-	private static string? Join(string? first, string? second)
-	{
-		return first is null || second is null ? first ?? second : $"{first}\n\n{second}";
-	}
-
-	/// <summary>
 	/// Creates a string from a text, and removes all characters from it.
 	/// </summary>
 	/// <param name="text">The text.</param>
@@ -409,6 +384,47 @@ internal struct DocumentationReader
 	}
 
 	/// <summary>
+	/// Adds the text of an element that an answer has only once.
+	/// </summary>
+	/// <param name="known">The text of the element so far, which is set for the first one.</param>
+	/// <param name="element">The name of the element.</param>
+	/// <param name="name">What the element describes, or <see langword="null"/> if all of them with the same name are one.</param>
+	/// <param name="content">The text, if the element has any.</param>
+	private void Add(ref string? known, string element, string? name, string? content)
+	{
+		if (known is null)
+		{
+			known = content;
+		}
+		else if (content is not null)
+		{
+			// Adding each text to those in front of it would copy all of them again every time.
+			_repeated ??= [];
+			ref List<string>? texts = ref CollectionsMarshal.GetValueRefOrAddDefault(_repeated, (element, name), out _);
+			texts ??= [known];
+			texts.Add(content);
+		}
+	}
+
+	/// <summary>
+	/// Adds the description of a parameter or a type parameter.
+	/// </summary>
+	/// <param name="descriptions">The descriptions so far, which are created for the first one.</param>
+	/// <param name="element">The name of the element.</param>
+	/// <param name="name">The name of the parameter.</param>
+	/// <param name="description">The description, if the element has one.</param>
+	private void Add(ref OrderedDictionary<string, string>? descriptions, string element, string name, string? description)
+	{
+		if (description is not null)
+		{
+			descriptions ??= new OrderedDictionary<string, string>(StringComparer.Ordinal);
+			string? known = descriptions.GetValueOrDefault(name);
+			this.Add(ref known, element, name, description);
+			descriptions[name] = known!;
+		}
+	}
+
+	/// <summary>
 	/// Adds the problem that the compiler couldn't replace an include by the documentation that it refers to.
 	/// </summary>
 	/// <param name="include">The element, which is only still there in this case.</param>
@@ -417,7 +433,7 @@ internal struct DocumentationReader
 		string place = include.Annotation<WrittenElement>()?.Place is string known ? $" in {known}" : "";
 		string problem = include.Attribute("file")?.Value is string file && include.Attribute("path")?.Value is string path
 			? $"The documentation at '{path}' in the file '{file}' couldn't be included{place}. Either the file doesn't exist, can't be "
-				+ "read, or isn't well-formed XML, or nothing in it matches the path."
+				+ "read, isn't well-formed XML, or has too many elements inside each other, or nothing in it matches the path."
 			: $"An include{place} was ignored because it doesn't have both a file and a path.";
 
 		// Every element that inherits from a comment with such an include brings a copy of it.
@@ -810,6 +826,56 @@ internal struct DocumentationReader
 	}
 
 	/// <summary>
+	/// Joins the texts of each element that the comment has several times, with an empty line between them.
+	/// </summary>
+	private void JoinRepeated()
+	{
+		if (_repeated is null)
+		{
+			return;
+		}
+
+		foreach (((string element, string? name), List<string> texts) in _repeated)
+		{
+			string text = string.Join("\n\n", texts);
+			switch (element)
+			{
+				case "summary":
+					_summary = text;
+					break;
+
+				case "remarks":
+					_remarks = text;
+					break;
+
+				case "returns":
+					_returns = text;
+					break;
+
+				case "value":
+					_value = text;
+					break;
+
+				case "safety":
+					_safety = text;
+					break;
+
+				case "example":
+					_example = text;
+					break;
+
+				case "param":
+					_parameters![name!] = text;
+					break;
+
+				default:
+					_typeParameters![name!] = text;
+					break;
+			}
+		}
+	}
+
+	/// <summary>
 	/// Reads the whole comment.
 	/// </summary>
 	/// <param name="member">The element that contains the comment.</param>
@@ -843,6 +909,7 @@ internal struct DocumentationReader
 			text.Dispose();
 		}
 
+		this.JoinRepeated();
 		bool isEmpty = (_summary ?? _remarks ?? _returns ?? _value ?? _safety ?? _example) is null
 			&& _typeParameters is null
 			&& _parameters is null
@@ -897,35 +964,35 @@ internal struct DocumentationReader
 		switch (element)
 		{
 			case "summary":
-				_summary = Join(_summary, content);
+				this.Add(ref _summary, element, name: null, content);
 				break;
 
 			case "remarks":
-				_remarks = Join(_remarks, content);
+				this.Add(ref _remarks, element, name: null, content);
 				break;
 
 			case "returns":
-				_returns = Join(_returns, content);
+				this.Add(ref _returns, element, name: null, content);
 				break;
 
 			case "value":
-				_value = Join(_value, content);
+				this.Add(ref _value, element, name: null, content);
 				break;
 
 			case "safety":
-				_safety = Join(_safety, content);
+				this.Add(ref _safety, element, name: null, content);
 				break;
 
 			case "example":
-				_example = Join(_example, content);
+				this.Add(ref _example, element, name: null, content);
 				break;
 
 			case "param" when section.Attribute("name")?.Value is string name:
-				Add(ref _parameters, name, content);
+				this.Add(ref _parameters, element, name, content);
 				break;
 
 			case "typeparam" when section.Attribute("name")?.Value is string name:
-				Add(ref _typeParameters, name, content);
+				this.Add(ref _typeParameters, element, name, content);
 				break;
 
 			case "exception" when section.Attribute("cref") is XAttribute cref:

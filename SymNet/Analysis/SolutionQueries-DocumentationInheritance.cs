@@ -58,13 +58,20 @@ public static partial class SolutionQueries
 	/// as if the question had been about it. The others are only used for that one, and start again when something outside of the cycle
 	/// needs them. This finds the cycles in the way that Tarjan's algorithm does.
 	/// </para>
+	/// <para>
+	/// Each comment that was asked about has an <see cref="ExpansionBudget"/>, and inherits nothing at all if that isn't enough. What
+	/// has to be paid is the same in any order: without a cycle, the same comments are finished for the same costs, and with one,
+	/// everything from there on happens in an order that is always the same.
+	/// </para>
 	/// </remarks>
 	private sealed class InheritanceResolver
 	{
 		private readonly CancellationToken _cancellationToken;
 		private readonly Dictionary<ProjectId, CSharpCompilation> _compilations;
 		private readonly CrefResolver _crefs;
-		private readonly Dictionary<ISymbol, InheritableComment> _finished = new(SymbolEqualityComparer.Default);
+
+		// IBox<string> and IBox<string?> have different texts, and which one is needed first depends on the order.
+		private readonly Dictionary<ISymbol, InheritableComment> _finished = new(SymbolEqualityComparer.IncludeNullability);
 		private readonly HashSet<ISymbol> _hidden = new(SymbolEqualityComparer.Default);
 		private readonly IncludeLocator _includes;
 		private readonly SymbolKeys _keys;
@@ -78,8 +85,12 @@ public static partial class SolutionQueries
 		private Dictionary<ISymbol, (InheritableComment Comment, int Lowest)>? _provisional;
 		private Dictionary<SymbolKey, Cycle>? _cycles;
 
+		// The types and members whose comments were read since a cycle was found. Without one, no comment is read again.
+		private HashSet<ISymbol>? _read;
+
 		// Whether each path selects anything of a comment that is a side of a disagreement. Every comment below it asks that again.
 		private Dictionary<(string Path, XElement Content), bool>? _concernedPaths;
+		private ExpansionBudget _budget = new();
 		private bool _isOrdered;
 		private int _started;
 
@@ -141,28 +152,35 @@ public static partial class SolutionQueries
 		/// <param name="isImplicit">
 		/// Whether <paramref name="content"/> only stands for the comment that the member doesn't have.
 		/// </param>
-		/// <returns>The comment, with the problems and conflicts that came up, and what it doesn't inherit.</returns>
+		/// <returns>
+		/// The comment, with the problems and conflicts that came up, and what it doesn't inherit. Its elements aren't
+		/// <paramref name="content"/> if it inherits nothing because that would take too much.
+		/// </returns>
 		public InheritableComment Expand(ISymbol symbol, CSharpCompilation compilation, XElement content, bool isImplicit)
 		{
 			InheritableComment comment = new() { Content = content, IsImplicit = isImplicit };
 			SymbolKey key = _keys.Get(symbol);
 			DocumentationInheritance.IdentifySections(content, key);
-			if (DocumentationInheritance.FindInheritdocs(content) is List<XElement> inheritdocs)
+			if (DocumentationInheritance.FindInheritdocs(content) is not List<XElement> inheritdocs)
 			{
-				this.ExpandAll(new Inheritor
-				{
-					Comment = comment,
-					Compilation = compilation,
-					Content = content,
-					Inheritdocs = inheritdocs,
-					IsImplicit = isImplicit,
-					IsRequested = true,
-					Key = key,
-					Symbol = symbol,
-				});
+				return comment;
 			}
 
-			return comment;
+			Inheritor requested = new()
+			{
+				Comment = comment,
+				Compilation = compilation,
+				Content = content,
+				Inheritdocs = inheritdocs,
+				IsImplicit = isImplicit,
+				IsRequested = true,
+				Key = key,
+				Symbol = symbol,
+			};
+			_budget = new ExpansionBudget();
+			this.ExpandAll(requested);
+
+			return _budget.IsExhausted ? this.GiveUp(requested) : comment;
 		}
 
 		/// <summary>
@@ -558,34 +576,79 @@ public static partial class SolutionQueries
 			InheritableComment source,
 			DocumentationInheritance.NameChanges names)
 		{
-			foreach ((_, XElement concerned) in source.Conflicts ?? [])
+			if (source.Conflicts is not List<(CrefTarget Source, XElement Content)> sides)
 			{
-				if (!this.IsConcerned(inheritdoc, concerned, names))
-				{
-					continue;
-				}
+				return false;
+			}
 
-				// If only one side has what the element stands for, that is what they disagree about, so this needs all of them.
-				foreach ((CrefTarget candidate, XElement content) in source.Conflicts!)
-				{
-					comment.AddConflict(candidate, DocumentationInheritance.Rename(content, names));
-				}
+			bool isConcerned = false;
+			for (int i = 0; i < sides.Count && !isConcerned; i++)
+			{
+				isConcerned = this.IsConcerned(inheritdoc, sides[i].Content, names);
+			}
+
+			// If only one side has what the element stands for, that is what they disagree about, so this needs all of them.
+			if (!isConcerned || !_budget.TrySpendEntries(sides.Count))
+			{
+				return isConcerned;
+			}
+
+			bool isChanged = false;
+			for (int i = 0; i < sides.Count && !isChanged; i++)
+			{
+				isChanged = names.IsChanged(sides[i].Content);
+			}
+
+			if (!isChanged)
+			{
+				comment.AddConflicts(sides, _budget);
 
 				return true;
 			}
 
-			return false;
+			foreach ((CrefTarget candidate, XElement content) in sides)
+			{
+				if (DocumentationInheritance.Rename(content, names, _budget) is XElement renamed)
+				{
+					comment.AddConflict(candidate, renamed, _budget);
+				}
+			}
+
+			return true;
 		}
 
 		/// <summary>
-		/// Adds the problem that the path of an element can't select anything.
+		/// Adds the problem that a comment would be too large with what an element stands for.
 		/// </summary>
 		/// <param name="inheritor">The comment that has the element.</param>
 		/// <param name="inheritdoc">The element.</param>
-		private void AddInvalidPath(Inheritor inheritor, XElement inheritdoc)
+		private void AddExcess(Inheritor inheritor, XElement inheritdoc)
 		{
-			string path = inheritdoc.Attribute("path")!.Value;
-			this.AddProblem(inheritor, $"its path '{path}' isn't an XPath expression that selects elements or text.");
+			inheritor.Comment.AddExcess(
+				this.DescribeProblem(
+					inheritor,
+					$"the comment would be larger than {DocumentationLimits.MAX_COMMENT_SIZE} characters, where each element, attribute, and "
+						+ $"text counts as {DocumentationLimits.NODE_COST} more."),
+				(inheritor.Key, inheritor.Inheritdocs.IndexOf(inheritdoc)));
+		}
+
+		/// <summary>
+		/// Adds the problem that explains why an element of a comment has nothing to be replaced with.
+		/// </summary>
+		/// <param name="inheritor">The comment that has the element.</param>
+		/// <param name="inheritdoc">The element.</param>
+		/// <param name="replacement">What was to replace it, which returned nothing.</param>
+		private void AddFailure(Inheritor inheritor, XElement inheritdoc, in DocumentationInheritance.Replacement replacement)
+		{
+			if (replacement.IsTooLarge)
+			{
+				this.AddExcess(inheritor, inheritdoc);
+			}
+			else if (!_budget.IsExhausted)
+			{
+				string path = inheritdoc.Attribute("path")!.Value;
+				this.AddProblem(inheritor, $"its path '{path}' isn't an XPath expression that selects elements or text.");
+			}
 		}
 
 		/// <summary>
@@ -595,8 +658,32 @@ public static partial class SolutionQueries
 		/// <param name="reason">The rest of the sentence after the word because.</param>
 		private void AddProblem(Inheritor inheritor, string reason)
 		{
-			inheritor.Comment.AddProblem(
-				$"The inheritdoc in the comment of {_crefs.DescribeOwner(inheritor.Symbol)} adds nothing, because {reason}");
+			inheritor.Comment.AddProblem(this.DescribeProblem(inheritor, reason));
+		}
+
+		/// <summary>
+		/// Adds the problem that the cref of an element doesn't say what to inherit from, if that is the case.
+		/// </summary>
+		/// <param name="inheritor">The comment that has the element.</param>
+		/// <param name="cref">The attribute of the element that names the type or the member.</param>
+		/// <returns>The type or the member, or <see langword="null"/> if there was a problem to add.</returns>
+		private CrefTarget? CheckCref(Inheritor inheritor, XAttribute cref)
+		{
+			if (cref.Annotation<CrefTarget>() is not CrefTarget target)
+			{
+				this.AddProblem(inheritor, $"its cref '{CrefResolver.GetWrittenText(cref)}' doesn't refer to a type or a member.");
+
+				return null;
+			}
+
+			if (target.IsAmbiguous)
+			{
+				this.AddProblem(inheritor, $"its cref is ambiguous. It can mean {DescribeCandidates(target.Candidates)}.");
+
+				return null;
+			}
+
+			return target;
 		}
 
 		/// <summary>
@@ -673,7 +760,7 @@ public static partial class SolutionQueries
 			}
 
 			// What is left are the type arguments, because a type can have the same interface several times.
-			return result != 0 ? result : string.CompareOrdinal(x.ToDisplayString(), y.ToDisplayString());
+			return result != 0 ? result : TypeNames.CompareArguments(x, y);
 		}
 
 		/// <summary>
@@ -687,20 +774,39 @@ public static partial class SolutionQueries
 		}
 
 		/// <summary>
-		/// Finishes a comment after everything that it inherits from.
+		/// Creates the message that explains why an element of a comment adds nothing.
+		/// </summary>
+		/// <param name="inheritor">The comment that has the element.</param>
+		/// <param name="reason">The rest of the sentence after the word because.</param>
+		/// <returns>The message.</returns>
+		private string DescribeProblem(Inheritor inheritor, string reason)
+		{
+			return $"The inheritdoc in the comment of {_crefs.DescribeOwner(inheritor.Symbol)} adds nothing, because {reason}";
+		}
+
+		/// <summary>
+		/// Finishes a comment after everything that it inherits from, or stops as soon as the budget is exhausted.
 		/// </summary>
 		/// <param name="requested">The comment that the question is about.</param>
 		private void ExpandAll(Inheritor requested)
 		{
 			Stack<Inheritor> unfinished = [];
 			this.Start(requested, unfinished);
-			while (unfinished.TryPeek(out Inheritor? inheritor))
+			while (!_budget.IsExhausted && unfinished.TryPeek(out Inheritor? inheritor))
 			{
 				if (inheritor.Needed!.MoveNext())
 				{
 					ISymbol source = inheritor.Needed.Current;
-					if (!this.TryGetSource(inheritor, source, out InheritableComment? found)
-						&& this.ReadSource(source, inheritor.Compilation, out found) is Inheritor next)
+					if (this.TryGetSource(inheritor, source, out InheritableComment? found))
+					{
+						if (found is null && !_isOrdered)
+						{
+							this.StartAgain(requested, unfinished);
+
+							continue;
+						}
+					}
+					else if (this.ReadSource(source, inheritor.Compilation, out found) is Inheritor next)
 					{
 						this.Start(next, unfinished);
 					}
@@ -710,21 +816,8 @@ public static partial class SolutionQueries
 					continue;
 				}
 
-				bool isCycle = inheritor.Lowest == inheritor.Number && _cutOff.Count > inheritor.FirstCutOff;
-				if (isCycle && !inheritor.IsOrdered)
-				{
-					// In a cycle, it matters which interface comes first, and Roslyn doesn't always have them in the same order. Ordering
-					// them takes much longer than everything else, so that only happens if there is a cycle.
-					_isOrdered = true;
-					inheritor.IsOrdered = true;
-					_ = this.RemoveCutOff(inheritor.FirstCutOff);
-					inheritor.LookFor(this.FindSources(inheritor));
-
-					continue;
-				}
-
 				this.ReplaceInheritdocs(inheritor);
-				this.Finish(inheritor, isCycle);
+				this.Finish(inheritor);
 				_ = unfinished.Pop();
 				if (unfinished.TryPeek(out Inheritor? waiting))
 				{
@@ -773,7 +866,7 @@ public static partial class SolutionQueries
 				{
 					bool isDocumented = false;
 					List<(ISymbol Symbol, InheritableComment? Comment)>? sources = null;
-					foreach (ISymbol symbol in inheritor.IsOrdered ? this.Order(rank) : rank)
+					foreach (ISymbol symbol in _isOrdered ? this.Order(rank) : rank)
 					{
 						yield return symbol;
 						if (inheritor.Found is null or { IsDocumented: true } or { HasProblems: true })
@@ -801,10 +894,7 @@ public static partial class SolutionQueries
 		/// Ends the expansion of a comment that has everything that it inherits.
 		/// </summary>
 		/// <param name="inheritor">The comment.</param>
-		/// <param name="isCycle">
-		/// Whether a cycle was cut off at this comment, so that every comment since then is only right for this one.
-		/// </param>
-		private void Finish(Inheritor inheritor, bool isCycle)
+		private void Finish(Inheritor inheritor)
 		{
 			InheritableComment comment = inheritor.Comment;
 			if (!inheritor.IsRequested)
@@ -820,15 +910,16 @@ public static partial class SolutionQueries
 
 			if (inheritor.Lowest < inheritor.Number)
 			{
-				_provisional ??= new Dictionary<ISymbol, (InheritableComment Comment, int Lowest)>(SymbolEqualityComparer.Default);
+				_provisional ??= new Dictionary<ISymbol, (InheritableComment Comment, int Lowest)>(SymbolEqualityComparer.IncludeNullability);
 				_provisional.Add(inheritor.Symbol, (comment, inheritor.Lowest));
 				_cutOff.Add(inheritor.Symbol);
 
 				return;
 			}
 
-			if (isCycle)
+			if (_cutOff.Count > inheritor.FirstCutOff)
 			{
+				// A cycle was cut off at this comment, so every comment since then is only right for this one.
 				comment.Cycle = inheritor.Cycle ?? new Cycle();
 				_cycles ??= [];
 				_cycles[inheritor.Key] = comment.Cycle;
@@ -845,6 +936,62 @@ public static partial class SolutionQueries
 		}
 
 		/// <summary>
+		/// Gets the result for a comment whose budget is exhausted.
+		/// </summary>
+		/// <remarks>
+		/// What is finished by then depends on the order, so none of it can be used, for this comment or for another one of the answer.
+		/// </remarks>
+		/// <param name="requested">The comment that the question is about, which can already have a part of what it inherits.</param>
+		/// <returns>
+		/// The comment as its author wrote it, without anything that it inherits. What is wrong with its own elements is still a problem.
+		/// </returns>
+		private InheritableComment GiveUp(Inheritor requested)
+		{
+			_finished.Clear();
+			_path.Clear();
+			_cutOff.Clear();
+			_provisional = null;
+			_cycles = null;
+			_read = null;
+			_concernedPaths = null;
+			XElement content = new(requested.Content.Name);
+			if (!requested.IsImplicit)
+			{
+				DocumentationComment documentation = GetDocumentationComment(requested.Symbol, _cancellationToken);
+				content = documentation.Content!;
+				_ = _includes.Locate(requested.Compilation, documentation);
+				_crefs.Resolve(requested.Compilation, requested.Symbol, content);
+			}
+
+			InheritableComment comment = new() { Content = content, IsImplicit = requested.IsImplicit };
+			Inheritor inheritor = new()
+			{
+				Comment = comment,
+				Compilation = requested.Compilation,
+				Content = content,
+				Inheritdocs = DocumentationInheritance.FindInheritdocs(content) ?? [],
+				Key = requested.Key,
+				Symbol = requested.Symbol,
+			};
+			foreach (XElement inheritdoc in inheritor.Inheritdocs)
+			{
+				if (inheritdoc.Attribute("cref") is XAttribute cref)
+				{
+					_ = this.CheckCref(inheritor, cref);
+				}
+
+				DocumentationInheritance.MoveNodes(from: inheritdoc, before: inheritdoc);
+				inheritdoc.Remove();
+			}
+
+			comment.AddProblem(
+				$"The comment of {_crefs.DescribeOwner(requested.Symbol)} inherits nothing, because putting together everything that it "
+					+ "would inherit exceeds the expansion budget. What it inherits from can still be asked about.");
+
+			return comment;
+		}
+
+		/// <summary>
 		/// Gets what a comment inherits from a type or a member that it names.
 		/// </summary>
 		/// <param name="inheritor">The comment that inherits, which problems, conflicts, and what it leaves out are added to.</param>
@@ -858,17 +1005,8 @@ public static partial class SolutionQueries
 			XAttribute cref,
 			DocumentationInheritance.NameChanges names)
 		{
-			if (cref.Annotation<CrefTarget>() is not CrefTarget target)
+			if (this.CheckCref(inheritor, cref) is not CrefTarget target)
 			{
-				this.AddProblem(inheritor, $"its cref '{CrefResolver.GetWrittenText(cref)}' doesn't refer to a type or a member.");
-
-				return null;
-			}
-
-			if (target.IsAmbiguous)
-			{
-				this.AddProblem(inheritor, $"its cref is ambiguous. It can mean {DescribeCandidates(target.Candidates)}.");
-
 				return null;
 			}
 
@@ -892,20 +1030,24 @@ public static partial class SolutionQueries
 				return null;
 			}
 
-			XElement? inherited = DocumentationInheritance.Inherit(
+			DocumentationInheritance.Replacement replacement = new(
 				inheritdoc,
+				inheritor.Comment.Omitted ??= new DocumentationInheritance.OmittedParts(),
+				inheritor.Size,
+				_budget);
+			XElement? inherited = replacement.Inherit(
 				source.Content ?? new XElement(inheritor.Content.Name),
 				target,
 				names,
-				inheritor.Comment.Omitted ??= new DocumentationInheritance.OmittedParts(),
 				source.Omitted?.Parts);
 			if (inherited is null)
 			{
-				this.AddInvalidPath(inheritor, inheritdoc);
+				this.AddFailure(inheritor, inheritdoc, replacement);
 
 				return null;
 			}
 
+			inheritor.Size += replacement.Size;
 			if (GetMissing(inheritor, inheritdoc, inherited, isExplained) is string missing)
 			{
 				this.AddProblem(inheritor, $"the documentation of {target.FullName} {missing}.");
@@ -956,6 +1098,8 @@ public static partial class SolutionQueries
 			List<XElement>? same = null;
 			DocumentationInheritance.NameChanges? typeNames = null;
 			DocumentationInheritance.OmittedParts omitted = new();
+			DocumentationInheritance.Replacement replacement = new(inheritdoc, omitted, inheritor.Size, _budget);
+			long size = 0;
 			bool areEqual = true;
 			bool isExplained = false;
 			foreach ((ISymbol symbol, InheritableComment comment) in sources)
@@ -963,19 +1107,22 @@ public static partial class SolutionQueries
 				DocumentationInheritance.NameChanges names = GetNames(symbol);
 				isExplained |= comment.HasProblems;
 				isExplained |= this.AddConflicts(inheritor.Comment, inheritdoc, comment, names);
+				if (!areEqual)
+				{
+					// Nothing is inherited anymore, so a copy of what the other sources say would be for nothing.
+					continue;
+				}
 
 				// What the comment has itself is never inherited, so it makes no difference whether the sources agree about that. The
 				// same goes for everything that a path doesn't select.
-				XElement? parts = DocumentationInheritance.Inherit(
-					inheritdoc,
+				XElement? parts = replacement.Inherit(
 					comment.Content ?? new XElement(inheritor.Content.Name),
 					_crefs.GetTarget(symbol),
 					names,
-					omitted,
 					comment.Omitted?.Parts);
 				if (parts is null)
 				{
-					this.AddInvalidPath(inheritor, inheritdoc);
+					this.AddFailure(inheritor, inheritdoc, replacement);
 
 					return null;
 				}
@@ -983,8 +1130,9 @@ public static partial class SolutionQueries
 				if (inherited is null)
 				{
 					inherited = parts;
+					size = replacement.Size;
 				}
-				else if (areEqual && DocumentationInheritance.AreEqual(inherited, parts))
+				else if (DocumentationInheritance.AreEqual(inherited, parts, _budget))
 				{
 					same ??= [];
 					same.Add(parts);
@@ -999,9 +1147,10 @@ public static partial class SolutionQueries
 			{
 				if (same is not null)
 				{
-					DocumentationInheritance.AddSources(inherited!, same);
+					DocumentationInheritance.AddSources(inherited!, same, _budget);
 				}
 
+				inheritor.Size += size;
 				inheritor.Comment.AddOmitted(omitted);
 				if (GetMissing(inheritor, inheritdoc, inherited!, isExplained) is string missing)
 				{
@@ -1017,11 +1166,10 @@ public static partial class SolutionQueries
 			// The conflicts have everything that the sources say, so nothing of it is left out.
 			foreach ((ISymbol symbol, InheritableComment comment) in sources)
 			{
-				if (comment.GetStatement() is XElement statement)
+				if (comment.GetStatement(_budget) is XElement statement
+					&& DocumentationInheritance.Rename(statement, GetNames(symbol), _budget) is XElement renamed)
 				{
-					inheritor.Comment.AddConflict(
-						_crefs.GetTarget(symbol),
-						DocumentationInheritance.Rename(statement, GetNames(symbol)));
+					inheritor.Comment.AddConflict(_crefs.GetTarget(symbol), renamed, _budget);
 				}
 			}
 
@@ -1047,14 +1195,14 @@ public static partial class SolutionQueries
 		{
 			if (DocumentationInheritance.GetPath(inheritdoc) is not string path)
 			{
-				return DocumentationInheritance.IsConcerned(inheritdoc, content, names);
+				return DocumentationInheritance.IsConcerned(inheritdoc, content, names, _budget);
 			}
 
 			// What a path selects doesn't depend on the names, and evaluating it takes much longer than looking it up.
 			_concernedPaths ??= [];
 			if (!_concernedPaths.TryGetValue((path, content), out bool isConcerned))
 			{
-				isConcerned = DocumentationInheritance.IsConcerned(inheritdoc, content, names);
+				isConcerned = DocumentationInheritance.IsConcerned(inheritdoc, content, names, _budget);
 				_concernedPaths.Add((path, content), isConcerned);
 			}
 
@@ -1096,10 +1244,19 @@ public static partial class SolutionQueries
 		/// <param name="compilation">The compilation of the comment that inherits.</param>
 		/// <param name="comment">Gets the comment, which doesn't have anything yet if it still has to be expanded.</param>
 		/// <returns>
-		/// What to expand, or <see langword="null"/> if the comment inherits nothing and is therefore finished.
+		/// What to expand, or <see langword="null"/> if the comment inherits nothing and is therefore finished, or if the budget is
+		/// exhausted.
 		/// </returns>
 		private Inheritor? ReadSource(ISymbol symbol, CSharpCompilation compilation, out InheritableComment comment)
 		{
+			comment = new InheritableComment();
+			if (_isOrdered
+				&& !(_read ??= new HashSet<ISymbol>(SymbolEqualityComparer.IncludeNullability)).Add(symbol)
+				&& !_budget.TrySpend(DocumentationLimits.REPEATED_READ_COST))
+			{
+				return null;
+			}
+
 			// What a package or .NET declares isn't in any compilation of the solution, so its crefs are looked up in this one.
 			if (_solution.GetProject(symbol.ContainingAssembly, _cancellationToken) is Project project
 				&& _compilations.TryGetValue(project.Id, out CSharpCompilation? declaring))
@@ -1107,7 +1264,6 @@ public static partial class SolutionQueries
 				compilation = declaring;
 			}
 
-			comment = new InheritableComment();
 			ISymbol definition = symbol.OriginalDefinition;
 			DocumentationComment documentation = GetDocumentationComment(definition, _cancellationToken);
 			if (documentation is { Xml: not null, Content: null })
@@ -1124,6 +1280,7 @@ public static partial class SolutionQueries
 			List<string>? missingIncludes = _includes.Locate(compilation, documentation);
 			Dictionary<string, DocumentationInheritance.TypeArgument>? typeArguments = null;
 			XElement? content = documentation.Content;
+			long budget = _budget.Remaining;
 			bool isImplicit = InheritsImplicitly(definition, documentation);
 			if (isImplicit)
 			{
@@ -1138,7 +1295,12 @@ public static partial class SolutionQueries
 				{
 					content = DocumentationInheritance.Copy(
 						content,
-						new DocumentationInheritance.NameChanges { TypeArguments = typeArguments });
+						new DocumentationInheritance.NameChanges { TypeArguments = typeArguments },
+						_budget);
+					if (content is null)
+					{
+						return null;
+					}
 				}
 			}
 
@@ -1159,6 +1321,7 @@ public static partial class SolutionQueries
 				IsImplicit = isImplicit,
 				Key = key,
 				MissingIncludes = missingIncludes,
+				ReadingCost = budget - _budget.Remaining,
 				Symbol = symbol,
 				TypeArguments = typeArguments,
 			};
@@ -1217,6 +1380,10 @@ public static partial class SolutionQueries
 			// The comment can have a part itself, ask for it with a path, or get it because it stands for everything. This order makes the
 			// first of these win, wherever the elements are. After that, what was inherited first wins over what comes later.
 			DocumentationInheritance.NameChanges? crefNames = null;
+			inheritor.Size = DocumentationInheritance.Measure(
+				inheritor.Content,
+				DocumentationInheritance.NameChanges.None,
+				DocumentationLimits.MAX_COMMENT_SIZE);
 			foreach (XElement inheritdoc in inheritor.Inheritdocs)
 			{
 				DocumentationInheritance.MoveNodes(from: inheritdoc, before: inheritdoc);
@@ -1240,11 +1407,11 @@ public static partial class SolutionQueries
 				{
 					this.AddProblem(
 						inheritor,
-						$"more than {DocumentationInheritance.MAX_NESTING} elements would be inside each other.");
+						$"more than {DocumentationLimits.MAX_NESTING} elements would be inside each other.");
 					inherited = null;
 				}
 
-				DocumentationInheritance.Replace(inheritdoc, inherited);
+				DocumentationInheritance.Replace(inheritdoc, inherited, _budget);
 			}
 		}
 
@@ -1258,7 +1425,6 @@ public static partial class SolutionQueries
 			_cancellationToken.ThrowIfCancellationRequested();
 			inheritor.Number = ++_started;
 			inheritor.FirstCutOff = _cutOff.Count;
-			inheritor.IsOrdered = _isOrdered;
 			inheritor.LookFor(this.FindSources(inheritor));
 			_path.Add(inheritor.Key, inheritor.Number);
 			if (_cycles?.GetValueOrDefault(inheritor.Key) is Cycle cycle)
@@ -1268,6 +1434,29 @@ public static partial class SolutionQueries
 			}
 
 			unfinished.Push(inheritor);
+		}
+
+		/// <summary>
+		/// Starts again with the comment that the question is about, because the first cycle was found.
+		/// </summary>
+		/// <remarks>
+		/// In a cycle, it matters which interface comes first, and Roslyn doesn't always have them in the same order. Ordering them takes
+		/// much longer than everything else, so that only happens if there is a cycle. What is finished before the first one doesn't
+		/// depend on any order, and is needed in every other one too, so it stays.
+		/// </remarks>
+		/// <param name="requested">The comment.</param>
+		/// <param name="unfinished">The comments that were started, which are only the requested one afterwards.</param>
+		private void StartAgain(Inheritor requested, Stack<Inheritor> unfinished)
+		{
+			foreach (Inheritor inheritor in unfinished)
+			{
+				_budget.Return(inheritor.ReadingCost);
+			}
+
+			_isOrdered = true;
+			_path.Clear();
+			unfinished.Clear();
+			this.Start(requested, unfinished);
 		}
 
 		/// <summary>
@@ -1325,7 +1514,7 @@ public static partial class SolutionQueries
 	private sealed class InheritableComment
 	{
 		private Dictionary<CrefTarget, OneOrListOf<XElement>>? _conflictsBySource;
-		private List<(string? Problem, InheritableComment? Source)>? _problems;
+		private List<Problem>? _problems;
 		private XElement? _statement;
 
 		/// <summary>
@@ -1333,7 +1522,7 @@ public static partial class SolutionQueries
 		/// </summary>
 		/// <value>
 		/// Each interface or member of one with its whole comment, or <see langword="null"/> if there is no disagreement. Other
-		/// comments can have the same elements, so they never change.
+		/// comments can have the same elements, so they never change. They can also have the same list, so only this comment adds to it.
 		/// </value>
 		public List<(CrefTarget Source, XElement Content)>? Conflicts { get; private set; }
 
@@ -1387,21 +1576,60 @@ public static partial class SolutionQueries
 		/// </summary>
 		/// <param name="source">The interface or the member of one.</param>
 		/// <param name="content">Its comment.</param>
-		public void AddConflict(CrefTarget source, XElement content)
+		/// <param name="budget">What pays for comparing it with others. If it is exhausted, the side can be there twice.</param>
+		public void AddConflict(CrefTarget source, XElement content, ExpansionBudget budget)
 		{
-			_conflictsBySource ??= [];
+			this.KeepConflicts(additional: 1);
 			ref OneOrListOf<XElement> sides = ref CollectionsMarshal.GetValueRefOrAddDefault(_conflictsBySource, source, out _);
 			foreach (XElement known in sides)
 			{
-				if (known == content || DocumentationInheritance.AreEqual(known, content))
+				if (known == content || DocumentationInheritance.AreEqual(known, content, budget))
 				{
 					return;
 				}
 			}
 
 			sides = sides.Add(content);
-			this.Conflicts ??= [];
-			this.Conflicts.Add((source, content));
+			this.Conflicts!.Add((source, content));
+		}
+
+		/// <summary>
+		/// Adds all sides of the disagreement that another comment has, unless they are already there.
+		/// </summary>
+		/// <param name="sides">The list of the other comment, which this one uses too if it has none yet.</param>
+		/// <param name="budget">What pays for comparing them with others.</param>
+		public void AddConflicts(List<(CrefTarget Source, XElement Content)> sides, ExpansionBudget budget)
+		{
+			if (this.Conflicts is null)
+			{
+				this.Conflicts = sides;
+
+				return;
+			}
+
+			// Comments that inherit from the same ones often have the same sides in the same order, and comparing the lists is much
+			// cheaper than looking for each side.
+			if (CollectionsMarshal.AsSpan(sides).SequenceEqual(CollectionsMarshal.AsSpan(this.Conflicts)))
+			{
+				return;
+			}
+
+			this.KeepConflicts(sides.Count);
+			foreach ((CrefTarget source, XElement content) in sides)
+			{
+				this.AddConflict(source, content, budget);
+			}
+		}
+
+		/// <summary>
+		/// Adds the problem that the comment would be too large with what an element of it stands for.
+		/// </summary>
+		/// <param name="problem">The problem.</param>
+		/// <param name="element">The identity of the type or the member with the number of the element in its comment.</param>
+		public void AddExcess(string problem, (SymbolKey Key, int Index) element)
+		{
+			_problems ??= [];
+			_problems.Add(new Problem(problem, Source: null, element));
 		}
 
 		/// <summary>
@@ -1430,7 +1658,7 @@ public static partial class SolutionQueries
 		public void AddProblem(string problem)
 		{
 			_problems ??= [];
-			_problems.Add((problem, null));
+			_problems.Add(new Problem(problem, Source: null, Excess: null));
 		}
 
 		/// <summary>
@@ -1446,7 +1674,7 @@ public static partial class SolutionQueries
 			if (source.HasProblems)
 			{
 				_problems ??= [];
-				_problems.Add((null, source));
+				_problems.Add(new Problem(Text: null, source, Excess: null));
 			}
 		}
 
@@ -1457,6 +1685,7 @@ public static partial class SolutionQueries
 		/// <param name="missingIncludes">The problems for includes that aren't in the comment anymore, if any.</param>
 		public void Complete(XElement? content, List<string>? missingIncludes)
 		{
+			_conflictsBySource = null;
 			this.Content = content is not null && DocumentationInheritance.HasDocumentation(content) ? content : null;
 			foreach (string problem in missingIncludes ?? [])
 			{
@@ -1468,7 +1697,8 @@ public static partial class SolutionQueries
 		/// Gets the reasons that the comment doesn't have everything that it should inherit.
 		/// </summary>
 		/// <remarks>
-		/// Each comment is only looked at once, however many others inherit from it.
+		/// Each comment is only looked at once, however many others inherit from it. If comments would be too large, the first one of
+		/// them has the number of the others, because every comment that inherits from it can be too large for the same reason.
 		/// </remarks>
 		/// <returns>
 		/// The problems in the order that they came up in, without repetitions, or <see langword="null"/> if there are none.
@@ -1482,6 +1712,8 @@ public static partial class SolutionQueries
 
 			List<string> problems = [];
 			HashSet<string> known = new(StringComparer.Ordinal);
+			HashSet<(SymbolKey Key, int Index)>? excesses = null;
+			int firstExcess = 0;
 			HashSet<InheritableComment> visited = [];
 			Stack<(InheritableComment Comment, int Next)> path = [];
 			path.Push((this, 0));
@@ -1493,18 +1725,39 @@ public static partial class SolutionQueries
 				}
 
 				path.Push((current.Comment, current.Next + 1));
-				(string? problem, InheritableComment? source) = current.Comment._problems[current.Next];
-				if (problem is null)
+				(string? text, InheritableComment? source, (SymbolKey Key, int Index)? excess) = current.Comment._problems[current.Next];
+				if (source is not null)
 				{
-					if (visited.Add(source!))
+					if (visited.Add(source))
 					{
-						path.Push((source!, 0));
+						path.Push((source, 0));
 					}
 				}
-				else if (known.Add(problem))
+				else if (excess is null)
 				{
-					problems.Add(problem);
+					if (known.Add(text!))
+					{
+						problems.Add(text!);
+					}
 				}
+				else
+				{
+					if (excesses is null)
+					{
+						firstExcess = problems.Count;
+						problems.Add(text!);
+					}
+
+					excesses ??= [];
+					_ = excesses.Add(excess.Value);
+				}
+			}
+
+			if (excesses?.Count > 1)
+			{
+				problems[firstExcess] += excesses.Count == 2
+					? " The same is true for one other inheritdoc that this documentation depends on."
+					: $" The same is true for {excesses.Count - 1} other inheritdocs that this documentation depends on.";
 			}
 
 			return problems;
@@ -1516,12 +1769,56 @@ public static partial class SolutionQueries
 		/// <remarks>
 		/// All lists get the same element, because every comment below a disagreement has such a list.
 		/// </remarks>
-		/// <returns>A copy of <see cref="Content"/> that never changes, or <see langword="null"/> if the comment says nothing.</returns>
-		public XElement? GetStatement()
+		/// <param name="budget">What pays for the copy when it is needed for the first time.</param>
+		/// <returns>
+		/// A copy of <see cref="Content"/> that never changes, or <see langword="null"/> if the comment says nothing or the budget is
+		/// exhausted.
+		/// </returns>
+		public XElement? GetStatement(ExpansionBudget budget)
 		{
 			return this.Content is null ? null
-				: _statement ??= DocumentationInheritance.Copy(this.Content, DocumentationInheritance.NameChanges.None);
+				: _statement ??= DocumentationInheritance.Copy(this.Content, DocumentationInheritance.NameChanges.None, budget);
 		}
+
+		/// <summary>
+		/// Gives this comment a list of conflicts of its own, if it doesn't have one yet.
+		/// </summary>
+		/// <param name="additional">The number of sides that can be added at once.</param>
+		[MemberNotNull(nameof(_conflictsBySource))]
+		private void KeepConflicts(int additional)
+		{
+			if (_conflictsBySource is not null)
+			{
+				if (additional > 1)
+				{
+					_ = _conflictsBySource.EnsureCapacity(_conflictsBySource.Count + additional);
+					_ = this.Conflicts!.EnsureCapacity(this.Conflicts.Count + additional);
+				}
+
+				return;
+			}
+
+			List<(CrefTarget Source, XElement Content)> shared = this.Conflicts ?? [];
+			_conflictsBySource = new Dictionary<CrefTarget, OneOrListOf<XElement>>(shared.Count + additional);
+			this.Conflicts = new List<(CrefTarget Source, XElement Content)>(shared.Count + additional);
+			this.Conflicts.AddRange(shared);
+			foreach ((CrefTarget source, XElement content) in shared)
+			{
+				ref OneOrListOf<XElement> sides = ref CollectionsMarshal.GetValueRefOrAddDefault(_conflictsBySource, source, out _);
+				sides = sides.Add(content);
+			}
+		}
+
+		/// <summary>
+		/// Represents a reason that a comment doesn't have everything that it should inherit, or another comment with such reasons.
+		/// </summary>
+		/// <param name="Text">The problem, or <see langword="null"/> if it is that of another comment.</param>
+		/// <param name="Source">The other comment, or <see langword="null"/> if the problem is that of this one.</param>
+		/// <param name="Excess">
+		/// The element that would make a comment too large, as the identity of the type or the member with the number of the element in
+		/// its comment, or <see langword="null"/> if the problem is another one.
+		/// </param>
+		private readonly record struct Problem(string? Text, InheritableComment? Source, (SymbolKey Key, int Index)? Excess);
 	}
 
 	/// <summary>
@@ -1587,12 +1884,6 @@ public static partial class SolutionQueries
 		public bool IsImplicit { get; init; }
 
 		/// <summary>
-		/// Gets or sets a value that indicates whether the sources of each rank are expanded in an order that is always the same.
-		/// </summary>
-		/// <value><see langword="true"/> if they are; otherwise, <see langword="false"/>.</value>
-		public bool IsOrdered { get; set; }
-
-		/// <summary>
 		/// Gets a value that indicates whether the query is about this comment, and not only about one that inherits from it.
 		/// </summary>
 		/// <value><see langword="true"/> if it is; otherwise, <see langword="false"/>.</value>
@@ -1636,6 +1927,21 @@ public static partial class SolutionQueries
 		/// depends on this one in turn. Those without documentation or a problem aren't included, because they add nothing.
 		/// </value>
 		public OneOrListOf<List<(ISymbol Symbol, InheritableComment? Comment)>> Ranks { get; set; }
+
+		/// <summary>
+		/// Gets what was spent to read the comment.
+		/// </summary>
+		/// <value>The cost, which is zero unless the type or the one around the member has type arguments.</value>
+		public long ReadingCost { get; init; }
+
+		/// <summary>
+		/// Gets or sets the size of the comment so far, with what it inherits.
+		/// </summary>
+		/// <value>
+		/// The size in the way that <see cref="DocumentationInheritance.Measure"/> counts it. It includes elements that were removed
+		/// because the comment would have them twice.
+		/// </value>
+		public long Size { get; set; }
 
 		/// <summary>
 		/// Gets or sets the sources among <see cref="Ranks"/> that the comment inherits from.

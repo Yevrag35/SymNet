@@ -57,8 +57,9 @@ internal sealed class IncludedFiles
 	/// </summary>
 	/// <param name="path">The full path of the file.</param>
 	/// <returns>
-	/// The XML, which is empty if the file exists but can't be read or isn't well-formed, or <see langword="null"/> if the file
-	/// doesn't exist. Every call returns the same array, which nobody may change.
+	/// The XML, which is empty if the file exists but can't be read, isn't well-formed, or has more elements inside each other than
+	/// <see cref="DocumentationLimits.MAX_INCLUDED_NESTING"/>, or <see langword="null"/> if the file doesn't exist. Every call returns
+	/// the same array, which nobody may change.
 	/// </returns>
 	public byte[]? GetContent(string path)
 	{
@@ -82,14 +83,20 @@ internal sealed class IncludedFiles
 	/// Removes the comments from XML.
 	/// </summary>
 	/// <param name="content">The content of a file.</param>
-	/// <returns>The XML without comments, or an empty array if the compiler wouldn't accept it.</returns>
+	/// <returns>The XML without comments, or an empty array if the compiler wouldn't accept it or overflow the stack.</returns>
 	private static byte[] Normalize(byte[] content)
 	{
 		try
 		{
 			using XmlReader reader = XmlReader.Create(new MemoryStream(content, writable: false), s_settings);
+			XDocument document = XDocument.Load(reader, LoadOptions.PreserveWhitespace);
+			if (DocumentationLimits.IsNestedDeeper(document.Root!, outer: 1, DocumentationLimits.MAX_INCLUDED_NESTING))
+			{
+				return [];
+			}
+
 			using MemoryStream result = new(content.Length);
-			XDocument.Load(reader, LoadOptions.PreserveWhitespace).Save(result, SaveOptions.DisableFormatting);
+			document.Save(result, SaveOptions.DisableFormatting);
 
 			return result.ToArray();
 		}
