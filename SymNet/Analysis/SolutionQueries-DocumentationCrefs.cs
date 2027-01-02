@@ -700,7 +700,7 @@ public static partial class SolutionQueries
 			string? xml = null;
 			foreach (ISymbol same in SymbolFinder.FindSimilarSymbols(documented, changed, _cancellationToken))
 			{
-				xml ??= same.GetDocumentationCommentXml(expandIncludes: true, cancellationToken: _cancellationToken);
+				xml ??= SnapshotXmlResolver.GetDocumentationXml(same, _cancellationToken);
 			}
 
 			if (string.IsNullOrEmpty(xml) || DocumentationReader.Parse(xml) is not XElement comment)

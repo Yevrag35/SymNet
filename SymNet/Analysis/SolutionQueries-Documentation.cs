@@ -296,11 +296,9 @@ public static partial class SolutionQueries
 	/// <returns>The comment, or the <see langword="default"/> value if there is none.</returns>
 	private static DocumentationComment GetDocumentationComment(ISymbol symbol, CancellationToken cancellationToken)
 	{
-		string? xml = symbol.GetDocumentationCommentXml(expandIncludes: true, cancellationToken: cancellationToken);
+		string? xml = SnapshotXmlResolver.GetDocumentationXml(symbol, cancellationToken);
 		if (!string.IsNullOrEmpty(xml))
 		{
-			xml = SnapshotXmlResolver.RestoreIncludes(xml);
-
 			return new DocumentationComment(symbol, xml, DocumentationReader.Parse(xml));
 		}
 
@@ -308,7 +306,7 @@ public static partial class SolutionQueries
 		// it says so for the constructor, but returns nothing for the properties.
 		if (GetPositionalConstructor(symbol, cancellationToken) is IMethodSymbol constructor)
 		{
-			xml = constructor.GetDocumentationCommentXml(expandIncludes: true, cancellationToken: cancellationToken);
+			xml = SnapshotXmlResolver.GetDocumentationXml(constructor, cancellationToken);
 			if (!string.IsNullOrEmpty(xml) && DocumentationReader.IsIgnored(xml))
 			{
 				return new DocumentationComment(constructor, xml, Content: null);

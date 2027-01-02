@@ -5,7 +5,7 @@ using System.Xml.XPath;
 namespace SymNet.Analysis;
 
 /// <summary>
-/// Finds out which includes in included files stand for more than the compiler can put in their place.
+/// Finds out which includes in included files the compiler can't replace without ending the process or losing the comment.
 /// </summary>
 /// <remarks>
 /// <para>
@@ -16,6 +16,10 @@ namespace SymNet.Analysis;
 /// <para>
 /// So this follows an include before the compiler does, in the same way, but without copying anything. Whether an include is
 /// replaced only depends on the files, and not on the comment that leads to it or on what was asked before.
+/// </para>
+/// <para>
+/// It also finds a path that .NET can't evaluate because it calls <c>id()</c>. The compiler doesn't catch the exception for that, so
+/// it would return nothing for a comment that leads to such an include.
 /// </para>
 /// </remarks>
 internal sealed class NestedIncludes
@@ -45,8 +49,8 @@ internal sealed class NestedIncludes
 	/// <param name="resolver">The resolver of the project that needs it.</param>
 	/// <param name="files">The included files of the solution.</param>
 	/// <param name="results">
-	/// Gets <see langword="true"/> for each include that stands for too much, and <see langword="false"/> for each other one. It has a
-	/// result for <paramref name="key"/> afterwards.
+	/// Gets <see langword="true"/> for each include that the compiler has to leave as it is, and <see langword="false"/> for each other
+	/// one. It has a result for <paramref name="key"/> afterwards.
 	/// </param>
 	public static void Follow(
 		Key key,
@@ -78,11 +82,13 @@ internal sealed class NestedIncludes
 
 			// The place in its own file counts, because a comment can include all of that file.
 			long size = 0;
-			bool isExcessive = includes.IsExcessive(include with { Depth = GetDepth(include.Element) }, outer: 0, ref size);
-			results[current] = isExcessive;
-			if (!isExcessive)
+			IncludedContent content = includes.GetContent(include);
+			bool mustLeave = content.IsUnsupported
+				|| includes.IsExcessive(include with { Depth = GetDepth(include.Element) }, outer: 0, ref size);
+			results[current] = mustLeave;
+			if (!mustLeave)
 			{
-				foreach (NestedInclude inner in includes.GetContent(include).Includes)
+				foreach (NestedInclude inner in content.Includes)
 				{
 					remaining.Push(inner);
 				}
@@ -262,7 +268,7 @@ internal sealed class NestedIncludes
 		catch (Exception exception) when (exception is InvalidOperationException or NotSupportedException or XPathException)
 		{
 			// The path is wrong or selects something other than elements, and then the compiler doesn't use any of it.
-			return new IncludedContent();
+			return new IncludedContent() { IsUnsupported = exception is NotSupportedException };
 		}
 
 		return content;
@@ -302,6 +308,12 @@ internal sealed class NestedIncludes
 		/// </summary>
 		/// <value><see langword="true"/> if it is; otherwise, <see langword="false"/>.</value>
 		public bool IsInProgress { get; set; }
+
+		/// <summary>
+		/// Gets a value that indicates whether evaluating the path throws an exception that the compiler doesn't catch.
+		/// </summary>
+		/// <value><see langword="true"/> if it does; otherwise, <see langword="false"/>.</value>
+		public bool IsUnsupported { get; init; }
 
 		/// <summary>
 		/// Gets or sets the largest number of elements that are inside each other.

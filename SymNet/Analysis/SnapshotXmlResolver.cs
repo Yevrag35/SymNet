@@ -16,7 +16,8 @@ namespace SymNet.Analysis;
 /// <para>
 /// It also keeps the compiler from replacing more includes inside of others than it can handle. The compiler asks it about each
 /// include, but only says which file the include names and which one it is in. So each include in a file has a number in front of
-/// the name, which <see cref="RestoreIncludes"/> has to remove from those that are still in a comment afterwards.
+/// the name. <see cref="GetDocumentationXml"/> removes it from those that are still in a comment afterwards, and handles a path
+/// that the compiler doesn't expect, so use it for every comment.
 /// </para>
 /// </remarks>
 internal sealed class SnapshotXmlResolver : XmlFileResolver
@@ -30,6 +31,10 @@ internal sealed class SnapshotXmlResolver : XmlFileResolver
 	/// What is in front of the number of an include.
 	/// </summary>
 	private const string NUMBER_PREFIX = NAMESPACE + ":";
+
+	// The compiler calls the resolver on the thread that asks for a comment, and nothing else says which comment a call is for.
+	[ThreadStatic]
+	private static SourceIncludes? s_sourceIncludes;
 
 	private readonly IncludedFiles _files;
 	private readonly bool _keepsCrefs;
@@ -54,6 +59,60 @@ internal sealed class SnapshotXmlResolver : XmlFileResolver
 	{
 		_files = files;
 		_keepsCrefs = keepsCrefs;
+	}
+
+	/// <summary>
+	/// Gets the documentation comment of a symbol from the compiler, with what it includes.
+	/// </summary>
+	/// <remarks>
+	/// .NET throws a <see cref="NotSupportedException"/> for a path that calls <c>id()</c>, and the compiler doesn't catch it, so there
+	/// would be no comment at all. The compiler evaluates the path of an include right after it asked for the file. So the last
+	/// include that it asked about is the one with this path, and it can stay in the comment when the compiler tries again.
+	/// </remarks>
+	/// <param name="symbol">The symbol.</param>
+	/// <param name="cancellationToken">The token that cancels the query.</param>
+	/// <returns>
+	/// The XML, in which every include that the compiler couldn't replace is as it is written. It is <see langword="null"/> or empty if
+	/// there is no comment.
+	/// </returns>
+	public static string? GetDocumentationXml(ISymbol symbol, CancellationToken cancellationToken)
+	{
+		try
+		{
+			return GetXml();
+		}
+		catch (NotSupportedException)
+		{
+			// Almost no comment needs more than one attempt, so only the next ones count the includes.
+		}
+
+		SourceIncludes includes = new();
+		s_sourceIncludes = includes;
+		try
+		{
+			while (true)
+			{
+				try
+				{
+					return GetXml();
+				}
+				catch (NotSupportedException) when (includes.CanLeaveLast)
+				{
+					includes.LeaveLast();
+				}
+			}
+		}
+		finally
+		{
+			s_sourceIncludes = null;
+		}
+
+		string? GetXml()
+		{
+			return symbol.GetDocumentationCommentXml(expandIncludes: true, cancellationToken: cancellationToken) is string xml
+				? RestoreIncludes(xml)
+				: null;
+		}
 	}
 
 	/// <summary>
@@ -84,44 +143,6 @@ internal sealed class SnapshotXmlResolver : XmlFileResolver
 			}
 
 			index++;
-		}
-	}
-
-	/// <summary>
-	/// Removes the numbers from the includes that the compiler couldn't replace.
-	/// </summary>
-	/// <param name="xml">What the compiler created from a comment.</param>
-	/// <returns>The XML with every include as it is written.</returns>
-	public static string RestoreIncludes(string xml)
-	{
-		const string START = " file=\"" + NUMBER_PREFIX;
-		int start = xml.IndexOf(START, StringComparison.Ordinal);
-		if (start < 0)
-		{
-			return xml;
-		}
-
-		SpanStringBuilder result = new(xml.Length);
-		try
-		{
-			int written = 0;
-			while (start >= 0)
-			{
-				int file = start + START.Length - NUMBER_PREFIX.Length;
-				result.Append(xml.AsSpan(written..file));
-				written = file + GetNumberLength(xml.AsSpan(file), out _);
-
-				// An author can have written the same text without a number, which stays.
-				start = xml.IndexOf(START, file, StringComparison.Ordinal);
-			}
-
-			result.Append(xml.AsSpan(written));
-
-			return result.ToString();
-		}
-		finally
-		{
-			result.Dispose();
 		}
 	}
 
@@ -184,22 +205,21 @@ internal sealed class SnapshotXmlResolver : XmlFileResolver
 	}
 
 	/// <summary>
-	/// Finds the file that an include names, unless the include stands for more than the compiler can put in its place.
+	/// Finds the file that an include names, unless the compiler has to leave the include in the comment.
 	/// </summary>
 	/// <param name="path">The file as the include names it.</param>
 	/// <param name="baseFilePath">The full path of the file that the include is in, which can be a source file.</param>
 	/// <returns>
-	/// The full path of the file, or <see langword="null"/>, which makes the compiler leave the include in the comment.
+	/// The full path of the file, or <see langword="null"/>, which has the same effect as a file that doesn't exist.
 	/// </returns>
 	public override string? ResolveReference(string path, string? baseFilePath)
 	{
 		string file = GetWrittenFile(path, out int index);
+		bool isLeft = index < 0 || baseFilePath is null
+			? s_sourceIncludes?.IsNextLeft() == true
+			: _files.MustLeave(new NestedIncludes.Key(baseFilePath, index, this.BaseDirectory), this);
 
-		return index >= 0
-			&& baseFilePath is not null
-			&& _files.IsExcessive(new NestedIncludes.Key(baseFilePath, index, this.BaseDirectory), this)
-				? null
-				: this.FindFile(file, baseFilePath);
+		return isLeft ? null : this.FindFile(file, baseFilePath);
 	}
 
 	/// <inheritdoc/>
@@ -259,5 +279,79 @@ internal sealed class SnapshotXmlResolver : XmlFileResolver
 	private static string GetWrittenFile(string value, out int index)
 	{
 		return value[GetNumberLength(value, out index)..];
+	}
+
+	/// <summary>
+	/// Removes the numbers from the includes that the compiler couldn't replace.
+	/// </summary>
+	/// <param name="xml">What the compiler created from a comment.</param>
+	/// <returns>The XML with every include as it is written.</returns>
+	private static string RestoreIncludes(string xml)
+	{
+		const string START = " file=\"" + NUMBER_PREFIX;
+		int start = xml.IndexOf(START, StringComparison.Ordinal);
+		if (start < 0)
+		{
+			return xml;
+		}
+
+		SpanStringBuilder result = new(xml.Length);
+		try
+		{
+			int written = 0;
+			while (start >= 0)
+			{
+				int file = start + START.Length - NUMBER_PREFIX.Length;
+				result.Append(xml.AsSpan(written..file));
+				written = file + GetNumberLength(xml.AsSpan(file), out _);
+
+				// An author can have written the same text without a number, which stays.
+				start = xml.IndexOf(START, file, StringComparison.Ordinal);
+			}
+
+			result.Append(xml.AsSpan(written));
+
+			return result.ToString();
+		}
+		finally
+		{
+			result.Dispose();
+		}
+	}
+
+	/// <summary>
+	/// Represents the includes in the source of one comment, which the compiler asks about in the same order each time.
+	/// </summary>
+	private sealed class SourceIncludes
+	{
+		private readonly HashSet<int> _left = [];
+		private int _count;
+
+		/// <summary>
+		/// Gets a value that indicates whether the last include that the compiler asked about isn't left in the comment yet.
+		/// </summary>
+		/// <value>
+		/// <see langword="true"/> if that include can have caused an exception; otherwise, <see langword="false"/>, which is also the
+		/// case if the compiler didn't ask about any.
+		/// </value>
+		public bool CanLeaveLast => _count > 0 && !_left.Contains(_count);
+
+		/// <summary>
+		/// Determines whether the compiler has to leave the next include in the comment.
+		/// </summary>
+		/// <returns><see langword="true"/> if it does; otherwise, <see langword="false"/>.</returns>
+		public bool IsNextLeft()
+		{
+			return _left.Contains(++_count);
+		}
+
+		/// <summary>
+		/// Leaves the last include that the compiler asked about in the comment, and starts again with the first one.
+		/// </summary>
+		public void LeaveLast()
+		{
+			_ = _left.Add(_count);
+			_count = 0;
+		}
 	}
 }

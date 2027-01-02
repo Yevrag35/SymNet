@@ -29,7 +29,7 @@ internal sealed class IncludedFiles
 	// A file with many includes is needed again for each of them, but only until the compiler got to all of them. This is also
 	// the lock for following includes, because the same document can't be used by several threads.
 	private readonly Dictionary<string, WeakReference<XDocument>> _documents = [];
-	private readonly ConcurrentDictionary<NestedIncludes.Key, bool> _excessive = [];
+	private readonly ConcurrentDictionary<NestedIncludes.Key, bool> _mustLeave = [];
 	private SnapshotFiles? _snapshotFiles;
 
 	/// <summary>
@@ -100,27 +100,27 @@ internal sealed class IncludedFiles
 	}
 
 	/// <summary>
-	/// Determines whether an include in a file stands for more than the compiler can put in its place.
+	/// Determines whether the compiler has to leave an include in a file as it is, because it can't put anything in its place.
 	/// </summary>
 	/// <param name="include">The include.</param>
 	/// <param name="resolver">The resolver of the project that needs it.</param>
 	/// <returns><see langword="true"/> if it does; otherwise, <see langword="false"/>. It is always the same for an include.</returns>
-	public bool IsExcessive(NestedIncludes.Key include, SnapshotXmlResolver resolver)
+	public bool MustLeave(NestedIncludes.Key include, SnapshotXmlResolver resolver)
 	{
-		if (_excessive.TryGetValue(include, out bool isExcessive))
+		if (_mustLeave.TryGetValue(include, out bool mustLeave))
 		{
-			return isExcessive;
+			return mustLeave;
 		}
 
 		lock (_documents)
 		{
-			if (!_excessive.ContainsKey(include))
+			if (!_mustLeave.ContainsKey(include))
 			{
-				NestedIncludes.Follow(include, resolver, this, _excessive);
+				NestedIncludes.Follow(include, resolver, this, _mustLeave);
 			}
 		}
 
-		return _excessive[include];
+		return _mustLeave[include];
 	}
 
 	/// <summary>
