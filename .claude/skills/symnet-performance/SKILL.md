@@ -1,11 +1,42 @@
 ---
 name: symnet-performance
-description: Performance-first, allocation-aware engineering conventions for SymNet's C# code. Use when evaluating or measuring performance, choosing buffers, working with unchecked access or unsafe code, examining JIT codegen, designing threading or caching behavior, or modifying code that is already optimized.
+description: Performance-first, allocation-aware engineering for SymNet. Use when designing, implementing, reviewing, optimizing, or benchmarking C# code.
 ---
 
 # Performance-first design in SymNet
 
 SymNet is built **performance-first and allocation-aware**. Understand the purpose and performance characteristics of an implementation before replacing it with an allocating or higher-level equivalent.
+
+## Performance by Design
+
+Performance considerations are part of initial implementation design. Evaluate them before selecting data structures, algorithms, APIs, ownership models and intermediate representations.
+
+- Consider expected cardinality, access patterns, allocation behavior, data lifetime, computational complexity and worst-case growth.
+- Determine when data actually needs to be materialized. Avoid creating intermediate representations that subsequent operations may discard.
+- Evaluate existing repository utilities before implementing equivalent functionality through general-purpose alternatives.
+- Prefer the more efficient implementation when correctness, maintainability and complexity are comparable.
+- Evaluate performance decisions within the scope of the operation being implemented. The relative cost of unrelated operations does not justify avoidable inefficiencies.
+- An existing implementation receives no preferential treatment simply because it was implemented first.
+
+Benchmarking validates design decisions and resolves uncertain trade-offs. It is not a prerequisite for avoiding known unnecessary work, allocations or inferior algorithmic complexity.
+
+Do not require an individually measurable end-to-end improvement to justify an otherwise sound performance-conscious implementation.
+Account for the cumulative cost of repeated design decisions.
+
+These principles apply during initial implementation, code review, refactoring and performance investigations.
+
+## Implementation Transparency
+
+Prefer implementations whose execution characteristics can be reasoned about directly from the surrounding code and established repository contracts.
+
+- Retain control over iteration, comparison, allocation, data movement and ownership where practical.
+- Evaluate what an abstraction conceals, including implicit conversions, overload resolution, interface dispatch, boxing, enumeration, temporary storage and repeated lookups.
+- Do not assume that a concise expression, framework method or familiar API has a correspondingly simple implementation.
+- Identify invariant work and move it outside repeated execution where its lifetime and ownership permit.
+- Prefer direct implementations and established repository utilities when general-purpose alternatives introduce unnecessary behavior or obscure execution characteristics.
+- Consult framework source or generated machine code when the underlying behavior is unclear and materially affects an implementation decision.
+
+An equally readable and maintainable implementation that demonstrably performs less work does not require a measurable benchmark improvement to justify its selection.
 
 ## Performance considerations
 
@@ -17,7 +48,7 @@ Choose allocation and execution strategies appropriate to the operation. Prefer 
 
 Prefer source generation to runtime reflection where practical.
 
-Preserve intentional optimizations while remaining willing to remove or simplify those that no longer provide a meaningful benefit. Never compromise correctness for performance.
+Preserve intentional optimizations unless their underlying assumptions are no longer valid, an alternative provides equivalent or better execution characteristics, or their maintenance cost outweighs their benefit. Never compromise correctness for performance.
 
 ## References
 
