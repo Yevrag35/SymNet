@@ -194,9 +194,9 @@ public static partial class SolutionQueries
 					"Include",
 					[tree],
 					options: new CSharpCompilationOptions(OutputKind.DynamicallyLinkedLibrary, xmlReferenceResolver: resolver));
-				string xml = single.GetTypeByMetadataName("C")!.GetDocumentationCommentXml(
+				string xml = SnapshotXmlResolver.RestoreIncludes(single.GetTypeByMetadataName("C")!.GetDocumentationCommentXml(
 					expandIncludes: true,
-					cancellationToken: _cancellationToken)!;
+					cancellationToken: _cancellationToken)!);
 				expanded = (
 					DocumentationReader.Parse(xml) is XElement comment ? GetIncludes(comment) : [],
 					IsIncludeMissing(xml, original: ""));

@@ -433,7 +433,8 @@ internal struct DocumentationReader
 		string place = include.Annotation<WrittenElement>()?.Place is string known ? $" in {known}" : "";
 		string problem = include.Attribute("file")?.Value is string file && include.Attribute("path")?.Value is string path
 			? $"The documentation at '{path}' in the file '{file}' couldn't be included{place}. Either the file doesn't exist, can't be "
-				+ "read, isn't well-formed XML, or has too many elements inside each other, or nothing in it matches the path."
+				+ "read, or isn't well-formed XML, or nothing in it matches the path, or what it stands for is too large or has too many "
+				+ "elements inside each other."
 			: $"An include{place} was ignored because it doesn't have both a file and a path.";
 
 		// Every element that inherits from a comment with such an include brings a copy of it.

@@ -1,5 +1,6 @@
 using System.Xml.Linq;
 using Microsoft.CodeAnalysis;
+using SymNet.Buffers;
 
 namespace SymNet.Analysis;
 
@@ -7,12 +8,29 @@ namespace SymNet.Analysis;
 /// Provides the compiler with the files that the documentation comments of a project include.
 /// </summary>
 /// <remarks>
+/// <para>
 /// Roslyn's own resolver looks for each file first in the folder of the file that includes it, and then in that of the project.
 /// This one does the same, but everything that it finds out about a file comes from <see cref="IncludedFiles"/>, and not from
 /// what is on disk at the moment.
+/// </para>
+/// <para>
+/// It also keeps the compiler from replacing more includes inside of others than it can handle. The compiler asks it about each
+/// include, but only says which file the include names and which one it is in. So each include in a file has a number in front of
+/// the name, which <see cref="RestoreIncludes"/> has to remove from those that are still in a comment afterwards.
+/// </para>
 /// </remarks>
 internal sealed class SnapshotXmlResolver : XmlFileResolver
 {
+	/// <summary>
+	/// The namespace of everything that SymNet adds to an included file.
+	/// </summary>
+	private const string NAMESPACE = "urn:symnet";
+
+	/// <summary>
+	/// What is in front of the number of an include.
+	/// </summary>
+	private const string NUMBER_PREFIX = NAMESPACE + ":";
+
 	private readonly IncludedFiles _files;
 	private readonly bool _keepsCrefs;
 
@@ -20,7 +38,7 @@ internal sealed class SnapshotXmlResolver : XmlFileResolver
 	/// Gets the name of the attribute that has a cref as it is written in an included file.
 	/// </summary>
 	/// <value>The name, which is in a namespace of its own, so that no other attribute has it.</value>
-	public static XName WrittenCref { get; } = XName.Get("cref", "urn:symnet");
+	public static XName WrittenCref { get; } = XName.Get("cref", NAMESPACE);
 
 	/// <summary>
 	/// Initializes a new <see cref="SnapshotXmlResolver"/> instance for a project.
@@ -36,6 +54,86 @@ internal sealed class SnapshotXmlResolver : XmlFileResolver
 	{
 		_files = files;
 		_keepsCrefs = keepsCrefs;
+	}
+
+	/// <summary>
+	/// Gets the file that an include in an included file names.
+	/// </summary>
+	/// <param name="include">The include, after <see cref="NumberIncludes"/>.</param>
+	/// <param name="index">Gets the number of includes in front of it in its file, or -1 if it has no number.</param>
+	/// <returns>The file as it is written, or <see langword="null"/> if the include doesn't name one.</returns>
+	public static string? GetWrittenFile(XElement include, out int index)
+	{
+		index = -1;
+
+		return include.Attribute("file")?.Value is string value ? GetWrittenFile(value, out index) : null;
+	}
+
+	/// <summary>
+	/// Adds the number to each include in a file.
+	/// </summary>
+	/// <param name="document">The file.</param>
+	public static void NumberIncludes(XDocument document)
+	{
+		int index = 0;
+		foreach (XElement include in document.Descendants("include"))
+		{
+			if (include.Attribute("file") is XAttribute file)
+			{
+				file.Value = string.Create(CultureInfo.InvariantCulture, $"{NUMBER_PREFIX}{index}:{file.Value}");
+			}
+
+			index++;
+		}
+	}
+
+	/// <summary>
+	/// Removes the numbers from the includes that the compiler couldn't replace.
+	/// </summary>
+	/// <param name="xml">What the compiler created from a comment.</param>
+	/// <returns>The XML with every include as it is written.</returns>
+	public static string RestoreIncludes(string xml)
+	{
+		const string START = " file=\"" + NUMBER_PREFIX;
+		int start = xml.IndexOf(START, StringComparison.Ordinal);
+		if (start < 0)
+		{
+			return xml;
+		}
+
+		SpanStringBuilder result = new(xml.Length);
+		try
+		{
+			int written = 0;
+			while (start >= 0)
+			{
+				int file = start + START.Length - NUMBER_PREFIX.Length;
+				result.Append(xml.AsSpan(written..file));
+				written = file + GetNumberLength(xml.AsSpan(file), out _);
+
+				// An author can have written the same text without a number, which stays.
+				start = xml.IndexOf(START, file, StringComparison.Ordinal);
+			}
+
+			result.Append(xml.AsSpan(written));
+
+			return result.ToString();
+		}
+		finally
+		{
+			result.Dispose();
+		}
+	}
+
+	/// <summary>
+	/// Finds the file that an include names, whether or not the compiler can replace the include.
+	/// </summary>
+	/// <param name="file">The file as it is written.</param>
+	/// <param name="includingFile">The full path of the file that the include is in.</param>
+	/// <returns>The full path of the file, or <see langword="null"/> if it doesn't exist.</returns>
+	public string? FindFile(string file, string? includingFile)
+	{
+		return base.ResolveReference(file, includingFile);
 	}
 
 	/// <summary>
@@ -85,6 +183,25 @@ internal sealed class SnapshotXmlResolver : XmlFileResolver
 		throw new IOException($"The file '{resolvedPath}' can't be read or isn't well-formed XML.");
 	}
 
+	/// <summary>
+	/// Finds the file that an include names, unless the include stands for more than the compiler can put in its place.
+	/// </summary>
+	/// <param name="path">The file as the include names it.</param>
+	/// <param name="baseFilePath">The full path of the file that the include is in, which can be a source file.</param>
+	/// <returns>
+	/// The full path of the file, or <see langword="null"/>, which makes the compiler leave the include in the comment.
+	/// </returns>
+	public override string? ResolveReference(string path, string? baseFilePath)
+	{
+		string file = GetWrittenFile(path, out int index);
+
+		return index >= 0
+			&& baseFilePath is not null
+			&& _files.IsExcessive(new NestedIncludes.Key(baseFilePath, index, this.BaseDirectory), this)
+				? null
+				: this.FindFile(file, baseFilePath);
+	}
+
 	/// <inheritdoc/>
 	protected override bool FileExists([NotNullWhen(true)] string? resolvedPath)
 	{
@@ -107,9 +224,40 @@ internal sealed class SnapshotXmlResolver : XmlFileResolver
 			}
 		}
 
-		using MemoryStream result = new(content.Length);
-		document.Save(result, SaveOptions.DisableFormatting);
+		return IncludedFiles.ToBytes(document, content.Length);
+	}
 
-		return result.ToArray();
+	/// <summary>
+	/// Gets the length of what <see cref="NumberIncludes"/> puts in front of the file that an include names.
+	/// </summary>
+	/// <param name="value">The text that can start with it.</param>
+	/// <param name="index">Gets the number, or -1 if there is none.</param>
+	/// <returns>The number of characters, which is zero if there is no number.</returns>
+	private static int GetNumberLength(ReadOnlySpan<char> value, out int index)
+	{
+		if (value.StartsWith(NUMBER_PREFIX, StringComparison.Ordinal))
+		{
+			int length = value[NUMBER_PREFIX.Length..].IndexOf(':');
+			if (length > 0
+				&& int.TryParse(value.Slice(NUMBER_PREFIX.Length, length), NumberStyles.None, CultureInfo.InvariantCulture, out index))
+			{
+				return NUMBER_PREFIX.Length + length + 1;
+			}
+		}
+
+		index = -1;
+
+		return 0;
+	}
+
+	/// <summary>
+	/// Gets the file that an include names.
+	/// </summary>
+	/// <param name="value">The value of the attribute, which has the number of the include in front of it if that is in a file.</param>
+	/// <param name="index">Gets the number, or -1 if there is none.</param>
+	/// <returns>The file as it is written.</returns>
+	private static string GetWrittenFile(string value, out int index)
+	{
+		return value[GetNumberLength(value, out index)..];
 	}
 }

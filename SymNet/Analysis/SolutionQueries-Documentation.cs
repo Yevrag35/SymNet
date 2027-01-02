@@ -299,6 +299,8 @@ public static partial class SolutionQueries
 		string? xml = symbol.GetDocumentationCommentXml(expandIncludes: true, cancellationToken: cancellationToken);
 		if (!string.IsNullOrEmpty(xml))
 		{
+			xml = SnapshotXmlResolver.RestoreIncludes(xml);
+
 			return new DocumentationComment(symbol, xml, DocumentationReader.Parse(xml));
 		}
 

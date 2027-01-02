@@ -25,6 +25,11 @@ internal sealed class IncludedFiles
 	private static readonly XmlReaderSettings s_settings = new() { DtdProcessing = DtdProcessing.Prohibit, IgnoreComments = true };
 
 	private readonly ConcurrentDictionary<string, Lazy<byte[]?>> _contents = new(SnapshotFiles.PathComparer);
+
+	// A file with many includes is needed again for each of them, but only until the compiler got to all of them. This is also
+	// the lock for following includes, because the same document can't be used by several threads.
+	private readonly Dictionary<string, WeakReference<XDocument>> _documents = [];
+	private readonly ConcurrentDictionary<NestedIncludes.Key, bool> _excessive = [];
 	private SnapshotFiles? _snapshotFiles;
 
 	/// <summary>
@@ -58,8 +63,9 @@ internal sealed class IncludedFiles
 	/// <param name="path">The full path of the file.</param>
 	/// <returns>
 	/// The XML, which is empty if the file exists but can't be read, isn't well-formed, or has more elements inside each other than
-	/// <see cref="DocumentationLimits.MAX_INCLUDED_NESTING"/>, or <see langword="null"/> if the file doesn't exist. Every call returns
-	/// the same array, which nobody may change.
+	/// <see cref="DocumentationLimits.MAX_INCLUDED_NESTING"/>, or <see langword="null"/> if the file doesn't exist. Each include in it
+	/// has its number (see <see cref="SnapshotXmlResolver.NumberIncludes"/>). Every call returns the same array, which nobody may
+	/// change.
 	/// </returns>
 	public byte[]? GetContent(string path)
 	{
@@ -68,6 +74,67 @@ internal sealed class IncludedFiles
 			Path.GetFullPath(path),
 			static (fullPath, files) => new Lazy<byte[]?>(() => files.Read(fullPath)),
 			this).Value;
+	}
+
+	/// <summary>
+	/// Gets the XML of a file for <see cref="NestedIncludes"/>, which only one thread uses at a time.
+	/// </summary>
+	/// <param name="path">The full path of the file.</param>
+	/// <returns>The document, which must not be changed, or <see langword="null"/> if the compiler can't use the file.</returns>
+	public XDocument? GetDocument(string path)
+	{
+		if (_documents.TryGetValue(path, out WeakReference<XDocument>? known) && known.TryGetTarget(out XDocument? document))
+		{
+			return document;
+		}
+
+		if (this.GetContent(path) is not { Length: > 0 } content)
+		{
+			return null;
+		}
+
+		document = XDocument.Load(new MemoryStream(content, writable: false), LoadOptions.PreserveWhitespace);
+		_documents[path] = new WeakReference<XDocument>(document);
+
+		return document;
+	}
+
+	/// <summary>
+	/// Determines whether an include in a file stands for more than the compiler can put in its place.
+	/// </summary>
+	/// <param name="include">The include.</param>
+	/// <param name="resolver">The resolver of the project that needs it.</param>
+	/// <returns><see langword="true"/> if it does; otherwise, <see langword="false"/>. It is always the same for an include.</returns>
+	public bool IsExcessive(NestedIncludes.Key include, SnapshotXmlResolver resolver)
+	{
+		if (_excessive.TryGetValue(include, out bool isExcessive))
+		{
+			return isExcessive;
+		}
+
+		lock (_documents)
+		{
+			if (!_excessive.ContainsKey(include))
+			{
+				NestedIncludes.Follow(include, resolver, this, _excessive);
+			}
+		}
+
+		return _excessive[include];
+	}
+
+	/// <summary>
+	/// Converts XML to the content of a file.
+	/// </summary>
+	/// <param name="document">The XML.</param>
+	/// <param name="capacity">About how many bytes it takes.</param>
+	/// <returns>The content.</returns>
+	public static byte[] ToBytes(XDocument document, int capacity)
+	{
+		using MemoryStream result = new(capacity);
+		document.Save(result, SaveOptions.DisableFormatting);
+
+		return result.ToArray();
 	}
 
 	/// <summary>
@@ -80,10 +147,10 @@ internal sealed class IncludedFiles
 	}
 
 	/// <summary>
-	/// Removes the comments from XML.
+	/// Removes the comments from XML, and numbers the includes in it.
 	/// </summary>
 	/// <param name="content">The content of a file.</param>
-	/// <returns>The XML without comments, or an empty array if the compiler wouldn't accept it or overflow the stack.</returns>
+	/// <returns>The changed XML, or an empty array if the compiler wouldn't accept it or would overflow the stack.</returns>
 	private static byte[] Normalize(byte[] content)
 	{
 		try
@@ -95,10 +162,9 @@ internal sealed class IncludedFiles
 				return [];
 			}
 
-			using MemoryStream result = new(content.Length);
-			document.Save(result, SaveOptions.DisableFormatting);
+			SnapshotXmlResolver.NumberIncludes(document);
 
-			return result.ToArray();
+			return ToBytes(document, content.Length);
 		}
 		catch (XmlException)
 		{

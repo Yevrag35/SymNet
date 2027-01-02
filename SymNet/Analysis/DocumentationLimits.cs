@@ -93,11 +93,21 @@ internal static class DocumentationLimits
 	public const int MAX_COMMENT_SIZE = 262_144;
 
 	/// <summary>
-	/// The number of elements that can be inside each other in an included file.
+	/// The number of elements that an include in an included file counts as.
 	/// </summary>
 	/// <remarks>
-	/// The compiler calls itself for each of them, and overflows the stack somewhere between 2,000 and 4,000 (Roslyn 5.13.0). That
-	/// would end the process, so a file with more counts as one that can't be read.
+	/// The compiler needs about 1,080 bytes of the stack for each include that is inside of another one, and about 545 for each
+	/// element (Roslyn 5.13.0, before the runtime optimizes its methods).
+	/// </remarks>
+	public const int INCLUDE_NESTING = 2;
+
+	/// <summary>
+	/// The number of elements that can be inside each other in an included file, with everything that it includes.
+	/// </summary>
+	/// <remarks>
+	/// The compiler calls itself for each of them, and would end the process when the stack overflows. A stack of 1.5 MB has space for
+	/// about 2,750 (Roslyn 5.13.0). A file that has more on its own counts as one that can't be read. An include that leads to more
+	/// isn't replaced, and neither is one that stands for more than <see cref="MAX_COMMENT_SIZE"/>.
 	/// </remarks>
 	public const int MAX_INCLUDED_NESTING = 1000;
 
