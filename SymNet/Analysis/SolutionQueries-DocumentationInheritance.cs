@@ -64,6 +64,7 @@ public static partial class SolutionQueries
 		private readonly Dictionary<ProjectId, CSharpCompilation> _compilations;
 		private readonly CrefResolver _crefs;
 		private readonly Dictionary<ISymbol, InheritableComment> _finished = new(SymbolEqualityComparer.Default);
+		private readonly HashSet<ISymbol> _hidden = new(SymbolEqualityComparer.Default);
 		private readonly SymbolKeys _keys;
 		private readonly HashSet<SymbolKey> _path = [];
 		private readonly Solution _solution;
@@ -537,20 +538,6 @@ public static partial class SolutionQueries
 		}
 
 		/// <summary>
-		/// Determines whether the interface of one source inherits from that of another.
-		/// </summary>
-		/// <param name="source">The first interface, or a member of it.</param>
-		/// <param name="other">The second interface, or a member of it.</param>
-		/// <returns><see langword="true"/> if it does; otherwise, <see langword="false"/>.</returns>
-		private static bool IsMoreSpecific(ISymbol source, ISymbol other)
-		{
-			INamedTypeSymbol type = source as INamedTypeSymbol ?? source.ContainingType;
-			INamedTypeSymbol otherType = other as INamedTypeSymbol ?? other.ContainingType;
-
-			return type.AllInterfaces.Contains(otherType, SymbolEqualityComparer.Default);
-		}
-
-		/// <summary>
 		/// Determines whether a symbol is a constructor whose comment is that of its type.
 		/// </summary>
 		/// <param name="symbol">The symbol.</param>
@@ -675,12 +662,12 @@ public static partial class SolutionQueries
 			OneOrListOf<ISymbol> rank,
 			ref bool isExplained)
 		{
-			List<(ISymbol Symbol, InheritableComment Comment)> candidates = new(rank.Count);
+			List<(ISymbol Symbol, InheritableComment Comment)> sources = new(rank.Count);
 			foreach (ISymbol symbol in rank)
 			{
 				if (this.GetSource(symbol, inheritor.Compilation) is InheritableComment comment)
 				{
-					candidates.Add((symbol, comment));
+					sources.Add((symbol, comment));
 				}
 				else if (!inheritor.IsImplicit)
 				{
@@ -689,32 +676,19 @@ public static partial class SolutionQueries
 				}
 			}
 
-			if (candidates.Count > 1)
+			if (sources.Count > 1)
 			{
-				candidates.Sort((x, y) => this.CompareSources(x.Symbol, y.Symbol));
+				this.RemoveHidden(sources);
+				sources.Sort((x, y) => this.CompareSources(x.Symbol, y.Symbol));
 			}
 
-			List<(ISymbol Symbol, InheritableComment Comment)> sources = new(candidates.Count);
-			foreach ((ISymbol symbol, InheritableComment comment) in candidates)
+			foreach ((_, InheritableComment comment) in sources)
 			{
-				bool isHidden = false;
-				foreach ((ISymbol other, InheritableComment otherComment) in candidates)
-				{
-					isHidden |= otherComment.IsDocumented && IsMoreSpecific(other, symbol);
-				}
-
-				if (isHidden)
-				{
-					continue;
-				}
-
 				inheritor.Comment.AddProblems(comment);
 				isExplained |= comment.Problems is not null;
-				if (comment.IsDocumented)
-				{
-					sources.Add((symbol, comment));
-				}
 			}
+
+			_ = sources.RemoveAll(static source => !source.Comment.IsDocumented);
 
 			return sources;
 		}
@@ -961,6 +935,33 @@ public static partial class SolutionQueries
 			}
 
 			return comment;
+		}
+
+		/// <summary>
+		/// Removes each source whose interface is a base of the interface of another source that has documentation.
+		/// </summary>
+		/// <remarks>
+		/// Whatever hides an interface also hides all of its bases, so an interface that is already hidden has nothing to add. Roslyn
+		/// lists each interface before its bases, which leaves only those that nothing hides to look at. In another order, this would
+		/// take longer, but remove the same sources.
+		/// </remarks>
+		/// <param name="sources">The interfaces, or members of them, with their comments.</param>
+		private void RemoveHidden(List<(ISymbol Symbol, InheritableComment Comment)> sources)
+		{
+			_hidden.Clear();
+			foreach ((ISymbol symbol, InheritableComment comment) in sources)
+			{
+				INamedTypeSymbol type = symbol as INamedTypeSymbol ?? symbol.ContainingType;
+				if (comment.IsDocumented && !_hidden.Contains(type))
+				{
+					foreach (INamedTypeSymbol hidden in type.AllInterfaces)
+					{
+						_ = _hidden.Add(hidden);
+					}
+				}
+			}
+
+			_ = sources.RemoveAll(source => _hidden.Contains(source.Symbol as INamedTypeSymbol ?? source.Symbol.ContainingType));
 		}
 
 		/// <summary>
