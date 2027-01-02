@@ -1,5 +1,6 @@
 using System.Xml.Linq;
 using System.Xml.XPath;
+using Microsoft.CodeAnalysis;
 using SymNet.Buffers;
 
 namespace SymNet.Analysis;
@@ -206,41 +207,67 @@ internal static class DocumentationInheritance
 		List<SourcePart>? omitted)
 	{
 		OrderedDictionary<CrefTarget, (List<string> Inherited, List<string> Omitted)>? sources = null;
+		HashSet<(CrefTarget Source, Part Part)>? inherited = omitted is null ? null : [];
+		List<string> known = [];
 		for (XNode? node = comment.FirstNode; node is not null; node = node.NextNode)
 		{
-			string? name = null;
+			string? name = GetName(node);
+			bool isRepeated = name is null || known.Contains(name);
 			foreach (SourcePart part in GetSources(node))
 			{
-				name ??= GetName(node);
+				_ = inherited?.Add((part.Source, part.Part.GetListed()));
 				if (name is null)
 				{
-					break;
+					continue;
 				}
 
+				// A name that no earlier node has can only be there already if this node has several parts of the same source. There can
+				// be many sources with long lists, so the lists are only searched for the others.
 				List<string> names = GetNames(ref sources, part.Source).Inherited;
-				if (!names.Contains(name))
+				bool isKnown = isRepeated ? names.Contains(name) : names is [.., string last] && last == name;
+				if (!isKnown)
 				{
 					names.Add(name);
 				}
 			}
+
+			if (!isRepeated)
+			{
+				known.Add(name!);
+			}
 		}
 
-		foreach (SourcePart part in omitted ?? [])
+		if (omitted is null)
 		{
-			if (IsInherited(comment, part))
+			return sources;
+		}
+
+		HashSet<(CrefTarget Source, string Name)> knownOmitted = [];
+		foreach (SourcePart part in omitted)
+		{
+			if (inherited!.Contains((part.Source, part.Part.GetListed())))
 			{
 				continue;
 			}
 
 			string name = part.Part.GetName();
-			List<string> names = GetNames(ref sources, part.Source).Omitted;
-			if (!names.Contains(name))
+			if (knownOmitted.Add((part.Source, name)))
 			{
-				names.Add(name);
+				GetNames(ref sources, part.Source).Omitted.Add(name);
 			}
 		}
 
 		return sources;
+	}
+
+	/// <summary>
+	/// Gets the path that says which part of another comment an element stands for.
+	/// </summary>
+	/// <param name="inheritdoc">The element.</param>
+	/// <returns>The XPath expression, or <see langword="null"/> if there is none or it is empty.</returns>
+	public static string? GetPath(XElement inheritdoc)
+	{
+		return inheritdoc.Attribute("path")?.Value is string path && !string.IsNullOrWhiteSpace(path) ? path : null;
 	}
 
 	/// <summary>
@@ -291,7 +318,7 @@ internal static class DocumentationInheritance
 	/// </param>
 	/// <param name="names">The names to change in the copy.</param>
 	/// <param name="omitted">
-	/// The list to add each part to that is only left out because something nearer has it: this comment, or <paramref name="source"/>.
+	/// What to add each part to that is only left out because something nearer has it: this comment, or <paramref name="source"/>.
 	/// </param>
 	/// <param name="sourceOmitted">The parts that <paramref name="source"/> leaves out, if any.</param>
 	/// <returns>
@@ -303,7 +330,7 @@ internal static class DocumentationInheritance
 		XElement source,
 		CrefTarget origin,
 		NameChanges names,
-		List<SourcePart> omitted,
+		OmittedParts omitted,
 		List<SourcePart>? sourceOmitted)
 	{
 		if (!IsWhole(inheritdoc))
@@ -314,12 +341,9 @@ internal static class DocumentationInheritance
 		}
 
 		XElement inherited = Copy(source, origin, names, inheriting: inheritdoc.Parent, omitted);
-		foreach (SourcePart known in sourceOmitted ?? [])
+		if (sourceOmitted is not null)
 		{
-			if (names.IsKept(known.Part.Element, known.Part.Subject as string))
-			{
-				omitted.Add(known.Rename(names));
-			}
+			omitted.AddAll(sourceOmitted, names);
 		}
 
 		return inherited;
@@ -357,12 +381,36 @@ internal static class DocumentationInheritance
 	/// <param name="before">The element to put the nodes in front of. It can be <paramref name="from"/> itself.</param>
 	public static void MoveNodes(XElement from, XElement before)
 	{
+		XNode? previous = null;
 		while (from.FirstNode is XNode node)
 		{
 			// Adding a node that is still somewhere else would add a copy of it, without the annotations.
 			node.Remove();
-			before.AddBeforeSelf(node);
+			if (previous is null)
+			{
+				before.AddBeforeSelf(node);
+			}
+			else
+			{
+				// Finding the place in front of an element means looking at everything else in front of it.
+				previous.AddAfterSelf(node);
+			}
+
+			previous = node;
 		}
+	}
+
+	/// <summary>
+	/// Gets a comment with other names.
+	/// </summary>
+	/// <param name="comment">The comment, which has to be a copy that <see cref="Copy(XElement, NameChanges)"/> created.</param>
+	/// <param name="names">The names to change.</param>
+	/// <returns>
+	/// What <see cref="Copy(XElement, NameChanges)"/> returns, or <paramref name="comment"/> itself if nothing in it changes.
+	/// </returns>
+	public static XElement Rename(XElement comment, NameChanges names)
+	{
+		return names.IsChanged(comment) ? Copy(comment, names) : comment;
 	}
 
 	/// <summary>
@@ -394,6 +442,10 @@ internal static class DocumentationInheritance
 				}
 
 				AddMissingSources(section, lists);
+			}
+			else if (!IsNested(inheritdoc))
+			{
+				RemoveKnownIncludes(inheritdoc, inherited);
 			}
 
 			MoveNodes(from: inherited, before: inheritdoc);
@@ -464,12 +516,12 @@ internal static class DocumentationInheritance
 	/// <summary>
 	/// Adds a part that a comment leaves out for each type or member that it was written for.
 	/// </summary>
-	/// <param name="omitted">The list to add to.</param>
+	/// <param name="omitted">What to add it to.</param>
 	/// <param name="node">The node of the comment to inherit from.</param>
 	/// <param name="origin">The type or the member that the comment belongs to, or <see langword="null"/> if it doesn't matter.</param>
 	/// <param name="part">The part that the node belongs to, with the names of the comment that inherits.</param>
 	/// <param name="names">The names to change.</param>
-	private static void AddOmitted(List<SourcePart> omitted, XNode node, CrefTarget? origin, Part part, NameChanges names)
+	private static void AddOmitted(OmittedParts omitted, XNode node, CrefTarget? origin, Part part, NameChanges names)
 	{
 		if (origin is not null && IsOwn(node))
 		{
@@ -582,7 +634,7 @@ internal static class DocumentationInheritance
 	/// The comment that inherits, whose own parts are left out of the copy, or <see langword="null"/> to copy every part.
 	/// </param>
 	/// <param name="omitted">
-	/// The list to add each part to that is only left out because <paramref name="inheriting"/> has it, or <see langword="null"/> if
+	/// What to add each part to that is only left out because <paramref name="inheriting"/> has it, or <see langword="null"/> if
 	/// that doesn't matter. What <paramref name="inheriting"/> has no use for, such as the description of a parameter that is missing
 	/// there, isn't added.
 	/// </param>
@@ -592,7 +644,7 @@ internal static class DocumentationInheritance
 		CrefTarget? origin,
 		NameChanges names,
 		XElement? inheriting,
-		List<SourcePart>? omitted)
+		OmittedParts? omitted)
 	{
 		HashSet<Part> own = inheriting is null ? [] : GetParts(inheriting);
 		bool includesText = !own.Contains(Part.Text) && GetParts(source).Contains(Part.Text);
@@ -639,7 +691,7 @@ internal static class DocumentationInheritance
 	/// </summary>
 	/// <param name="element">The element.</param>
 	/// <param name="names">The names to change in the copy.</param>
-	/// <returns>The copy, whose attributes still have their annotations.</returns>
+	/// <returns>The copy, whose attributes still have their annotations. An include also knows which one it is a copy of.</returns>
 	private static XElement CopyElement(XElement element, NameChanges names)
 	{
 		if (names.GetTypeArgument(element) is string argument)
@@ -660,6 +712,11 @@ internal static class DocumentationInheritance
 			}
 
 			copy.Add(copied);
+		}
+
+		if (element.Name.LocalName == "include")
+		{
+			copy.AddAnnotation(GetWrittenInclude(element));
 		}
 
 		if (!element.HasElements)
@@ -693,7 +750,7 @@ internal static class DocumentationInheritance
 	/// <param name="isNested">Whether the copy is for the inside of an element, where a description is only text.</param>
 	/// <param name="origin">The type or the member that <paramref name="source"/> belongs to.</param>
 	/// <param name="names">The names to change in the copy.</param>
-	/// <param name="omitted">The list to add what <paramref name="source"/> leaves out of the same parts to.</param>
+	/// <param name="omitted">What to add to that <paramref name="source"/> leaves out of the same parts.</param>
 	/// <param name="sourceOmitted">The parts that <paramref name="source"/> leaves out, if any.</param>
 	/// <returns>The copy. It has no nodes if nothing was selected that a result would have.</returns>
 	private static XElement CopySelected(
@@ -702,7 +759,7 @@ internal static class DocumentationInheritance
 		bool isNested,
 		CrefTarget origin,
 		NameChanges names,
-		List<SourcePart> omitted,
+		OmittedParts omitted,
 		List<SourcePart>? sourceOmitted)
 	{
 		XElement copy = new(source.Name);
@@ -890,16 +947,6 @@ internal static class DocumentationInheritance
 	}
 
 	/// <summary>
-	/// Gets the path that says which part of another comment an element stands for.
-	/// </summary>
-	/// <param name="inheritdoc">The element.</param>
-	/// <returns>The XPath expression, or <see langword="null"/> if there is none or it is empty.</returns>
-	private static string? GetPath(XElement inheritdoc)
-	{
-		return inheritdoc.Attribute("path")?.Value is string path && !string.IsNullOrWhiteSpace(path) ? path : null;
-	}
-
-	/// <summary>
 	/// Gets the element directly below a comment that has a node in it.
 	/// </summary>
 	/// <param name="node">The node, which isn't directly below the comment itself.</param>
@@ -961,6 +1008,20 @@ internal static class DocumentationInheritance
 	}
 
 	/// <summary>
+	/// Gets the include that an author wrote, for it or any copy of it.
+	/// </summary>
+	/// <remarks>
+	/// Only this says whether two of them are the same. The same file and path can mean something else in another place, because a
+	/// file is relative to the folder of the source that has the include. Even the parts of one type can be in different folders.
+	/// </remarks>
+	/// <param name="include">The element.</param>
+	/// <returns>The element that was read from the comment with the include.</returns>
+	private static XElement GetWrittenInclude(XElement include)
+	{
+		return include.Annotation<XElement>() ?? include;
+	}
+
+	/// <summary>
 	/// Determines whether the author of a comment wrote anything in an element that is inherited at least in part.
 	/// </summary>
 	/// <param name="element">The element. What it inherits doesn't have to be complete yet.</param>
@@ -1002,34 +1063,6 @@ internal static class DocumentationInheritance
 	}
 
 	/// <summary>
-	/// Determines whether a comment inherits a part of another one, wherever it has it.
-	/// </summary>
-	/// <param name="comment">The comment.</param>
-	/// <param name="part">The part of the other comment.</param>
-	/// <returns>
-	/// <see langword="true"/> if it has anything of the part, or of one that a result doesn't tell apart from it; otherwise,
-	/// <see langword="false"/>.
-	/// </returns>
-	private static bool IsInherited(XElement comment, SourcePart part)
-	{
-		(string element, object? subject) = part.Part;
-		for (XNode? node = comment.FirstNode; node is not null; node = node.NextNode)
-		{
-			foreach (SourcePart known in GetSources(node))
-			{
-				if (known.Source == part.Source
-					&& known.Part.Element == element
-					&& (element is not ("exception" or "param" or "typeparam") || Equals(known.Part.Subject, subject)))
-				{
-					return true;
-				}
-			}
-		}
-
-		return false;
-	}
-
-	/// <summary>
 	/// Determines whether an element stands for something in the place of a text, and not for parts of the comment.
 	/// </summary>
 	/// <param name="inheritdoc">The element, which is still in its comment.</param>
@@ -1060,6 +1093,64 @@ internal static class DocumentationInheritance
 	private static bool IsWhole(XElement inheritdoc)
 	{
 		return !IsNested(inheritdoc) && GetPath(inheritdoc) is null;
+	}
+
+	/// <summary>
+	/// Removes each include that failed if it would be in a comment twice, so that only the first one stays.
+	/// </summary>
+	/// <remarks>
+	/// Every element that inherits from a comment brings all of them, whatever it stands for. With two such elements in each comment
+	/// of a hierarchy, their number would double at each level, although nobody asked for them twice.
+	/// </remarks>
+	/// <param name="inheritdoc">The element directly below its comment that is going to be replaced.</param>
+	/// <param name="inherited">What to replace it with. An include that stays gets the sources of those that are removed.</param>
+	private static void RemoveKnownIncludes(XElement inheritdoc, XElement inherited)
+	{
+		Dictionary<XElement, (XElement Include, bool IsBehind)>? known = null;
+		XNode? next;
+		for (XNode? node = inherited.FirstNode; node is not null; node = next)
+		{
+			next = node.NextNode;
+			if (node is not XElement { Name.LocalName: "include" } include)
+			{
+				continue;
+			}
+
+			if (known is null)
+			{
+				known = [];
+				bool isPassed = false;
+				for (XNode? other = inheritdoc.Parent!.FirstNode; other is not null; other = other.NextNode)
+				{
+					isPassed |= other == inheritdoc;
+					if (other is XElement { Name.LocalName: "include" } own)
+					{
+						_ = known.TryAdd(GetWrittenInclude(own), (own, isPassed));
+					}
+				}
+			}
+
+			XElement written = GetWrittenInclude(include);
+			if (known.TryAdd(written, (include, false)))
+			{
+				continue;
+			}
+
+			(XElement existing, bool isBehind) = known[written];
+			(XElement kept, XElement removed) = isBehind ? (include, existing) : (existing, include);
+			known[written] = (kept, false);
+			if ((IsOwn(kept) || IsOwn(removed)) && kept.Annotation<OwnContent>() is null)
+			{
+				kept.AddAnnotation(OwnContent.Instance);
+			}
+
+			if (removed.Annotation<SourceList>() is SourceList sources)
+			{
+				AddMissingSources(kept, [sources]);
+			}
+
+			removed.Remove();
+		}
 	}
 
 	/// <summary>
@@ -1192,16 +1283,36 @@ internal static class DocumentationInheritance
 		/// Gets what the type parameters of a type stand for.
 		/// </summary>
 		/// <value>
-		/// The names of the type arguments by those of the type parameters, and whether each is a type parameter itself, or
-		/// <see langword="null"/> if the type has no type arguments.
+		/// The type arguments by the names of the type parameters, or <see langword="null"/> if the type has no type arguments.
 		/// </value>
-		public Dictionary<string, (string Name, bool IsTypeParameter)>? TypeArguments { get; init; }
+		public Dictionary<string, TypeArgument>? TypeArguments { get; init; }
 
 		/// <summary>
 		/// Gets the new names of the type parameters of a method.
 		/// </summary>
 		/// <value>The new names by the old ones, or <see langword="null"/> if all of them stay the same.</value>
 		public Dictionary<string, string>? TypeParameters { get; init; }
+
+		/// <summary>
+		/// Determines whether a copy of a comment with the new names is different from the comment.
+		/// </summary>
+		/// <param name="comment">The comment.</param>
+		/// <returns>
+		/// <see langword="true"/> if a name in it changes, or if it describes something that is missing in the inheriting type or
+		/// member; otherwise, <see langword="false"/>.
+		/// </returns>
+		public bool IsChanged(XElement comment)
+		{
+			for (XNode? node = comment.FirstNode; node is not null; node = node.NextNode)
+			{
+				if (node is XElement section && !this.IsKept(section.Name.LocalName, section.Attribute("name")?.Value))
+				{
+					return true;
+				}
+			}
+
+			return this is not { Parameters: null, TypeArguments: null, TypeParameters: null } && this.IsContentChanged(comment);
+		}
 
 		/// <summary>
 		/// Gets the name that a parameter or a type parameter has after the change.
@@ -1215,7 +1326,7 @@ internal static class DocumentationInheritance
 			{
 				"param" or "paramref" => this.Parameters?.GetValueOrDefault(name) ?? name,
 				"typeparam" or "typeparamref" => this.TypeParameters?.GetValueOrDefault(name)
-					?? this.TypeArguments?.GetValueOrDefault(name).Name
+					?? this.TypeArguments?.GetValueOrDefault(name)?.Name
 					?? name,
 				_ => name,
 			};
@@ -1235,7 +1346,7 @@ internal static class DocumentationInheritance
 				&& element.Name.LocalName == "typeparamref"
 				&& element.Attribute("name")?.Value is string name
 				&& !DocumentationReader.HasContent(element)
-				? this.TypeArguments.GetValueOrDefault(name).Name
+				? this.TypeArguments.GetValueOrDefault(name)?.Name
 				: null;
 		}
 
@@ -1261,7 +1372,7 @@ internal static class DocumentationInheritance
 			}
 
 			if (this.TypeArguments is not null
-				&& this.TypeArguments.TryGetValue(name, out (string Name, bool IsTypeParameter) argument)
+				&& this.TypeArguments.TryGetValue(name, out TypeArgument? argument)
 				&& !argument.IsTypeParameter)
 			{
 				// Nobody can choose the type anymore, so there is nothing to describe.
@@ -1269,6 +1380,100 @@ internal static class DocumentationInheritance
 			}
 
 			return this.KnownTypeParameters?.Contains(this.GetName(element, name)) ?? true;
+		}
+
+		/// <summary>
+		/// Determines whether an element has a name in it that changes.
+		/// </summary>
+		/// <param name="element">The element, whose own name doesn't count.</param>
+		/// <returns><see langword="true"/> if it has one; otherwise, <see langword="false"/>.</returns>
+		private bool IsContentChanged(XElement element)
+		{
+			if (!element.HasElements)
+			{
+				return false;
+			}
+
+			for (XNode? node = element.FirstNode; node is not null; node = node.NextNode)
+			{
+				if (node is not XElement child)
+				{
+					continue;
+				}
+
+				if (this.GetTypeArgument(child) is not null || this.IsContentChanged(child))
+				{
+					return true;
+				}
+
+				for (XAttribute? attribute = child.FirstAttribute; attribute is not null; attribute = attribute.NextAttribute)
+				{
+					if (attribute.Name.LocalName == "name"
+						&& this.GetName(child.Name.LocalName, attribute.Value) != attribute.Value)
+					{
+						return true;
+					}
+				}
+			}
+
+			return false;
+		}
+	}
+
+	/// <summary>
+	/// Represents the parts that a comment doesn't inherit because something nearer already has them.
+	/// </summary>
+	/// <remarks>
+	/// Interfaces that derive from each other leave out the same parts again and again, and each part is only kept once.
+	/// </remarks>
+	internal sealed class OmittedParts
+	{
+		private HashSet<SourcePart>? _known;
+		private (List<SourcePart> Parts, NameChanges Names) _previous;
+
+		/// <summary>
+		/// Gets the parts in the order that they were first added in.
+		/// </summary>
+		/// <value>The parts, or <see langword="null"/> if there are none.</value>
+		public List<SourcePart>? Parts { get; private set; }
+
+		/// <summary>
+		/// Adds a part, unless it is already there.
+		/// </summary>
+		/// <param name="part">The part.</param>
+		public void Add(SourcePart part)
+		{
+			_known ??= [];
+			if (_known.Add(part))
+			{
+				this.Parts ??= [];
+				this.Parts.Add(part);
+			}
+		}
+
+		/// <summary>
+		/// Adds the parts that a comment to inherit from leaves out itself, unless they are already there.
+		/// </summary>
+		/// <param name="parts">The parts, which never change.</param>
+		/// <param name="names">The names to change. Parts that don't exist with the new names aren't added.</param>
+		public void AddAll(List<SourcePart> parts, NameChanges names)
+		{
+			// Comments that inherit from the same ones often leave out the same parts in the same order. Comparing them is much cheaper
+			// than looking for each one.
+			if (names == _previous.Names
+				&& CollectionsMarshal.AsSpan(parts).SequenceEqual(CollectionsMarshal.AsSpan(_previous.Parts)))
+			{
+				return;
+			}
+
+			_previous = (parts, names);
+			foreach (SourcePart part in parts)
+			{
+				if (names.IsKept(part.Part.Element, part.Part.Subject as string))
+				{
+					this.Add(part.Rename(names));
+				}
+			}
 		}
 	}
 
@@ -1287,6 +1492,15 @@ internal static class DocumentationInheritance
 		/// </summary>
 		/// <value>The part.</value>
 		public static Part Text => new("", Subject: null);
+
+		/// <summary>
+		/// Gets what every part that a result doesn't tell apart from this one has in common.
+		/// </summary>
+		/// <returns>The part, without its subject if a result only has the name of the element.</returns>
+		public Part GetListed()
+		{
+			return this.Element is "exception" or "param" or "typeparam" ? this : new Part(this.Element, Subject: null);
+		}
 
 		/// <summary>
 		/// Gets the name of the part in the form that results have it in.
@@ -1413,6 +1627,46 @@ internal static class DocumentationInheritance
 			}
 
 			return new SourceList(renamed);
+		}
+	}
+
+	/// <summary>
+	/// Represents what a type parameter of a type stands for in a hierarchy.
+	/// </summary>
+	/// <remarks>
+	/// Most comments don't mention any type parameter, so the name is only created if one does. It can be extremely long: if each
+	/// interface derives from the next one with <c>Dictionary&lt;T, T&gt;</c>, it doubles at each level.
+	/// </remarks>
+	internal sealed class TypeArgument
+	{
+		private static readonly SymbolDisplayFormat s_format = new(
+			typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameOnly,
+			genericsOptions: SymbolDisplayGenericsOptions.IncludeTypeParameters,
+			miscellaneousOptions: SymbolDisplayMiscellaneousOptions.IncludeNullableReferenceTypeModifier
+				| SymbolDisplayMiscellaneousOptions.UseSpecialTypes);
+
+		private readonly ITypeSymbol _type;
+		private string? _name;
+
+		/// <summary>
+		/// Gets a value that indicates whether this is a type parameter itself.
+		/// </summary>
+		/// <value><see langword="true"/> if it is; otherwise, <see langword="false"/>.</value>
+		public bool IsTypeParameter => _type is ITypeParameterSymbol;
+
+		/// <summary>
+		/// Gets the name of the type in the form that a text has it in.
+		/// </summary>
+		/// <value>The name with its own type arguments, but without namespaces.</value>
+		public string Name => _name ??= _type.ToDisplayString(s_format);
+
+		/// <summary>
+		/// Initializes a new <see cref="TypeArgument"/> instance for a type.
+		/// </summary>
+		/// <param name="type">The type.</param>
+		public TypeArgument(ITypeSymbol type)
+		{
+			_type = type;
 		}
 	}
 

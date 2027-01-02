@@ -68,12 +68,6 @@ public static partial class SolutionQueries
 		/// </summary>
 		private static readonly InheritableComment s_tooDeep = new() { Depth = MAX_INHERITANCE_DEPTH };
 
-		private static readonly SymbolDisplayFormat s_typeArgumentFormat = new(
-			typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameOnly,
-			genericsOptions: SymbolDisplayGenericsOptions.IncludeTypeParameters,
-			miscellaneousOptions: SymbolDisplayMiscellaneousOptions.IncludeNullableReferenceTypeModifier
-				| SymbolDisplayMiscellaneousOptions.UseSpecialTypes);
-
 		private readonly CancellationToken _cancellationToken;
 		private readonly Dictionary<ProjectId, CSharpCompilation> _compilations;
 		private readonly CrefResolver _crefs;
@@ -82,6 +76,9 @@ public static partial class SolutionQueries
 		private readonly SymbolKeys _keys;
 		private readonly HashSet<SymbolKey> _path = [];
 		private readonly Solution _solution;
+
+		// Whether each path selects anything of a comment that is a side of a disagreement. Every comment below it asks that again.
+		private Dictionary<(string Path, XElement Content), bool>? _concernedPaths;
 
 		/// <summary>
 		/// Initializes a new <see cref="InheritanceResolver"/> instance for an answer.
@@ -156,40 +153,6 @@ public static partial class SolutionQueries
 			}
 
 			return comment;
-		}
-
-		/// <summary>
-		/// Adds the conflicts of a source to those of a comment that inherits from it.
-		/// </summary>
-		/// <param name="comment">The comment that inherits.</param>
-		/// <param name="inheritdoc">The element of the comment that stands for what the source says.</param>
-		/// <param name="source">The comment that it inherits from.</param>
-		/// <param name="names">The names to change.</param>
-		/// <returns>
-		/// <see langword="true"/> if there are any that <paramref name="inheritdoc"/> is about; otherwise, <see langword="false"/>.
-		/// </returns>
-		private static bool AddConflicts(
-			InheritableComment comment,
-			XElement inheritdoc,
-			InheritableComment source,
-			DocumentationInheritance.NameChanges names)
-		{
-			bool isConcerned = false;
-			foreach ((_, XElement content) in source.Conflicts ?? [])
-			{
-				isConcerned |= DocumentationInheritance.IsConcerned(inheritdoc, content, names);
-			}
-
-			if (isConcerned)
-			{
-				// If only one side has what the element stands for, that is what they disagree about, so this needs all of them.
-				foreach ((CrefTarget candidate, XElement content) in source.Conflicts!)
-				{
-					comment.AddConflict(candidate, DocumentationInheritance.Copy(content, names));
-				}
-			}
-
-			return isConcerned;
 		}
 
 		/// <summary>
@@ -503,14 +466,14 @@ public static partial class SolutionQueries
 		/// The type arguments by the names of the type parameters, or <see langword="null"/> if <paramref name="symbol"/> is a
 		/// definition.
 		/// </returns>
-		private static Dictionary<string, (string Name, bool IsTypeParameter)>? GetTypeArguments(ISymbol symbol)
+		private static Dictionary<string, DocumentationInheritance.TypeArgument>? GetTypeArguments(ISymbol symbol)
 		{
 			if (SymbolEqualityComparer.Default.Equals(symbol, symbol.OriginalDefinition))
 			{
 				return null;
 			}
 
-			Dictionary<string, (string Name, bool IsTypeParameter)> arguments = new(StringComparer.Ordinal);
+			Dictionary<string, DocumentationInheritance.TypeArgument> arguments = new(StringComparer.Ordinal);
 			ImmutableArray<ITypeParameterSymbol> hiding = (symbol as IMethodSymbol)?.TypeParameters ?? [];
 			INamedTypeSymbol? type = symbol as INamedTypeSymbol ?? symbol.ContainingType;
 			for (; type is not null; type = type.ContainingType)
@@ -526,8 +489,7 @@ public static partial class SolutionQueries
 
 					if (!isHidden)
 					{
-						ITypeSymbol argument = type.TypeArguments[i];
-						_ = arguments.TryAdd(name, (argument.ToDisplayString(s_typeArgumentFormat), argument is ITypeParameterSymbol));
+						_ = arguments.TryAdd(name, new DocumentationInheritance.TypeArgument(type.TypeArguments[i]));
 					}
 				}
 			}
@@ -568,6 +530,41 @@ public static partial class SolutionQueries
 		{
 			return symbol is IMethodSymbol { MethodKind: MethodKind.Constructor, DeclaringSyntaxReferences: [SyntaxReference reference] }
 				&& reference.GetSyntax(cancellationToken) is TypeDeclarationSyntax;
+		}
+
+		/// <summary>
+		/// Adds the conflicts of a source to those of a comment that inherits from it.
+		/// </summary>
+		/// <param name="comment">The comment that inherits.</param>
+		/// <param name="inheritdoc">The element of the comment that stands for what the source says.</param>
+		/// <param name="source">The comment that it inherits from.</param>
+		/// <param name="names">The names to change.</param>
+		/// <returns>
+		/// <see langword="true"/> if there are any that <paramref name="inheritdoc"/> is about; otherwise, <see langword="false"/>.
+		/// </returns>
+		private bool AddConflicts(
+			InheritableComment comment,
+			XElement inheritdoc,
+			InheritableComment source,
+			DocumentationInheritance.NameChanges names)
+		{
+			foreach ((_, XElement concerned) in source.Conflicts ?? [])
+			{
+				if (!this.IsConcerned(inheritdoc, concerned, names))
+				{
+					continue;
+				}
+
+				// If only one side has what the element stands for, that is what they disagree about, so this needs all of them.
+				foreach ((CrefTarget candidate, XElement content) in source.Conflicts!)
+				{
+					comment.AddConflict(candidate, DocumentationInheritance.Rename(content, names));
+				}
+
+				return true;
+			}
+
+			return false;
 		}
 
 		/// <summary>
@@ -737,8 +734,13 @@ public static partial class SolutionQueries
 		/// <param name="inheritor">The comment that inherits, which problems, conflicts, and what it leaves out are added to.</param>
 		/// <param name="inheritdoc">The element of the comment that stands for what it inherits.</param>
 		/// <param name="cref">The attribute of the element that names the type or the member.</param>
+		/// <param name="names">The names to change.</param>
 		/// <returns>The parts to inherit, or <see langword="null"/> if there is nothing to inherit.</returns>
-		private XElement? InheritFromCref(Inheritor inheritor, XElement inheritdoc, XAttribute cref)
+		private XElement? InheritFromCref(
+			Inheritor inheritor,
+			XElement inheritdoc,
+			XAttribute cref,
+			DocumentationInheritance.NameChanges names)
 		{
 			if (cref.Annotation<CrefTarget>() is not CrefTarget target)
 			{
@@ -761,16 +763,10 @@ public static partial class SolutionQueries
 				return null;
 			}
 
-			DocumentationInheritance.NameChanges names = new()
-			{
-				KnownParameters = GetParameterNames(inheritor.Symbol, _cancellationToken),
-				KnownTypeParameters = GetTypeParameterNames(inheritor.Symbol, _cancellationToken),
-				TypeArguments = inheritor.TypeArguments,
-			};
 			inheritor.Comment.AddDepth(source);
 			inheritor.Comment.AddProblems(source);
 			bool isExplained = source.IsIncomplete;
-			isExplained |= AddConflicts(inheritor.Comment, inheritdoc, source, names);
+			isExplained |= this.AddConflicts(inheritor.Comment, inheritdoc, source, names);
 			if (!source.IsDocumented)
 			{
 				if (inheritor.IsRequested && !isExplained)
@@ -781,14 +777,13 @@ public static partial class SolutionQueries
 				return null;
 			}
 
-			List<DocumentationInheritance.SourcePart> omitted = [];
 			XElement? inherited = DocumentationInheritance.Inherit(
 				inheritdoc,
 				source.Content ?? new XElement(inheritor.Content.Name),
 				target,
 				names,
-				omitted,
-				source.Omitted);
+				inheritor.Comment.Omitted ??= new DocumentationInheritance.OmittedParts(),
+				source.Omitted?.Parts);
 			if (inherited is null)
 			{
 				this.AddInvalidPath(inheritor, inheritdoc);
@@ -796,7 +791,6 @@ public static partial class SolutionQueries
 				return null;
 			}
 
-			inheritor.Comment.AddOmitted(omitted);
 			if (GetMissing(inheritor, inheritdoc, inherited, isExplained) is string missing)
 			{
 				this.AddProblem(inheritor, $"the documentation of {target.FullName} {missing}.");
@@ -845,14 +839,15 @@ public static partial class SolutionQueries
 		{
 			XElement? inherited = null;
 			List<XElement>? same = null;
-			List<DocumentationInheritance.SourcePart> omitted = [];
+			DocumentationInheritance.NameChanges? typeNames = null;
+			DocumentationInheritance.OmittedParts omitted = new();
 			bool areEqual = true;
 			bool isExplained = false;
 			foreach ((ISymbol symbol, InheritableComment comment) in sources)
 			{
-				DocumentationInheritance.NameChanges names = GetRelatedNames(inheritor.Symbol, symbol, _cancellationToken);
+				DocumentationInheritance.NameChanges names = GetNames(symbol);
 				isExplained |= comment.IsIncomplete;
-				isExplained |= AddConflicts(inheritor.Comment, inheritdoc, comment, names);
+				isExplained |= this.AddConflicts(inheritor.Comment, inheritdoc, comment, names);
 
 				// What the comment has itself is never inherited, so it makes no difference whether the sources agree about that. The
 				// same goes for everything that a path doesn't select.
@@ -862,7 +857,7 @@ public static partial class SolutionQueries
 					_crefs.GetTarget(symbol),
 					names,
 					omitted,
-					comment.Omitted);
+					comment.Omitted?.Parts);
 				if (parts is null)
 				{
 					this.AddInvalidPath(inheritor, inheritdoc);
@@ -907,17 +902,48 @@ public static partial class SolutionQueries
 			// The conflicts have everything that the sources say, so nothing of it is left out.
 			foreach ((ISymbol symbol, InheritableComment comment) in sources)
 			{
-				if (comment.Content is not null)
+				if (comment.GetStatement() is XElement statement)
 				{
 					inheritor.Comment.AddConflict(
 						_crefs.GetTarget(symbol),
-						DocumentationInheritance.Copy(
-							comment.Content,
-							GetRelatedNames(inheritor.Symbol, symbol, _cancellationToken)));
+						DocumentationInheritance.Rename(statement, GetNames(symbol)));
 				}
 			}
 
 			return null;
+
+			DocumentationInheritance.NameChanges GetNames(ISymbol source)
+			{
+				// What the comment of a type has to change doesn't depend on which type it is, and there can be many of them.
+				return source is INamedTypeSymbol
+					? typeNames ??= GetRelatedNames(inheritor.Symbol, source, _cancellationToken)
+					: GetRelatedNames(inheritor.Symbol, source, _cancellationToken);
+			}
+		}
+
+		/// <summary>
+		/// Determines whether an element of a comment stands for anything that one side of a disagreement says.
+		/// </summary>
+		/// <param name="inheritdoc">The element, which is still in its comment.</param>
+		/// <param name="content">What that side says.</param>
+		/// <param name="names">The names that the comment to inherit from has after a change.</param>
+		/// <returns><see langword="true"/> if it does; otherwise, <see langword="false"/>.</returns>
+		private bool IsConcerned(XElement inheritdoc, XElement content, DocumentationInheritance.NameChanges names)
+		{
+			if (DocumentationInheritance.GetPath(inheritdoc) is not string path)
+			{
+				return DocumentationInheritance.IsConcerned(inheritdoc, content, names);
+			}
+
+			// What a path selects doesn't depend on the names, and evaluating it takes much longer than looking it up.
+			_concernedPaths ??= [];
+			if (!_concernedPaths.TryGetValue((path, content), out bool isConcerned))
+			{
+				isConcerned = DocumentationInheritance.IsConcerned(inheritdoc, content, names);
+				_concernedPaths.Add((path, content), isConcerned);
+			}
+
+			return isConcerned;
 		}
 
 		/// <summary>
@@ -947,7 +973,7 @@ public static partial class SolutionQueries
 				return comment;
 			}
 
-			Dictionary<string, (string Name, bool IsTypeParameter)>? typeArguments = GetTypeArguments(symbol);
+			Dictionary<string, DocumentationInheritance.TypeArgument>? typeArguments = GetTypeArguments(symbol);
 			XElement? content = documentation.Content;
 			bool isImplicit = InheritsImplicitly(definition, documentation);
 			if (isImplicit)
@@ -1018,14 +1044,27 @@ public static partial class SolutionQueries
 		{
 			// The comment can have a part itself, ask for it with a path, or get it because it stands for everything. This order makes the
 			// first of these win, wherever the elements are. After that, what was inherited first wins over what comes later.
+			DocumentationInheritance.NameChanges? crefNames = null;
 			foreach (XElement inheritdoc in DocumentationInheritance.FindInheritdocs(inheritor.Content) ?? [])
 			{
 				DocumentationInheritance.MoveNodes(from: inheritdoc, before: inheritdoc);
-				DocumentationInheritance.Replace(
-					inheritdoc,
-					inheritdoc.Attribute("cref") is XAttribute cref
-						? this.InheritFromCref(inheritor, inheritdoc, cref)
-						: this.InheritFromHierarchy(inheritor, inheritdoc));
+				XElement? inherited;
+				if (inheritdoc.Attribute("cref") is XAttribute cref)
+				{
+					crefNames ??= new DocumentationInheritance.NameChanges
+					{
+						KnownParameters = GetParameterNames(inheritor.Symbol, _cancellationToken),
+						KnownTypeParameters = GetTypeParameterNames(inheritor.Symbol, _cancellationToken),
+						TypeArguments = inheritor.TypeArguments,
+					};
+					inherited = this.InheritFromCref(inheritor, inheritdoc, cref, crefNames);
+				}
+				else
+				{
+					inherited = this.InheritFromHierarchy(inheritor, inheritdoc);
+				}
+
+				DocumentationInheritance.Replace(inheritdoc, inherited);
 			}
 		}
 	}
@@ -1035,13 +1074,16 @@ public static partial class SolutionQueries
 	/// </summary>
 	private sealed class InheritableComment
 	{
+		private Dictionary<CrefTarget, OneOrListOf<XElement>>? _conflictsBySource;
 		private List<(string? Problem, InheritableComment? Source)>? _problems;
+		private XElement? _statement;
 
 		/// <summary>
 		/// Gets the documentation that interfaces disagree about.
 		/// </summary>
 		/// <value>
-		/// Each interface or member of one with its whole comment, or <see langword="null"/> if there is no disagreement.
+		/// Each interface or member of one with its whole comment, or <see langword="null"/> if there is no disagreement. Other
+		/// comments can have the same elements, so they never change.
 		/// </value>
 		public List<(CrefTarget Source, XElement Content)>? Conflicts { get; private set; }
 
@@ -1094,15 +1136,13 @@ public static partial class SolutionQueries
 		public bool IsIncomplete => this.HasProblems || this.Depth >= MAX_INHERITANCE_DEPTH;
 
 		/// <summary>
-		/// Gets what the comment doesn't inherit because something nearer already has the same part.
+		/// Gets or sets what the comment doesn't inherit because something nearer already has the same part.
 		/// </summary>
 		/// <remarks>
 		/// That is either the comment itself or one between it and the source. Only the name of each part is known here, not its text.
 		/// </remarks>
-		/// <value>
-		/// The parts without repetitions, those of nearer sources first, or <see langword="null"/> if there are none.
-		/// </value>
-		public List<DocumentationInheritance.SourcePart>? Omitted { get; private set; }
+		/// <value>The parts, those of nearer sources first, or <see langword="null"/> if nothing was added yet.</value>
+		public DocumentationInheritance.OmittedParts? Omitted { get; set; }
 
 		/// <summary>
 		/// Adds one side of a disagreement, unless it is already there.
@@ -1111,15 +1151,18 @@ public static partial class SolutionQueries
 		/// <param name="content">Its comment.</param>
 		public void AddConflict(CrefTarget source, XElement content)
 		{
-			this.Conflicts ??= [];
-			foreach ((CrefTarget known, XElement knownContent) in this.Conflicts)
+			_conflictsBySource ??= [];
+			ref OneOrListOf<XElement> sides = ref CollectionsMarshal.GetValueRefOrAddDefault(_conflictsBySource, source, out _);
+			foreach (XElement known in sides)
 			{
-				if (known == source && DocumentationInheritance.AreEqual(knownContent, content))
+				if (known == content || DocumentationInheritance.AreEqual(known, content))
 				{
 					return;
 				}
 			}
 
+			sides = sides.Add(content);
+			this.Conflicts ??= [];
 			this.Conflicts.Add((source, content));
 		}
 
@@ -1135,16 +1178,19 @@ public static partial class SolutionQueries
 		/// <summary>
 		/// Adds the parts that this comment doesn't inherit, unless they are already there.
 		/// </summary>
-		/// <param name="omitted">The parts.</param>
-		public void AddOmitted(List<DocumentationInheritance.SourcePart> omitted)
+		/// <param name="omitted">The parts, which nothing else can add to afterwards.</param>
+		public void AddOmitted(DocumentationInheritance.OmittedParts omitted)
 		{
-			foreach (DocumentationInheritance.SourcePart part in omitted)
+			if (this.Omitted is null)
 			{
-				this.Omitted ??= [];
-				if (!this.Omitted.Contains(part))
-				{
-					this.Omitted.Add(part);
-				}
+				this.Omitted = omitted;
+
+				return;
+			}
+
+			foreach (DocumentationInheritance.SourcePart part in omitted.Parts ?? [])
+			{
+				this.Omitted.Add(part);
 			}
 		}
 
@@ -1220,6 +1266,19 @@ public static partial class SolutionQueries
 
 			return problems;
 		}
+
+		/// <summary>
+		/// Gets what the comment says for a list of conflicts.
+		/// </summary>
+		/// <remarks>
+		/// All lists get the same element, because every comment below a disagreement has such a list.
+		/// </remarks>
+		/// <returns>A copy of <see cref="Content"/> that never changes, or <see langword="null"/> if the comment says nothing.</returns>
+		public XElement? GetStatement()
+		{
+			return this.Content is null ? null
+				: _statement ??= DocumentationInheritance.Copy(this.Content, DocumentationInheritance.NameChanges.None);
+		}
 	}
 
 	/// <summary>
@@ -1239,7 +1298,7 @@ public static partial class SolutionQueries
 		CSharpCompilation Compilation,
 		InheritableComment Comment,
 		XElement Content,
-		Dictionary<string, (string Name, bool IsTypeParameter)>? TypeArguments,
+		Dictionary<string, DocumentationInheritance.TypeArgument>? TypeArguments,
 		bool IsImplicit,
 		bool IsRequested);
 }

@@ -199,7 +199,7 @@ public static partial class SolutionQueries
 		}
 
 		foreach ((CrefTarget source, (List<string> elements, List<string> omitted)) in
-			DocumentationInheritance.GetInherited(comment.Content, comment.Omitted) ?? [])
+			DocumentationInheritance.GetInherited(comment.Content, comment.Omitted?.Parts) ?? [])
 		{
 			(inherited ??= []).Add(new InheritedDocumentation(
 				source.Name,
@@ -251,7 +251,7 @@ public static partial class SolutionQueries
 			}
 		}
 
-		foreach ((CrefTarget source, _) in comment.Omitted ?? [])
+		foreach ((CrefTarget source, _) in comment.Omitted?.Parts ?? [])
 		{
 			crefs.AddSource(source);
 		}
