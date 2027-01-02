@@ -21,8 +21,8 @@ internal static class ReloadBenchmark
 	public static async Task RunAsync(string solutionPath)
 	{
 		using SolutionHost host = new(Path.GetFullPath(solutionPath));
-		await MeasureAsync("First load", static host => host.QueryAsync(static _ => Task.FromResult(0), CancellationToken.None), host);
-		await host.QueryAsync(static loaded => Task.FromResult(DescribeAnalyzers(loaded)), CancellationToken.None);
+		await MeasureAsync("First load", static host => host.QueryAsync<EmptyQuery, int>(default, CancellationToken.None), host);
+		_ = await host.QueryAsync<AnalyzersQuery, int>(default, CancellationToken.None);
 		for (int i = 1; i <= RELOADS; i++)
 		{
 			await MeasureAsync($"Reload {i}  ", static host => host.ReloadAsync(CancellationToken.None), host);
@@ -110,5 +110,29 @@ internal static class ReloadBenchmark
 		Console.WriteLine(
 			$"{name}: {seconds:F2} s, {allocated >> 20} MB allocated, {before}. After a collection: {DescribeAssemblies()}, "
 				+ $"{GC.GetTotalMemory(forceFullCollection: true) >> 20} MB managed");
+	}
+
+	/// <summary>
+	/// Represents a query that writes which analyzers the projects use.
+	/// </summary>
+	private readonly record struct AnalyzersQuery : ISolutionQuery<int>
+	{
+		/// <inheritdoc/>
+		public Task<int> RunAsync(LoadedSolution loaded, CancellationToken cancellationToken)
+		{
+			return Task.FromResult(DescribeAnalyzers(loaded));
+		}
+	}
+
+	/// <summary>
+	/// Represents a query that only needs the solution to be loaded.
+	/// </summary>
+	private readonly record struct EmptyQuery : ISolutionQuery<int>
+	{
+		/// <inheritdoc/>
+		public Task<int> RunAsync(LoadedSolution loaded, CancellationToken cancellationToken)
+		{
+			return Task.FromResult(0);
+		}
 	}
 }

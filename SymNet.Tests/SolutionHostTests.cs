@@ -227,6 +227,94 @@ public sealed class SolutionHostTests
 		Assert.Equal(Freshness.Stale, await GetFreshnessAsync(host));
 	}
 
+	[Theory]
+	[InlineData(false)]
+	[InlineData(true)]
+	public async Task A_query_that_fails_gives_the_reason_and_lets_the_next_one_run(bool failsLater)
+	{
+		string solutionPath = await FixtureSolutions.CopyAsync(
+			FixtureSolutions.Changing,
+			failsLater ? "FailsLater" : "FailsAtOnce",
+			CancellationToken);
+		ManualTime time = new();
+		using SolutionHost host = new(solutionPath, time);
+		AnalysisException expected = new("There is no such thing.");
+		InvalidOperationException unexpected = new();
+
+		// While nothing has changed, every exception arrives as it was thrown, and never before there is a task.
+		Assert.Same(expected, await Assert.ThrowsAsync<AnalysisException>(() => FailAsync(expected)));
+		Assert.Same(unexpected, await Assert.ThrowsAsync<InvalidOperationException>(() => FailAsync(unexpected)));
+
+		await File.AppendAllTextAsync(
+			Path.Combine(Path.GetDirectoryName(solutionPath)!, "Core", "Engine.cs"),
+			"\n",
+			CancellationToken);
+		time.Advance(SolutionHost.MaxDetectionDelay);
+		AnalysisException stale = await Assert.ThrowsAsync<AnalysisException>(() => FailAsync(expected));
+		Assert.StartsWith("There is no such thing. Files have changed since the solution was loaded", stale.Message);
+		Assert.Same(expected, stale.InnerException);
+		Assert.Same(unexpected, await Assert.ThrowsAsync<InvalidOperationException>(() => FailAsync(unexpected)));
+
+		// A query that is canceled while it runs isn't one that failed.
+		Task canceled = FailAsync(new OperationCanceledException());
+		_ = await Assert.ThrowsAsync<OperationCanceledException>(() => canceled);
+		Assert.True(canceled.IsCanceled);
+		Assert.Equal(Freshness.Stale, await GetFreshnessAsync(host));
+
+		Task<int> FailAsync(Exception exception)
+		{
+			return host.QueryAsync<int>(
+				loaded => failsLater ? FailLaterAsync(exception) : throw exception,
+				CancellationToken);
+		}
+
+		static async Task<int> FailLaterAsync(Exception exception)
+		{
+			await Task.Yield();
+
+			throw exception;
+		}
+	}
+
+	[Fact]
+	public async Task A_canceled_query_that_is_still_waiting_never_runs_and_never_lets_another_one_in()
+	{
+		using SolutionHost host = new(FixtureSolutions.Incomplete);
+		TaskCompletionSource started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+		TaskCompletionSource finish = new(TaskCreationOptions.RunContinuationsAsynchronously);
+		Task<int> running = host.QueryAsync(
+			async _ =>
+			{
+				started.SetResult();
+				await finish.Task;
+
+				return 1;
+			},
+			CancellationToken);
+		await started.Task;
+		using CancellationTokenSource source = new();
+		bool hasRun = false;
+		Task<int> canceled = host.QueryAsync(
+			_ =>
+			{
+				hasRun = true;
+
+				return Task.FromResult(2);
+			},
+			source.Token);
+		Task<LoadedSolution> waiting = GetLoadedAsync(host);
+
+		await source.CancelAsync();
+		_ = await Assert.ThrowsAnyAsync<OperationCanceledException>(() => canceled);
+
+		Assert.True(canceled.IsCanceled);
+		Assert.False(waiting.IsCompleted);
+		finish.SetResult();
+		Assert.Equal(1, await running);
+		Assert.NotNull(await waiting);
+		Assert.False(hasRun);
+	}
+
 	[Fact]
 	public async Task The_first_query_already_knows_what_changed_while_the_solution_was_loading()
 	{

@@ -15,6 +15,12 @@
 
 Use `ConfigureAwait(false)` on every await in `SymNet.Analysis` and `SymNet.Mcp`. That code can't know whether its host has a synchronization context.
 
+Each asynchronous method that a call goes through allocates, even if it only forwards a result or translates an exception. One that completes synchronously allocates the task for its result, unless the runtime has a cached one. One that has to wait allocates an object that holds both the task and the method's state. Avoid methods that are only there to pass something on:
+
+- Handle exceptions, and release what a call holds, in a method that awaits the operation anyway.
+- Return the task of another method directly if nothing has to happen after it completes. Keep the method `async` if it can throw before that, because the caller would otherwise get the exception from the call instead of from the task.
+- A lambda that captures variables allocates a closure and a delegate each time. When a shared method runs different operations, pass it the arguments separately for a static lambda. If that would add another layer, or the method needs to know more about the operation, use a struct that implements an interface, through a constrained type parameter.
+
 `System.Threading.Lock` and the `lock` statement can't be held across an `await`. Use a `SemaphoreSlim` where the protected code is asynchronous.
 
 ## Shared state

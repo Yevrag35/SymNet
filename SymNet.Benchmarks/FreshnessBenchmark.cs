@@ -25,28 +25,21 @@ internal static class FreshnessBenchmark
 		ManualTime time = new();
 		using SolutionHost host = new(Path.GetFullPath(solutionPath), time);
 		Stopwatch clock = Stopwatch.StartNew();
-		Console.WriteLine($"Problems: {await host.QueryAsync(static loaded => Task.FromResult(loaded.Problems.Count), CancellationToken.None)}");
+		Console.WriteLine($"Problems: {(await GetLoadedAsync(host)).Problems.Count}");
 		Console.WriteLine($"Loaded in {clock.Elapsed.TotalSeconds:F2} s.");
 
-		await host.QueryAsync(
-			static async loaded =>
-			{
-				await MeasureChecksAsync(loaded);
+		// Nothing else uses the host, so the solution stays valid outside a query.
+		await MeasureChecksAsync(await GetLoadedAsync(host));
 
-				return 0;
-			},
-			CancellationToken.None);
-
-		// Any name does. This one has no match, so that little else than the search itself is measured.
-		await MeasureQueriesAsync("without the host", static (_, loaded) => FindAsync(loaded), host);
-		await MeasureQueriesAsync("check skipped", static (host, _) => host.QueryAsync(FindAsync, CancellationToken.None), host);
+		await MeasureQueriesAsync("without the host", static (_, loaded) => default(FindQuery).RunAsync(loaded, CancellationToken.None), host);
+		await MeasureQueriesAsync("check skipped", static (host, _) => FindAsync(host), host);
 		await MeasureQueriesAsync(
 			"check needed",
 			(host, _) =>
 			{
 				time.Advance(SolutionHost.MaxDetectionDelay);
 
-				return host.QueryAsync(FindAsync, CancellationToken.None);
+				return FindAsync(host);
 			},
 			host);
 		if (changedFile is null)
@@ -57,7 +50,7 @@ internal static class FreshnessBenchmark
 		await File.AppendAllTextAsync(changedFile, "// Changed.\n");
 		time.Advance(SolutionHost.MaxDetectionDelay);
 		clock.Restart();
-		TypeSearchResult first = await host.QueryAsync(FindAsync, CancellationToken.None);
+		TypeSearchResult first = await FindAsync(host);
 		Console.WriteLine($"First query after a change: {clock.Elapsed.TotalMilliseconds:F2} ms, {first.Freshness}");
 		await MeasureQueriesAsync(
 			"known to be stale",
@@ -65,19 +58,29 @@ internal static class FreshnessBenchmark
 			{
 				time.Advance(SolutionHost.MaxDetectionDelay);
 
-				return host.QueryAsync(FindAsync, CancellationToken.None);
+				return FindAsync(host);
 			},
 			host);
 	}
 
 	/// <summary>
-	/// Runs the query that all measurements use.
+	/// Runs the query that all measurements use, the way that a tool does.
 	/// </summary>
-	/// <param name="loaded">The solution to search.</param>
+	/// <param name="host">The host of the solution.</param>
 	/// <returns>The result.</returns>
-	private static Task<TypeSearchResult> FindAsync(LoadedSolution loaded)
+	private static Task<TypeSearchResult> FindAsync(SolutionHost host)
 	{
-		return SolutionQueries.FindTypesAsync(loaded, "NoTypeHasThisName", exactOnly: true, maxResults: 50, CancellationToken.None);
+		return host.QueryAsync<FindQuery, TypeSearchResult>(default, CancellationToken.None);
+	}
+
+	/// <summary>
+	/// Gets the solution that a host has loaded, which stays valid for as long as nothing reloads it.
+	/// </summary>
+	/// <param name="host">The host of the solution.</param>
+	/// <returns>The solution.</returns>
+	private static Task<LoadedSolution> GetLoadedAsync(SolutionHost host)
+	{
+		return host.QueryAsync<LoadedQuery, LoadedSolution>(default, CancellationToken.None);
 	}
 
 	/// <summary>
@@ -132,7 +135,7 @@ internal static class FreshnessBenchmark
 		Func<SolutionHost, LoadedSolution, Task<TypeSearchResult>> query,
 		SolutionHost host)
 	{
-		LoadedSolution loaded = await host.QueryAsync(static loaded => Task.FromResult(loaded), CancellationToken.None);
+		LoadedSolution loaded = await GetLoadedAsync(host);
 
 		// The runtime replaces code that runs often with a faster version, but only after a while.
 		long warmUp = Stopwatch.GetTimestamp();
@@ -167,28 +170,14 @@ internal static class FreshnessBenchmark
 	}
 
 	/// <summary>
-	/// Represents a clock that only moves when the benchmark says so, which decides whether a query needs a check.
+	/// Represents a search for a type that doesn't exist, so that little else than the search itself is measured.
 	/// </summary>
-	private sealed class ManualTime : TimeProvider
+	private readonly record struct FindQuery : ISolutionQuery<TypeSearchResult>
 	{
-		private long _ticks;
-
 		/// <inheritdoc/>
-		public override long TimestampFrequency => TimeSpan.TicksPerSecond;
-
-		/// <summary>
-		/// Moves the clock.
-		/// </summary>
-		/// <param name="time">How far to move it.</param>
-		public void Advance(TimeSpan time)
+		public Task<TypeSearchResult> RunAsync(LoadedSolution loaded, CancellationToken cancellationToken)
 		{
-			_ticks += time.Ticks;
-		}
-
-		/// <inheritdoc/>
-		public override long GetTimestamp()
-		{
-			return _ticks;
+			return SolutionQueries.FindTypesAsync(loaded, "NoTypeHasThisName", exactOnly: true, maxResults: 50, cancellationToken);
 		}
 	}
 }

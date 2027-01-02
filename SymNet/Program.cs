@@ -40,13 +40,14 @@ internal static class Program
 
 		_ = builder.Logging.AddConsole(static options => options.LogToStandardErrorThreshold = LogLevel.Trace);
 
-		// Registered through a factory because the container only disposes objects that it creates.
-		_ = builder.Services.AddSingleton(_ => new SolutionHost(solutionPath));
+		// The tools are registered as an object because the SDK would otherwise create another one for every call. The container
+		// doesn't dispose what it didn't create, so this method does, after the server has stopped.
+		using SolutionHost solutionHost = new(solutionPath);
 
 		_ = builder.Services
 			.AddMcpServer(static options => options.ServerInstructions = SolutionTools.ServerInstructions)
 			.WithStdioServerTransport()
-			.WithTools<SolutionTools>(SolutionTools.SerializerOptions);
+			.WithTools(new SolutionTools(solutionHost), SolutionTools.SerializerOptions);
 
 		using IHost host = builder.Build();
 		await host.RunAsync();

@@ -1,6 +1,6 @@
 # JIT code generation
 
-These rules describe how RyuJIT compiles span loops, calls with structs, and throw helpers. They are one compiler's behavior, which changes between .NET releases, so confirm a claim with the disassembly of the method instead of reasoning it out. That includes whether a call is inlined, whether a bounds check is gone, and whether a change made any difference. The rules were measured on 2026-12-31 with .NET 11.0.1 on Windows x64, both in isolated `FullOpts` code and in `Tier1` code with a profile. They hold in both unless they say otherwise. That profile came from small test loops in which rare paths were almost never or never taken, not from the server.
+These rules describe how RyuJIT compiles span loops, calls with structs, static interface members, and throw helpers. They are one compiler's behavior, which changes between .NET releases, so confirm a claim with the disassembly of the method instead of reasoning it out. That includes whether a call is inlined, whether a bounds check is gone, and whether a change made any difference. The rules were measured on 2026-12-31 and 2027-01-01 with .NET 11.0.1 on Windows x64, both in isolated `FullOpts` code and in `Tier1` code with a profile. They hold in both unless they say otherwise. That profile came from small test loops in which rare paths were almost never or never taken, not from the server.
 
 ## Choose which code to look at
 
@@ -80,6 +80,14 @@ Consider moving a rarely executed branch into a `NoInlining` helper when measure
 ## Structs passed by reference
 
 Don't pass a struct or another local that a loop uses by `ref`, `in`, or `out` to a callee that isn't inlined. Taking its address makes the JIT keep it on the stack in the whole method, so every use loads or stores it, even on paths that never make the call. Give a rarely called helper the separate values instead, and use what it returns. A callee that is inlined is exempt, because no call needs the address then.
+
+## Static interface members
+
+Declare a `static abstract` or `static virtual` member in an interface without type parameters if generic code uses it in every call. An interface with type parameters can derive from that one and add the members that need them.
+
+All reference types share one compilation of a generic method. If `TQuery` is constrained to `IQuery<TResult>` and `TResult` is a reference type, the JIT doesn't resolve a static member such as `TQuery.IsSlow`, even though `TQuery` is a struct. Every call looks the member up and calls it through a pointer, and the branches that depend on it stay. It makes no difference whether the struct implements the member itself or the interface does. If the member comes from an interface without type parameters, the JIT treats a constant one as a constant and removes the branches.
+
+Instance members don't have this problem. A call through a type parameter that is constrained to structs is direct, can be inlined, and doesn't box the struct.
 
 ## Throw helpers
 

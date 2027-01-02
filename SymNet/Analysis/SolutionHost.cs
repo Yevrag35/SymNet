@@ -61,47 +61,57 @@ public sealed class SolutionHost : IDisposable
 	}
 
 	/// <summary>
-	/// Gets the projects of the solution, with everything that is known about problems and changed files, loading the solution
-	/// first if necessary.
-	/// </summary>
-	/// <remarks>
-	/// This always checks the files, even when the solution is known to be outdated, so that the list of changes is complete.
-	/// </remarks>
-	/// <param name="cancellationToken">The token that cancels waiting, loading, and checking the files.</param>
-	/// <returns>The overview.</returns>
-	/// <exception cref="AnalysisException">Thrown when the solution can't be loaded.</exception>
-	/// <exception cref="OperationCanceledException">Thrown when the operation is canceled.</exception>
-	public Task<SolutionOverview> GetOverviewAsync(CancellationToken cancellationToken)
-	{
-		return this.QueryAsync(
-			static loaded => Task.FromResult(SolutionQueries.GetOverview(loaded)),
-			alwaysCheck: true,
-			cancellationToken);
-	}
-
-	/// <summary>
-	/// Runs a query against the solution, loading the solution first if necessary.
+	/// Runs a query against the solution, loading the solution and checking its files first if necessary.
 	/// </summary>
 	/// <remarks>
 	/// The query always runs, whether or not files have changed.
 	/// </remarks>
+	/// <typeparam name="TQuery">The type of the query.</typeparam>
 	/// <typeparam name="TResult">The type of the query's result.</typeparam>
-	/// <param name="query">
-	/// The query to run. The solution that it receives is only valid until the query completes, so the result must not
-	/// refer to it.
-	/// </param>
-	/// <param name="cancellationToken">The token that cancels waiting, loading, and checking the files.</param>
+	/// <param name="query">The query to run.</param>
+	/// <param name="cancellationToken">The token that cancels waiting, loading, checking the files, and the query.</param>
 	/// <returns>The query's result.</returns>
 	/// <exception cref="AnalysisException">
-	/// Thrown when the solution can't be loaded, or by the query. In the second case, the message also says whether the reason
-	/// can be that the solution is outdated.
+	/// Thrown when the solution can't be loaded, or by the query, unless the query translates this exception to another one. If it
+	/// comes from the query, the message also says whether the reason can be that the solution is outdated.
 	/// </exception>
 	/// <exception cref="OperationCanceledException">Thrown when the operation is canceled.</exception>
-	public Task<TResult> QueryAsync<TResult>(
-		Func<LoadedSolution, Task<TResult>> query,
-		CancellationToken cancellationToken)
+	public async Task<TResult> QueryAsync<TQuery, TResult>(TQuery query, CancellationToken cancellationToken)
+		where TQuery : struct, ISolutionQuery<TResult>
 	{
-		return this.QueryAsync(query, alwaysCheck: false, cancellationToken);
+		// What counts is when the client asked. A check that starts while this waits for other queries is recent enough, so
+		// queries that arrive together share one.
+		long requestedAt = _time.GetTimestamp();
+		await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+		try
+		{
+			_current ??= await this.LoadAsync(cancellationToken).ConfigureAwait(false);
+			if (TQuery.ChecksEveryFile
+				|| (_current.Freshness != Freshness.Stale
+					&& (_checkedAt is not long checkedAt || _time.GetElapsedTime(checkedAt, requestedAt) >= MaxDetectionDelay)))
+			{
+				long startedAt = _time.GetTimestamp();
+				await _current.CheckFilesAsync(findAll: TQuery.ChecksEveryFile, cancellationToken).ConfigureAwait(false);
+				_checkedAt = startedAt;
+			}
+
+			try
+			{
+				return await query.RunAsync(_current, cancellationToken).ConfigureAwait(false);
+			}
+			catch (AnalysisException exception) when (_current.Freshness is Freshness freshness)
+			{
+				throw new AnalysisException($"{exception.Message} {Describe(freshness)}", exception);
+			}
+		}
+		catch (AnalysisException exception) when (TQuery.Translate(exception) is Exception translated)
+		{
+			throw translated;
+		}
+		finally
+		{
+			_ = _gate.Release();
+		}
 	}
 
 	/// <summary>
@@ -176,53 +186,5 @@ public sealed class SolutionHost : IDisposable
 		_checkedAt = null;
 
 		return LoadedSolution.LoadAsync(_solutionPath, cancellationToken);
-	}
-
-	/// <summary>
-	/// Checks the files of the solution if that is necessary, and then runs a query.
-	/// </summary>
-	/// <typeparam name="TResult">The type of the query's result.</typeparam>
-	/// <param name="query">The query to run.</param>
-	/// <param name="alwaysCheck">
-	/// Whether to check every file, even if a check just ran or the solution is already known to be outdated.
-	/// </param>
-	/// <param name="cancellationToken">The token that cancels waiting, loading, and checking the files.</param>
-	/// <returns>The query's result.</returns>
-	/// <exception cref="AnalysisException">Thrown when the solution can't be loaded, or by the query.</exception>
-	/// <exception cref="OperationCanceledException">Thrown when the operation is canceled.</exception>
-	private async Task<TResult> QueryAsync<TResult>(
-		Func<LoadedSolution, Task<TResult>> query,
-		bool alwaysCheck,
-		CancellationToken cancellationToken)
-	{
-		// What counts is when the client asked. A check that starts while this waits for other queries is recent enough, so
-		// queries that arrive together share one.
-		long requestedAt = _time.GetTimestamp();
-		await _gate.WaitAsync(cancellationToken).ConfigureAwait(false);
-		try
-		{
-			_current ??= await this.LoadAsync(cancellationToken).ConfigureAwait(false);
-			if (alwaysCheck
-				|| (_current.Freshness != Freshness.Stale
-					&& (_checkedAt is not long checkedAt || _time.GetElapsedTime(checkedAt, requestedAt) >= MaxDetectionDelay)))
-			{
-				long startedAt = _time.GetTimestamp();
-				await _current.CheckFilesAsync(findAll: alwaysCheck, cancellationToken).ConfigureAwait(false);
-				_checkedAt = startedAt;
-			}
-
-			try
-			{
-				return await query(_current).ConfigureAwait(false);
-			}
-			catch (AnalysisException exception) when (_current.Freshness is Freshness freshness)
-			{
-				throw new AnalysisException($"{exception.Message} {Describe(freshness)}", exception);
-			}
-		}
-		finally
-		{
-			_ = _gate.Release();
-		}
 	}
 }

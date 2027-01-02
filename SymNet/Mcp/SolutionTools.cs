@@ -15,7 +15,7 @@ namespace SymNet.Mcp;
 /// The descriptions in the attributes are sent to the client. They are what a model reads to choose a tool and fill in
 /// its arguments.
 /// </remarks>
-public sealed class SolutionTools
+public sealed partial class SolutionTools
 {
 	/// <summary>
 	/// The guidance that a client receives about the server as a whole when it connects.
@@ -91,8 +91,8 @@ public sealed class SolutionTools
 		[Description("Whether to return only the types whose own declaration names the requested type. This leaves out types that get it from a base class or through another interface, which totalImplementations still counts.")] bool directOnly = false,
 		[Description("The highest number of types to return. Compare totalImplementations, or totalDirect if directOnly is true, to see whether any were left out.")] int maxResults = 50)
 	{
-		return this.QueryAsync(
-			loaded => SolutionQueries.FindImplementationsAsync(loaded, typeId, directOnly, maxResults, cancellationToken),
+		return _host.QueryAsync<FindImplementationsQuery, ImplementationsResult>(
+			new(typeId, directOnly, maxResults),
 			cancellationToken);
 	}
 
@@ -121,9 +121,7 @@ public sealed class SolutionTools
 		[Description("The only kind of member to find. Method includes explicit interface implementations and finalizers, Property includes indexers, Operator includes conversions, and Field includes constants and enum members.")] MemberKind? kind = null,
 		[Description("The highest number of members to return. Compare totalMatches to see whether any were left out.")] int maxResults = 50)
 	{
-		return this.QueryAsync(
-			loaded => SolutionQueries.FindMembersAsync(loaded, name, kind, maxResults, cancellationToken),
-			cancellationToken);
+		return _host.QueryAsync<FindMembersQuery, MemberSearchResult>(new(name, kind, maxResults), cancellationToken);
 	}
 
 	/// <summary>
@@ -167,8 +165,8 @@ public sealed class SolutionTools
 		[Description("The highest number of references, and of unresolved uses, to return. Compare the totals to see whether any were left out.")] int maxResults = 50,
 		[Description("Whether to also look for uses of the name that the compiler can't resolve. This takes longer.")] bool includeUnresolved = false)
 	{
-		return this.QueryAsync(
-			loaded => SolutionQueries.FindReferencesAsync(loaded, symbolId, maxResults, includeUnresolved, cancellationToken),
+		return _host.QueryAsync<FindReferencesQuery, ReferencesResult>(
+			new(symbolId, maxResults, includeUnresolved),
 			cancellationToken);
 	}
 
@@ -197,9 +195,7 @@ public sealed class SolutionTools
 		[Description("Whether to find only the types whose whole simple name is the given text, still ignoring case. The totals then count only those.")] bool exactOnly = false,
 		[Description("The highest number of types to return. Compare totalMatches to see whether any were left out.")] int maxResults = 50)
 	{
-		return this.QueryAsync(
-			loaded => SolutionQueries.FindTypesAsync(loaded, name, exactOnly, maxResults, cancellationToken),
-			cancellationToken);
+		return _host.QueryAsync<FindTypesQuery, TypeSearchResult>(new(name, exactOnly, maxResults), cancellationToken);
 	}
 
 	/// <summary>
@@ -238,9 +234,7 @@ public sealed class SolutionTools
 		CancellationToken cancellationToken,
 		[Description("Whether to also return the comment as XML, for when the plain text isn't enough, such as to see its markup. If the compiler ignores the comment because its XML is malformed, this returns the source text of every part of it instead, which shows what to fix.")] bool includeXml = false)
 	{
-		return this.QueryAsync(
-			loaded => SolutionQueries.GetDocumentationAsync(loaded, symbolId, includeXml, cancellationToken),
-			cancellationToken);
+		return _host.QueryAsync<GetDocumentationQuery, DocumentationResult>(new(symbolId, includeXml), cancellationToken);
 	}
 
 	/// <summary>
@@ -262,9 +256,7 @@ public sealed class SolutionTools
 		[Description("The type's id object, copied unchanged from a find_types or find_implementations result.")] SymbolIdentity typeId,
 		CancellationToken cancellationToken)
 	{
-		return this.QueryAsync(
-			loaded => SolutionQueries.GetTypeMembersAsync(loaded, typeId, cancellationToken),
-			cancellationToken);
+		return _host.QueryAsync<GetTypeMembersQuery, TypeMembersResult>(new(typeId), cancellationToken);
 	}
 
 	/// <summary>
@@ -289,7 +281,7 @@ public sealed class SolutionTools
 		""")]
 	public Task<SolutionOverview> ListProjectsAsync(CancellationToken cancellationToken)
 	{
-		return TranslateFailuresAsync(() => _host.GetOverviewAsync(cancellationToken));
+		return _host.QueryAsync<ListProjectsQuery, SolutionOverview>(default, cancellationToken);
 	}
 
 	/// <summary>
@@ -306,14 +298,32 @@ public sealed class SolutionTools
 		and everything that was known about changed files. If it fails, the old one stays in use. IDs stay valid as long as
 		what they identify still exists. Returns the same information as list_projects.
 		""")]
-	public Task<SolutionOverview> ReloadSolutionAsync(CancellationToken cancellationToken)
+	public async Task<SolutionOverview> ReloadSolutionAsync(CancellationToken cancellationToken)
 	{
-		return TranslateFailuresAsync(async () =>
+		try
 		{
 			await _host.ReloadAsync(cancellationToken).ConfigureAwait(false);
+		}
+		catch (AnalysisException exception)
+		{
+			throw CreateMcpException(exception);
+		}
 
-			return await _host.GetOverviewAsync(cancellationToken).ConfigureAwait(false);
-		});
+		return await this.ListProjectsAsync(cancellationToken).ConfigureAwait(false);
+	}
+
+	/// <summary>
+	/// Creates the exception that passes the message of an expected failure on to the client.
+	/// </summary>
+	/// <remarks>
+	/// The MCP SDK only shows the client the message of an <see cref="McpException"/>. It replaces the message of any
+	/// other exception with generic text.
+	/// </remarks>
+	/// <param name="exception">The failure.</param>
+	/// <returns>The exception to throw.</returns>
+	private static McpException CreateMcpException(AnalysisException exception)
+	{
+		return new McpException(exception.Message, exception);
 	}
 
 	/// <summary>
@@ -333,43 +343,5 @@ public sealed class SolutionTools
 		options.Converters.Insert(0, new ReferenceUsageConverter());
 
 		return options;
-	}
-
-	/// <summary>
-	/// Runs a query against the solution.
-	/// </summary>
-	/// <typeparam name="TResult">The type of the query's result.</typeparam>
-	/// <param name="query">The query to run.</param>
-	/// <param name="cancellationToken">The token that cancels the query.</param>
-	/// <returns>The query's result.</returns>
-	/// <exception cref="McpException">Thrown when the query fails for a reason that the client can act on.</exception>
-	private Task<TResult> QueryAsync<TResult>(
-		Func<LoadedSolution, Task<TResult>> query,
-		CancellationToken cancellationToken)
-	{
-		return TranslateFailuresAsync(() => _host.QueryAsync(query, cancellationToken));
-	}
-
-	/// <summary>
-	/// Runs an operation and passes the message of an expected failure on to the client.
-	/// </summary>
-	/// <remarks>
-	/// The MCP SDK only shows the client the message of an <see cref="McpException"/>. It replaces the message of any
-	/// other exception with generic text.
-	/// </remarks>
-	/// <typeparam name="TResult">The type of the operation's result.</typeparam>
-	/// <param name="operation">The operation to run.</param>
-	/// <returns>The operation's result.</returns>
-	/// <exception cref="McpException">Thrown when the operation fails for a reason that the client can act on.</exception>
-	private static async Task<TResult> TranslateFailuresAsync<TResult>(Func<Task<TResult>> operation)
-	{
-		try
-		{
-			return await operation().ConfigureAwait(false);
-		}
-		catch (AnalysisException exception)
-		{
-			throw new McpException(exception.Message, exception);
-		}
 	}
 }
