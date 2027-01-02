@@ -71,7 +71,10 @@ internal sealed partial class SnapshotFiles
 				if (reference is PortableExecutableReference { FilePath: string path } && IsInside(path, solutionFolder))
 				{
 					// There can be many, and they can be large, so a write counts as a change without comparing the content.
-					this.TrackInput(path, isKnownInput: true, includeContent: false);
+					_ = this.TrackInput(path, isKnownInput: true, includeContent: false);
+
+					// Roslyn only reads the documentation of an assembly when something first asks for it, which can be long after this.
+					_ = this.TrackInput(Path.ChangeExtension(path, ".xml"), isKnownInput: true, includeContent: false);
 				}
 			}
 		}

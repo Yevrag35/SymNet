@@ -1,0 +1,967 @@
+using System.Collections.Immutable;
+using System.Xml.Linq;
+using Microsoft.CodeAnalysis;
+using Microsoft.CodeAnalysis.CSharp;
+using Microsoft.CodeAnalysis.CSharp.Syntax;
+
+namespace SymNet.Analysis;
+
+public static partial class SolutionQueries
+{
+	/// <summary>
+	/// Gets the compilations of a project and of all projects that it refers to, directly or through others.
+	/// </summary>
+	/// <param name="solution">The solution.</param>
+	/// <param name="project">The project.</param>
+	/// <param name="cancellationToken">The token that cancels compiling, which loading the solution has normally done already.</param>
+	/// <returns>The compilations by the project that each is from.</returns>
+	private static async Task<Dictionary<ProjectId, CSharpCompilation>> GetReferencedCompilationsAsync(
+		Solution solution,
+		Project project,
+		CancellationToken cancellationToken)
+	{
+		Dictionary<ProjectId, CSharpCompilation> compilations = [];
+		await AddAsync(project).ConfigureAwait(false);
+		foreach (ProjectId id in solution.GetProjectDependencyGraph().GetProjectsThatThisProjectTransitivelyDependsOn(project.Id))
+		{
+			await AddAsync(solution.GetProject(id)!).ConfigureAwait(false);
+		}
+
+		return compilations;
+
+		async Task AddAsync(Project referenced)
+		{
+			if (await referenced.GetCompilationAsync(cancellationToken).ConfigureAwait(false) is CSharpCompilation compilation)
+			{
+				compilations.Add(referenced.Id, compilation);
+			}
+		}
+	}
+
+	/// <summary>
+	/// Provides the documentation that the comments of one answer inherit.
+	/// </summary>
+	/// <remarks>
+	/// <para>
+	/// A source is expanded as the type or the member that the hierarchy has, with its type arguments. For a class that derives from
+	/// <c>Box&lt;int&gt;</c>, that is <c>Box&lt;int&gt;</c> and not its definition. So what <c>Box&lt;T&gt;</c> itself derives from
+	/// has the right type arguments too, however many types are in between.
+	/// </para>
+	/// <para>
+	/// The path has each type and member that is being expanded, and only those close a cycle. Everything that is finished is kept and
+	/// used again, so referring to the same source twice is neither a problem nor slow.
+	/// </para>
+	/// </remarks>
+	private sealed class InheritanceResolver
+	{
+		private static readonly SymbolDisplayFormat s_typeArgumentFormat = new(
+			typeQualificationStyle: SymbolDisplayTypeQualificationStyle.NameOnly,
+			genericsOptions: SymbolDisplayGenericsOptions.IncludeTypeParameters,
+			miscellaneousOptions: SymbolDisplayMiscellaneousOptions.IncludeNullableReferenceTypeModifier
+				| SymbolDisplayMiscellaneousOptions.UseSpecialTypes);
+
+		private readonly CancellationToken _cancellationToken;
+		private readonly Dictionary<ProjectId, CSharpCompilation> _compilations;
+		private readonly CrefResolver _crefs;
+		private readonly Dictionary<ISymbol, InheritableComment> _finished = new(SymbolEqualityComparer.Default);
+		private readonly SymbolKeys _keys;
+		private readonly HashSet<SymbolKey> _path = [];
+		private readonly Solution _solution;
+
+		/// <summary>
+		/// Initializes a new <see cref="InheritanceResolver"/> instance for an answer.
+		/// </summary>
+		/// <param name="solution">The solution.</param>
+		/// <param name="compilations">The compilations of every project that can declare something to inherit from.</param>
+		/// <param name="keys">The identities of the symbols that the query knows.</param>
+		/// <param name="crefs">What finds out what the crefs in inherited comments refer to.</param>
+		/// <param name="cancellationToken">The token that cancels the query.</param>
+		public InheritanceResolver(
+			Solution solution,
+			Dictionary<ProjectId, CSharpCompilation> compilations,
+			SymbolKeys keys,
+			CrefResolver crefs,
+			CancellationToken cancellationToken)
+		{
+			_cancellationToken = cancellationToken;
+			_compilations = compilations;
+			_crefs = crefs;
+			_keys = keys;
+			_solution = solution;
+		}
+
+		/// <summary>
+		/// Adds what the comment of a type or a member inherits to it.
+		/// </summary>
+		/// <param name="symbol">The definition of the type or the member, which can be an extension block.</param>
+		/// <param name="compilation">The compilation that declares it.</param>
+		/// <param name="content">
+		/// The comment, whose crefs are resolved. Each element that stands for inherited documentation is replaced by that, or removed
+		/// if there is none.
+		/// </param>
+		/// <returns>The comment, with the problems and conflicts that came up.</returns>
+		public InheritableComment Expand(ISymbol symbol, CSharpCompilation compilation, XElement content)
+		{
+			InheritableComment comment = new() { Content = content };
+			SymbolKey key = _keys.Get(symbol);
+			_ = _path.Add(key);
+			this.ReplaceInheritdocs(new Inheritor(symbol, compilation, comment, content, TypeArguments: null, IsRequested: true));
+			_ = _path.Remove(key);
+
+			return comment;
+		}
+
+		/// <summary>
+		/// Adds the conflicts of a source to those of a comment that inherits from it.
+		/// </summary>
+		/// <param name="comment">The comment that inherits.</param>
+		/// <param name="source">The comment that it inherits from.</param>
+		/// <param name="names">The names to change.</param>
+		private static void AddConflicts(
+			InheritableComment comment,
+			InheritableComment source,
+			DocumentationInheritance.NameChanges names)
+		{
+			foreach ((CrefTarget candidate, XElement content) in source.Conflicts ?? [])
+			{
+				comment.AddConflict(candidate, DocumentationInheritance.Copy(content, origin: null, names, inheriting: null));
+			}
+		}
+
+		/// <summary>
+		/// Finds the names that are different in two lists.
+		/// </summary>
+		/// <typeparam name="T">The type of the symbols that have the names.</typeparam>
+		/// <param name="source">The parameters or type parameters of the member to inherit from.</param>
+		/// <param name="inheriting">Those of the member that inherits, in the same order.</param>
+		/// <returns>The new names by the old ones, or <see langword="null"/> if all of them are the same.</returns>
+		private static Dictionary<string, string>? CompareNames<T>(ImmutableArray<T> source, ImmutableArray<T> inheriting)
+			where T : ISymbol
+		{
+			Dictionary<string, string>? names = null;
+			for (int i = 0; i < source.Length && i < inheriting.Length; i++)
+			{
+				if (source[i].Name != inheriting[i].Name)
+				{
+					names ??= new Dictionary<string, string>(StringComparer.Ordinal);
+					_ = names.TryAdd(source[i].Name, inheriting[i].Name);
+				}
+			}
+
+			return names;
+		}
+
+		/// <summary>
+		/// Describes what an ambiguous cref can mean.
+		/// </summary>
+		/// <param name="candidates">The types or members.</param>
+		/// <returns>Their documentation IDs, with what else an identity needs.</returns>
+		private static string DescribeCandidates(IReadOnlyList<ReferenceCandidate> candidates)
+		{
+			string[] descriptions = new string[candidates.Count];
+			for (int i = 0; i < descriptions.Length; i++)
+			{
+				descriptions[i] = candidates[i].Id is SymbolIdentity id
+					? $"{id.DocumentationId} in {id.SourceFile ?? id.Project.ToString()}"
+					: candidates[i].DocumentationId!;
+			}
+
+			return string.Join(", ", descriptions);
+		}
+
+		/// <summary>
+		/// Finds the constructor of a type that has the same parameter types as another constructor.
+		/// </summary>
+		/// <param name="type">The type.</param>
+		/// <param name="constructor">The constructor of a derived class.</param>
+		/// <returns>The constructor, or <see langword="null"/> if the type has none like that.</returns>
+		private static IMethodSymbol? FindConstructor(INamedTypeSymbol type, IMethodSymbol constructor)
+		{
+			foreach (IMethodSymbol candidate in type.InstanceConstructors)
+			{
+				bool isSame = candidate.Parameters.Length == constructor.Parameters.Length;
+				for (int i = 0; isSame && i < candidate.Parameters.Length; i++)
+				{
+					isSame = candidate.Parameters[i].RefKind == constructor.Parameters[i].RefKind
+						&& SymbolEqualityComparer.Default.Equals(candidate.Parameters[i].Type, constructor.Parameters[i].Type);
+				}
+
+				if (isSame)
+				{
+					return candidate;
+				}
+			}
+
+			return null;
+		}
+
+		/// <summary>
+		/// Gets the base class of a type, if it says anything about that type.
+		/// </summary>
+		/// <param name="type">The type.</param>
+		/// <returns>
+		/// The base class, or <see langword="null"/> if there is none or every type of the same kind has it, such as
+		/// <see cref="object"/>.
+		/// </returns>
+		private static INamedTypeSymbol? GetBaseClass(INamedTypeSymbol type)
+		{
+			return type.BaseType is INamedTypeSymbol
+			{
+				SpecialType: not (SpecialType.System_Object
+					or SpecialType.System_ValueType
+					or SpecialType.System_Enum
+					or SpecialType.System_Delegate
+					or SpecialType.System_MulticastDelegate)
+			} baseClass ? baseClass : null;
+		}
+
+		/// <summary>
+		/// Gets the interface members that a member implements without naming them.
+		/// </summary>
+		/// <remarks>
+		/// Only the interfaces of the type that declares the member count. A derived class can use the member for other interfaces, but
+		/// that says nothing about the member itself.
+		/// </remarks>
+		/// <param name="member">The member.</param>
+		/// <returns>The interface members, in no particular order.</returns>
+		private static OneOrListOf<ISymbol> GetImplementedMembers(ISymbol member)
+		{
+			OneOrListOf<ISymbol> implemented = default;
+			INamedTypeSymbol type = member.ContainingType;
+			if (type.TypeKind is not (TypeKind.Class or TypeKind.Struct))
+			{
+				return implemented;
+			}
+
+			foreach (INamedTypeSymbol candidate in type.AllInterfaces)
+			{
+				// The members of a generic interface with type arguments are only created for the few that have the name.
+				if (candidate.OriginalDefinition.GetMembers(member.Name).IsEmpty)
+				{
+					continue;
+				}
+
+				foreach (ISymbol interfaceMember in candidate.GetMembers(member.Name))
+				{
+					if (type.FindImplementationForInterfaceMember(interfaceMember) is ISymbol implementation
+						&& SymbolEqualityComparer.Default.Equals(implementation.OriginalDefinition, member.OriginalDefinition))
+					{
+						implemented = implemented.Add(interfaceMember);
+					}
+				}
+			}
+
+			return implemented;
+		}
+
+		/// <summary>
+		/// Gets the interfaces of a type that say something about it.
+		/// </summary>
+		/// <param name="type">The type.</param>
+		/// <returns>
+		/// The interfaces, in no particular order. They don't include those that every type of the same kind has, such as the one that
+		/// the compiler adds to a record.
+		/// </returns>
+		private static OneOrListOf<ISymbol> GetInterfaces(INamedTypeSymbol type)
+		{
+			OneOrListOf<ISymbol> interfaces = default;
+			if (type.TypeKind is TypeKind.Enum or TypeKind.Delegate)
+			{
+				return interfaces;
+			}
+
+			foreach (INamedTypeSymbol candidate in type.AllInterfaces)
+			{
+				bool isAdded = type.IsRecord
+					&& candidate is { Name: "IEquatable", TypeArguments: [ITypeSymbol argument], ContainingNamespace.Name: "System" }
+					&& SymbolEqualityComparer.Default.Equals(argument, type);
+				if (!isAdded)
+				{
+					interfaces = interfaces.Add(candidate);
+				}
+			}
+
+			return interfaces;
+		}
+
+		/// <summary>
+		/// Gets the names of the parameters that the comment of a type or a member can describe.
+		/// </summary>
+		/// <param name="symbol">The type or the member.</param>
+		/// <param name="cancellationToken">The token that cancels the query.</param>
+		/// <returns>The names.</returns>
+		private static string[] GetParameterNames(ISymbol symbol, CancellationToken cancellationToken)
+		{
+			ImmutableArray<IParameterSymbol> parameters = GetParameters(symbol);
+			if (symbol is INamedTypeSymbol type)
+			{
+				if (type is { TypeKind: TypeKind.Extension, ExtensionParameter: IParameterSymbol receiver })
+				{
+					return [receiver.Name];
+				}
+
+				parameters = type.DelegateInvokeMethod?.Parameters ?? [];
+				foreach (IMethodSymbol constructor in type.InstanceConstructors)
+				{
+					if (IsPrimaryConstructor(constructor, cancellationToken))
+					{
+						parameters = constructor.Parameters;
+					}
+				}
+			}
+
+			string[] names = new string[parameters.Length];
+			for (int i = 0; i < names.Length; i++)
+			{
+				names[i] = parameters[i].Name;
+			}
+
+			return names;
+		}
+
+		/// <summary>
+		/// Gets the parameters of a member.
+		/// </summary>
+		/// <param name="symbol">The member, or a type, which has none.</param>
+		/// <returns>The parameters.</returns>
+		private static ImmutableArray<IParameterSymbol> GetParameters(ISymbol symbol)
+		{
+			return (symbol as IMethodSymbol)?.Parameters ?? (symbol as IPropertySymbol)?.Parameters ?? [];
+		}
+
+		/// <summary>
+		/// Gets what a type or a member can inherit from, from what is nearest to what is used last.
+		/// </summary>
+		/// <param name="symbol">The type or the member, with its type arguments.</param>
+		/// <param name="cancellationToken">The token that cancels the query.</param>
+		/// <returns>
+		/// The types or members for each rank. Nothing orders those of the same rank, and Roslyn's order for them isn't always the
+		/// same.
+		/// </returns>
+		private static IEnumerable<OneOrListOf<ISymbol>> GetRanks(ISymbol symbol, CancellationToken cancellationToken)
+		{
+			INamedTypeSymbol? type = symbol as INamedTypeSymbol;
+			if (symbol is IMethodSymbol { MethodKind: MethodKind.Constructor } constructor)
+			{
+				for (INamedTypeSymbol? current = GetBaseClass(symbol.ContainingType);
+					current is not null;
+					current = GetBaseClass(current))
+				{
+					if (FindConstructor(current, constructor) is IMethodSymbol candidate)
+					{
+						yield return default(OneOrListOf<ISymbol>).Add(candidate);
+					}
+				}
+
+				// The comment is in front of the type, so it stands for what the type inherits too.
+				type = IsPrimaryConstructor(constructor, cancellationToken) ? symbol.ContainingType : null;
+			}
+
+			if (type is not null)
+			{
+				for (INamedTypeSymbol? current = GetBaseClass(type); current is not null; current = GetBaseClass(current))
+				{
+					yield return default(OneOrListOf<ISymbol>).Add(current);
+				}
+
+				yield return GetInterfaces(type);
+			}
+			else if (symbol is IMethodSymbol { MethodKind: not MethodKind.Constructor } or IPropertySymbol or IEventSymbol)
+			{
+				if (GetOverriddenMember(symbol) is ISymbol overridden)
+				{
+					yield return default(OneOrListOf<ISymbol>).Add(overridden);
+				}
+
+				OneOrListOf<ISymbol> named = default;
+				foreach (ISymbol interfaceMember in GetExplicitImplementations(symbol))
+				{
+					named = named.Add(interfaceMember);
+				}
+
+				yield return named;
+				yield return GetImplementedMembers(symbol);
+			}
+		}
+
+		/// <summary>
+		/// Gets the names to change if a comment inherits from what its type or member derives from, overrides, or implements.
+		/// </summary>
+		/// <param name="inheriting">The type or the member that inherits.</param>
+		/// <param name="source">What it inherits from, whose comment already has the type arguments.</param>
+		/// <param name="cancellationToken">The token that cancels the query.</param>
+		/// <returns>The names.</returns>
+		private static DocumentationInheritance.NameChanges GetRelatedNames(
+			ISymbol inheriting,
+			ISymbol source,
+			CancellationToken cancellationToken)
+		{
+			if (source is INamedTypeSymbol)
+			{
+				return new DocumentationInheritance.NameChanges
+				{
+					KnownParameters = GetParameterNames(inheriting, cancellationToken),
+					KnownTypeParameters = GetTypeParameterNames(inheriting, cancellationToken),
+				};
+			}
+
+			return new DocumentationInheritance.NameChanges
+			{
+				Parameters = CompareNames(GetParameters(source), GetParameters(inheriting)),
+				TypeParameters = CompareNames(
+					(source as IMethodSymbol)?.TypeParameters ?? [],
+					(inheriting as IMethodSymbol)?.TypeParameters ?? []),
+			};
+		}
+
+		/// <summary>
+		/// Gets what the type parameters around a type or a member stand for.
+		/// </summary>
+		/// <param name="symbol">The type or the member.</param>
+		/// <returns>
+		/// The type arguments by the names of the type parameters, or <see langword="null"/> if <paramref name="symbol"/> is a
+		/// definition.
+		/// </returns>
+		private static Dictionary<string, (string Name, bool IsTypeParameter)>? GetTypeArguments(ISymbol symbol)
+		{
+			if (SymbolEqualityComparer.Default.Equals(symbol, symbol.OriginalDefinition))
+			{
+				return null;
+			}
+
+			Dictionary<string, (string Name, bool IsTypeParameter)> arguments = new(StringComparer.Ordinal);
+			ImmutableArray<ITypeParameterSymbol> hiding = (symbol as IMethodSymbol)?.TypeParameters ?? [];
+			INamedTypeSymbol? type = symbol as INamedTypeSymbol ?? symbol.ContainingType;
+			for (; type is not null; type = type.ContainingType)
+			{
+				for (int i = 0; i < type.TypeParameters.Length; i++)
+				{
+					string name = type.TypeParameters[i].Name;
+					bool isHidden = false;
+					foreach (ITypeParameterSymbol inner in hiding)
+					{
+						isHidden |= inner.Name == name;
+					}
+
+					if (!isHidden)
+					{
+						ITypeSymbol argument = type.TypeArguments[i];
+						_ = arguments.TryAdd(name, (argument.ToDisplayString(s_typeArgumentFormat), argument is ITypeParameterSymbol));
+					}
+				}
+			}
+
+			return arguments;
+		}
+
+		/// <summary>
+		/// Gets the names of the type parameters that the comment of a type or a member can describe.
+		/// </summary>
+		/// <param name="symbol">The type or the member.</param>
+		/// <param name="cancellationToken">The token that cancels the query.</param>
+		/// <returns>The names, which for a type with type arguments are those of the type parameters among them.</returns>
+		private static List<string> GetTypeParameterNames(ISymbol symbol, CancellationToken cancellationToken)
+		{
+			symbol = IsPrimaryConstructor(symbol, cancellationToken) ? symbol.ContainingType : symbol;
+			ImmutableArray<ITypeSymbol> arguments =
+				(symbol as INamedTypeSymbol)?.TypeArguments ?? (symbol as IMethodSymbol)?.TypeArguments ?? [];
+			List<string> names = [];
+			foreach (ITypeSymbol argument in arguments)
+			{
+				if (argument is ITypeParameterSymbol)
+				{
+					names.Add(argument.Name);
+				}
+			}
+
+			return names;
+		}
+
+		/// <summary>
+		/// Determines whether the interface of one source inherits from that of another.
+		/// </summary>
+		/// <param name="source">The first interface, or a member of it.</param>
+		/// <param name="other">The second interface, or a member of it.</param>
+		/// <returns><see langword="true"/> if it does; otherwise, <see langword="false"/>.</returns>
+		private static bool IsMoreSpecific(ISymbol source, ISymbol other)
+		{
+			INamedTypeSymbol type = source as INamedTypeSymbol ?? source.ContainingType;
+			INamedTypeSymbol otherType = other as INamedTypeSymbol ?? other.ContainingType;
+
+			return type.AllInterfaces.Contains(otherType, SymbolEqualityComparer.Default);
+		}
+
+		/// <summary>
+		/// Determines whether a symbol is a constructor whose comment is that of its type.
+		/// </summary>
+		/// <param name="symbol">The symbol.</param>
+		/// <param name="cancellationToken">The token that cancels the query.</param>
+		/// <returns><see langword="true"/> if it is a primary constructor; otherwise, <see langword="false"/>.</returns>
+		private static bool IsPrimaryConstructor(ISymbol symbol, CancellationToken cancellationToken)
+		{
+			return symbol is IMethodSymbol { MethodKind: MethodKind.Constructor, DeclaringSyntaxReferences: [SyntaxReference reference] }
+				&& reference.GetSyntax(cancellationToken) is TypeDeclarationSyntax;
+		}
+
+		/// <summary>
+		/// Adds a problem that explains why an element of a comment adds nothing.
+		/// </summary>
+		/// <param name="inheritor">The comment that has the element.</param>
+		/// <param name="reason">The rest of the sentence after the word because.</param>
+		private void AddProblem(Inheritor inheritor, string reason)
+		{
+			string owner = inheritor.Symbol is INamedTypeSymbol { TypeKind: TypeKind.Extension }
+				? "the extension block around the member"
+				: this.Describe(inheritor.Symbol);
+			inheritor.Comment.AddProblem($"The inheritdoc in the comment of {owner} adds nothing, because {reason}");
+		}
+
+		/// <summary>
+		/// Compares two sources by what tells them apart, which doesn't depend on how the solution was loaded.
+		/// </summary>
+		/// <param name="x">The first source.</param>
+		/// <param name="y">The second source.</param>
+		/// <returns>A negative number if the first one comes first, a positive number if it comes last, or zero.</returns>
+		private int CompareSources(ISymbol x, ISymbol y)
+		{
+			SymbolKey xKey = _keys.Get(x);
+			SymbolKey yKey = _keys.Get(y);
+			int result = string.CompareOrdinal(xKey.DocumentationId, yKey.DocumentationId);
+			if (result == 0)
+			{
+				result = string.CompareOrdinal(xKey.Project?.ToString(), yKey.Project?.ToString());
+			}
+
+			if (result == 0)
+			{
+				result = string.CompareOrdinal(xKey.SourceFile, yKey.SourceFile);
+			}
+
+			// What is left are the type arguments, because a type can have the same interface several times.
+			return result != 0 ? result : string.CompareOrdinal(x.ToDisplayString(), y.ToDisplayString());
+		}
+
+		/// <summary>
+		/// Gets the name of a type or a member for a message.
+		/// </summary>
+		/// <param name="symbol">The type or the member, which isn't an extension block.</param>
+		/// <returns>The name with its namespace and the types of its parameters.</returns>
+		private string Describe(ISymbol symbol)
+		{
+			return _crefs.GetTarget(symbol).FullName;
+		}
+
+		/// <summary>
+		/// Gets the comment of a type or a member to inherit from, with what it inherits itself.
+		/// </summary>
+		/// <param name="symbol">The type or the member, with its type arguments.</param>
+		/// <param name="compilation">The compilation of the comment that inherits.</param>
+		/// <returns>The comment, or <see langword="null"/> if it depends on the comment that inherits.</returns>
+		private InheritableComment? GetSource(ISymbol symbol, CSharpCompilation compilation)
+		{
+			if (_finished.TryGetValue(symbol, out InheritableComment? comment))
+			{
+				return comment;
+			}
+
+			_cancellationToken.ThrowIfCancellationRequested();
+			if (!RuntimeHelpers.TryEnsureSufficientExecutionStack())
+			{
+				// Each comment can name the next one, and nothing limits how many do.
+				comment = new InheritableComment();
+				comment.AddProblem(
+					$"Nothing is inherited from {this.Describe(symbol)}, because too many comments inherit from each other.");
+
+				return comment;
+			}
+
+			SymbolKey key = _keys.Get(symbol);
+			if (!_path.Add(key))
+			{
+				return null;
+			}
+
+			comment = this.ReadSource(symbol, compilation);
+			_ = _path.Remove(key);
+			_finished.Add(symbol, comment);
+
+			return comment;
+		}
+
+		/// <summary>
+		/// Gets the comments of one rank that a comment can inherit from.
+		/// </summary>
+		/// <param name="inheritor">The comment that inherits, which the problems of the others are added to.</param>
+		/// <param name="rank">The types or members of the rank.</param>
+		/// <param name="isExplained">
+		/// Set to <see langword="true"/> if a problem says why one of them has no documentation; otherwise, it stays the same.
+		/// </param>
+		/// <returns>
+		/// Those that have documentation, in an order that is always the same. An interface that another one of them inherits from
+		/// isn't included.
+		/// </returns>
+		private List<(ISymbol Symbol, InheritableComment Comment)> GetSources(
+			Inheritor inheritor,
+			OneOrListOf<ISymbol> rank,
+			ref bool isExplained)
+		{
+			List<(ISymbol Symbol, InheritableComment Comment)> candidates = new(rank.Count);
+			foreach (ISymbol symbol in rank)
+			{
+				if (this.GetSource(symbol, inheritor.Compilation) is InheritableComment comment)
+				{
+					candidates.Add((symbol, comment));
+				}
+				else if (!inheritor.IsImplicit)
+				{
+					this.AddProblem(inheritor, $"the documentation of {this.Describe(symbol)} depends on it in turn.");
+					isExplained = true;
+				}
+			}
+
+			if (candidates.Count > 1)
+			{
+				candidates.Sort((x, y) => this.CompareSources(x.Symbol, y.Symbol));
+			}
+
+			List<(ISymbol Symbol, InheritableComment Comment)> sources = new(candidates.Count);
+			foreach ((ISymbol symbol, InheritableComment comment) in candidates)
+			{
+				bool isHidden = false;
+				foreach ((ISymbol other, InheritableComment otherComment) in candidates)
+				{
+					isHidden |= otherComment.IsDocumented && IsMoreSpecific(other, symbol);
+				}
+
+				if (isHidden)
+				{
+					continue;
+				}
+
+				inheritor.Comment.AddProblems(comment);
+				isExplained |= comment.Problems is not null;
+				if (comment.IsDocumented)
+				{
+					sources.Add((symbol, comment));
+				}
+			}
+
+			return sources;
+		}
+
+		/// <summary>
+		/// Gets what a comment inherits from a type or a member that it names.
+		/// </summary>
+		/// <param name="inheritor">The comment that inherits, which problems and conflicts are added to.</param>
+		/// <param name="cref">The attribute that names the type or the member.</param>
+		/// <returns>The parts to inherit, or <see langword="null"/> if there is nothing to inherit.</returns>
+		private XElement? InheritFromCref(Inheritor inheritor, XAttribute cref)
+		{
+			if (cref.Annotation<CrefTarget>() is not CrefTarget target)
+			{
+				this.AddProblem(inheritor, $"its cref '{CrefResolver.GetWrittenText(cref)}' doesn't refer to a type or a member.");
+
+				return null;
+			}
+
+			if (target.IsAmbiguous)
+			{
+				this.AddProblem(inheritor, $"its cref is ambiguous. It can mean {DescribeCandidates(target.Candidates)}.");
+
+				return null;
+			}
+
+			if (this.GetSource(target.Symbol, inheritor.Compilation) is not InheritableComment source)
+			{
+				this.AddProblem(inheritor, $"the documentation of {target.FullName} depends on it in turn.");
+
+				return null;
+			}
+
+			DocumentationInheritance.NameChanges names = new()
+			{
+				KnownParameters = GetParameterNames(inheritor.Symbol, _cancellationToken),
+				KnownTypeParameters = GetTypeParameterNames(inheritor.Symbol, _cancellationToken),
+				TypeArguments = inheritor.TypeArguments,
+			};
+			inheritor.Comment.AddProblems(source);
+			AddConflicts(inheritor.Comment, source, names);
+			if (source.Content is not null)
+			{
+				return DocumentationInheritance.Copy(source.Content, target, names, inheritor.Content);
+			}
+
+			if (inheritor.IsRequested && !source.IsDocumented && source.Problems is null)
+			{
+				this.AddProblem(inheritor, $"{target.FullName} has no documentation.");
+			}
+
+			return null;
+		}
+
+		/// <summary>
+		/// Gets what a comment inherits from what its type or member derives from, overrides, or implements.
+		/// </summary>
+		/// <param name="inheritor">The comment that inherits, which problems and conflicts are added to.</param>
+		/// <returns>The parts to inherit, or <see langword="null"/> if there is nothing to inherit.</returns>
+		private XElement? InheritFromHierarchy(Inheritor inheritor)
+		{
+			bool isExplained = false;
+			foreach (OneOrListOf<ISymbol> rank in GetRanks(inheritor.Symbol, _cancellationToken))
+			{
+				List<(ISymbol Symbol, InheritableComment Comment)> sources = this.GetSources(inheritor, rank, ref isExplained);
+				if (sources.Count > 0)
+				{
+					return this.InheritFromSources(inheritor, sources);
+				}
+			}
+
+			if (inheritor.IsRequested && !isExplained)
+			{
+				this.AddProblem(inheritor, "nothing that it could inherit from has documentation.");
+			}
+
+			return null;
+		}
+
+		/// <summary>
+		/// Gets what a comment inherits from sources of the same rank.
+		/// </summary>
+		/// <param name="inheritor">The comment that inherits, which conflicts are added to.</param>
+		/// <param name="sources">The sources, of which there is at least one.</param>
+		/// <returns>The parts to inherit, or <see langword="null"/> if the sources disagree about them.</returns>
+		private XElement? InheritFromSources(Inheritor inheritor, List<(ISymbol Symbol, InheritableComment Comment)> sources)
+		{
+			XElement? inherited = null;
+			bool areEqual = true;
+			foreach ((ISymbol symbol, InheritableComment comment) in sources)
+			{
+				DocumentationInheritance.NameChanges names = GetRelatedNames(inheritor.Symbol, symbol, _cancellationToken);
+				AddConflicts(inheritor.Comment, comment, names);
+
+				// What the comment has itself is never inherited, so it makes no difference whether the sources agree about that.
+				XElement parts = comment.Content is null
+					? new XElement(inheritor.Content.Name)
+					: DocumentationInheritance.Copy(comment.Content, _crefs.GetTarget(symbol), names, inheritor.Content);
+				if (inherited is null)
+				{
+					inherited = parts;
+				}
+				else if (areEqual && DocumentationInheritance.AreEqual(inherited, parts))
+				{
+					DocumentationInheritance.AddSources(inherited, parts);
+				}
+				else
+				{
+					areEqual = false;
+				}
+			}
+
+			if (areEqual)
+			{
+				return inherited;
+			}
+
+			foreach ((ISymbol symbol, InheritableComment comment) in sources)
+			{
+				if (comment.Content is not null)
+				{
+					inheritor.Comment.AddConflict(
+						_crefs.GetTarget(symbol),
+						DocumentationInheritance.Copy(
+							comment.Content,
+							origin: null,
+							GetRelatedNames(inheritor.Symbol, symbol, _cancellationToken),
+							inheriting: null));
+				}
+			}
+
+			return null;
+		}
+
+		/// <summary>
+		/// Reads the comment of a type or a member to inherit from, and adds what it inherits itself.
+		/// </summary>
+		/// <param name="symbol">The type or the member, with its type arguments.</param>
+		/// <param name="compilation">The compilation of the comment that inherits.</param>
+		/// <returns>The comment.</returns>
+		private InheritableComment ReadSource(ISymbol symbol, CSharpCompilation compilation)
+		{
+			// What a package or .NET declares isn't in any compilation of the solution, so its crefs are looked up in this one.
+			if (_solution.GetProject(symbol.ContainingAssembly, _cancellationToken) is Project project
+				&& _compilations.TryGetValue(project.Id, out CSharpCompilation? declaring))
+			{
+				compilation = declaring;
+			}
+
+			InheritableComment comment = new();
+			ISymbol definition = symbol.OriginalDefinition;
+			DocumentationComment documentation = GetDocumentationComment(definition, _cancellationToken);
+			if (documentation is { Xml: not null, Content: null })
+			{
+				comment.AddProblem(
+					$"Nothing is inherited from {this.Describe(symbol)}, because the compiler ignores its documentation comment. "
+						+ "The XML of the comment isn't well-formed.");
+
+				return comment;
+			}
+
+			Dictionary<string, (string Name, bool IsTypeParameter)>? typeArguments = GetTypeArguments(symbol);
+			XElement? content = documentation.Content;
+			bool isImplicit = content is null || !DocumentationInheritance.HasDocumentation(content);
+			if (isImplicit)
+			{
+				// A member without documentation passes on that of what it overrides or implements. Nothing else does.
+				if (symbol is not (IMethodSymbol { MethodKind: not MethodKind.Constructor } or IPropertySymbol or IEventSymbol))
+				{
+					return comment;
+				}
+
+				content = new XElement("member", new XElement("inheritdoc"));
+			}
+			else
+			{
+				_crefs.Resolve(compilation, definition, content!);
+				if (typeArguments is not null)
+				{
+					content = DocumentationInheritance.Copy(
+						content!,
+						origin: null,
+						new DocumentationInheritance.NameChanges { TypeArguments = typeArguments },
+						inheriting: null);
+				}
+			}
+
+			this.ReplaceInheritdocs(new Inheritor(symbol, compilation, comment, content!, typeArguments, IsImplicit: isImplicit));
+			if (documentation.Xml is not null && IsIncludeMissing(definition, documentation.Xml, _cancellationToken))
+			{
+				comment.AddProblem(MISSING_INCLUDE);
+			}
+
+			if (DocumentationInheritance.HasDocumentation(content!))
+			{
+				comment.Content = content;
+			}
+
+			return comment;
+		}
+
+		/// <summary>
+		/// Replaces each element of a comment that stands for inherited documentation by that.
+		/// </summary>
+		/// <param name="inheritor">The comment.</param>
+		private void ReplaceInheritdocs(Inheritor inheritor)
+		{
+			// The first one wins if several have the same part, because what a comment has already inherited is its own for the next.
+			foreach (XElement inheritdoc in DocumentationInheritance.FindInheritdocs(inheritor.Content) ?? [])
+			{
+				DocumentationInheritance.MoveNodes(from: inheritdoc, before: inheritdoc);
+				DocumentationInheritance.Replace(
+					inheritdoc,
+					inheritdoc.Attribute("cref") is XAttribute cref
+						? this.InheritFromCref(inheritor, cref)
+						: this.InheritFromHierarchy(inheritor));
+			}
+		}
+	}
+
+	/// <summary>
+	/// Represents a comment with what it inherits, and with what came up while finding that out.
+	/// </summary>
+	private sealed class InheritableComment
+	{
+		/// <summary>
+		/// Gets the documentation that interfaces disagree about.
+		/// </summary>
+		/// <value>
+		/// Each interface or member of one with its whole comment, or <see langword="null"/> if there is no disagreement.
+		/// </value>
+		public List<(CrefTarget Source, XElement Content)>? Conflicts { get; private set; }
+
+		/// <summary>
+		/// Gets or sets the elements of the comment.
+		/// </summary>
+		/// <value>The element that contains them, or <see langword="null"/> if the comment says nothing.</value>
+		public XElement? Content { get; set; }
+
+		/// <summary>
+		/// Gets a value that indicates whether there is anything to inherit from this comment.
+		/// </summary>
+		/// <value>
+		/// <see langword="true"/> if there is, which includes documentation that interfaces disagree about; otherwise,
+		/// <see langword="false"/>.
+		/// </value>
+		public bool IsDocumented => this.Content is not null || this.Conflicts is not null;
+
+		/// <summary>
+		/// Gets the reasons that the comment doesn't have everything that it should inherit.
+		/// </summary>
+		/// <value>The problems, without repetitions, or <see langword="null"/> if there are none.</value>
+		public List<string>? Problems { get; private set; }
+
+		/// <summary>
+		/// Adds one side of a disagreement, unless it is already there.
+		/// </summary>
+		/// <param name="source">The interface or the member of one.</param>
+		/// <param name="content">Its comment.</param>
+		public void AddConflict(CrefTarget source, XElement content)
+		{
+			this.Conflicts ??= [];
+			foreach ((CrefTarget known, XElement knownContent) in this.Conflicts)
+			{
+				if (known == source && DocumentationInheritance.AreEqual(knownContent, content))
+				{
+					return;
+				}
+			}
+
+			this.Conflicts.Add((source, content));
+		}
+
+		/// <summary>
+		/// Adds a problem, unless it is already there.
+		/// </summary>
+		/// <param name="problem">The problem.</param>
+		public void AddProblem(string problem)
+		{
+			this.Problems ??= [];
+			if (!this.Problems.Contains(problem))
+			{
+				this.Problems.Add(problem);
+			}
+		}
+
+		/// <summary>
+		/// Adds the problems of another comment that this one inherits from.
+		/// </summary>
+		/// <param name="source">The other comment.</param>
+		public void AddProblems(InheritableComment source)
+		{
+			foreach (string problem in source.Problems ?? [])
+			{
+				this.AddProblem(problem);
+			}
+		}
+	}
+
+	/// <summary>
+	/// Represents a comment that inherits, while what it inherits is being added to it.
+	/// </summary>
+	/// <param name="Symbol">The type or the member that the comment belongs to, with its type arguments.</param>
+	/// <param name="Compilation">The compilation that declares it, or one that refers to it if no project does.</param>
+	/// <param name="Comment">What to add problems and conflicts to.</param>
+	/// <param name="Content">The elements of the comment.</param>
+	/// <param name="TypeArguments">
+	/// What the type parameters of the type stand for, or <see langword="null"/> if it has no type arguments.
+	/// </param>
+	/// <param name="IsImplicit">Whether nobody wrote that the type or the member inherits documentation.</param>
+	/// <param name="IsRequested">Whether the query is about this comment, and not only about one that inherits from it.</param>
+	private readonly record struct Inheritor(
+		ISymbol Symbol,
+		CSharpCompilation Compilation,
+		InheritableComment Comment,
+		XElement Content,
+		Dictionary<string, (string Name, bool IsTypeParameter)>? TypeArguments,
+		bool IsImplicit = false,
+		bool IsRequested = false);
+}

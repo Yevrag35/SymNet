@@ -8,11 +8,23 @@ namespace SymNet.Analysis;
 public static partial class SolutionQueries
 {
 	/// <summary>
-	/// Gets what the source says about a type or a member in its documentation comment.
+	/// The problem that <see cref="IsIncludeMissing"/> finds.
+	/// </summary>
+	private const string MISSING_INCLUDE =
+		"The documentation that an include refers to is missing, because its path selects something other than elements.";
+
+	/// <summary>
+	/// Gets what the documentation comment of a type or a member says, and what it inherits.
 	/// </summary>
 	/// <remarks>
-	/// Only the symbol's own comment is read, along with the files that it includes. If it says that it inherits documentation
-	/// from another symbol, the result says so too, but doesn't have that documentation.
+	/// <para>
+	/// A comment only inherits if it has an <c>inheritdoc</c> element, and what it says itself always stays. The result says which
+	/// type or member each inherited element was written for. If interfaces that are equally near disagree, nothing is inherited from
+	/// any of them, and the result has what each one says instead.
+	/// </para>
+	/// <para>
+	/// An <c>inheritdoc</c> element with a <c>path</c>, and one inside another element, isn't followed. The result lists it instead.
+	/// </para>
 	/// </remarks>
 	/// <param name="loaded">The solution that contains the symbol.</param>
 	/// <param name="symbolId">The identity of the type or the member.</param>
@@ -43,25 +55,45 @@ public static partial class SolutionQueries
 			type = type.ContainingType;
 		}
 
-		// The names in the text depend on everything that the whole answer refers to, so that comes before reading any of it.
 		DocumentationComment comment = GetDocumentationComment(symbol, cancellationToken);
 		DocumentationComment blockComment = block is null ? default : GetDocumentationComment(block, cancellationToken);
-		CrefResolver crefs = new(loaded, compilation, type, cancellationToken);
+		SymbolKeys keys = new(loaded, cancellationToken);
+		CrefResolver crefs = new(keys, compilation, type, cancellationToken);
 		if (comment.Content is not null)
 		{
-			crefs.Add(symbol, comment.Content);
+			crefs.Resolve(compilation, symbol, comment.Content);
 		}
 
 		if (blockComment.Content is not null)
 		{
-			crefs.Add(block!, blockComment.Content);
+			crefs.Resolve(compilation, block!, blockComment.Content);
 		}
 
+		InheritableComment? inheriting = null;
+		InheritableComment? blockInheriting = null;
+		if (HasInheritdoc(comment) || HasInheritdoc(blockComment))
+		{
+			InheritanceResolver inheritance = new(
+				loaded.Solution,
+				await GetReferencedCompilationsAsync(loaded.Solution, project, cancellationToken).ConfigureAwait(false),
+				keys,
+				crefs,
+				cancellationToken);
+			inheriting = comment.Content is null ? null : inheritance.Expand(symbol, compilation, comment.Content);
+			blockInheriting = blockComment.Content is null ? null : inheritance.Expand(block!, compilation, blockComment.Content);
+		}
+
+		// The names in the text depend on everything that the whole answer refers to, so that comes before reading any of it.
+		AddNamed(crefs, comment, inheriting);
+		AddNamed(crefs, blockComment, blockInheriting);
+		AddSources(crefs, inheriting);
+		AddSources(crefs, blockInheriting);
 		crefs.ChooseNames();
 		string typeId = type.GetDocumentationCommentId()!;
 		List<string>? problems = null;
 		DocumentationSections? documentation = ReadDocumentation(
 			comment,
+			inheriting,
 			typeId,
 			"The compiler ignores the documentation comment because its XML isn't well-formed. If this is a partial type or member, "
 				+ "one malformed part is enough for that.",
@@ -69,11 +101,18 @@ public static partial class SolutionQueries
 			cancellationToken);
 		DocumentationSections? blockDocumentation = ReadDocumentation(
 			blockComment,
+			blockInheriting,
 			typeId,
 			"The compiler ignores the documentation comment of the extension block around the member because its XML isn't "
 				+ "well-formed.",
 			ref problems,
 			cancellationToken);
+		List<InheritedDocumentation>? inherited = null;
+		AddInherited(ref inherited, inheriting, isExtensionBlock: false);
+		AddInherited(ref inherited, blockInheriting, isExtensionBlock: true);
+		List<ConflictingDocumentation>? conflicts = null;
+		AddConflicts(ref conflicts, inheriting, typeId, isExtensionBlock: false, ref problems);
+		AddConflicts(ref conflicts, blockInheriting, typeId, isExtensionBlock: true, ref problems);
 
 		// The freshness comes last, because reading an included file for the first time can show that the solution is outdated.
 		return new DocumentationResult(
@@ -81,11 +120,126 @@ public static partial class SolutionQueries
 			blockDocumentation,
 			crefs.GetReferences(),
 			crefs.Unresolved,
+			inherited,
+			conflicts,
 			problems,
 			includeXml ? GetXml(comment, cancellationToken) : null,
 			includeXml ? GetXml(blockComment, cancellationToken) : null,
 			loaded.Problems.Count,
 			loaded.Freshness);
+	}
+
+	/// <summary>
+	/// Adds the documentation that interfaces disagree about to that of an answer.
+	/// </summary>
+	/// <param name="conflicts">The list to add to, which is created for the first one.</param>
+	/// <param name="comment">The comment that would inherit it, or <see langword="null"/> if it inherits nothing.</param>
+	/// <param name="typeId">The documentation ID of the type that the answer is about.</param>
+	/// <param name="isExtensionBlock">Whether the comment is that of an extension block.</param>
+	/// <param name="problems">The list to add problems to, which is created for the first one.</param>
+	private static void AddConflicts(
+		ref List<ConflictingDocumentation>? conflicts,
+		InheritableComment? comment,
+		string typeId,
+		bool isExtensionBlock,
+		ref List<string>? problems)
+	{
+		if (comment?.Conflicts is null)
+		{
+			return;
+		}
+
+		// The names are final now. Sorting keeps the order of those that only differ in their type arguments.
+		foreach ((CrefTarget source, XElement content) in comment.Conflicts
+			.OrderBy(static conflict => conflict.Source.Name, StringComparer.Ordinal)
+			.ThenBy(static conflict => conflict.Source.DocumentationId, StringComparer.Ordinal)
+			.ThenBy(static conflict => conflict.Source.Id?.Project.ToString(), StringComparer.Ordinal)
+			.ThenBy(static conflict => conflict.Source.Id?.SourceFile, StringComparer.Ordinal))
+		{
+			if (DocumentationReader.Read(content, typeId, ref problems) is DocumentationSections documentation)
+			{
+				(conflicts ??= []).Add(new ConflictingDocumentation(
+					source.Name,
+					source.Id,
+					source.Id is null ? source.DocumentationId : null,
+					documentation,
+					isExtensionBlock));
+			}
+		}
+	}
+
+	/// <summary>
+	/// Adds where the inherited parts of a comment come from to an answer.
+	/// </summary>
+	/// <param name="inherited">The list to add to, which is created for the first one.</param>
+	/// <param name="comment">
+	/// The comment, whose sources already have the names to use, or <see langword="null"/> if it inherits nothing.
+	/// </param>
+	/// <param name="isExtensionBlock">Whether the comment is that of an extension block.</param>
+	private static void AddInherited(
+		ref List<InheritedDocumentation>? inherited,
+		InheritableComment? comment,
+		bool isExtensionBlock)
+	{
+		if (comment?.Content is null)
+		{
+			return;
+		}
+
+		foreach ((CrefTarget source, List<string> elements) in DocumentationInheritance.GetInherited(comment.Content) ?? [])
+		{
+			(inherited ??= []).Add(new InheritedDocumentation(
+				source.Name,
+				source.Id,
+				source.Id is null ? source.DocumentationId : null,
+				elements,
+				isExtensionBlock));
+		}
+	}
+
+	/// <summary>
+	/// Adds everything that a comment of an answer refers to.
+	/// </summary>
+	/// <param name="crefs">What to add it to.</param>
+	/// <param name="comment">The comment, with what it inherits.</param>
+	/// <param name="inheriting">What else is known about what it inherits, if it inherits anything.</param>
+	private static void AddNamed(CrefResolver crefs, DocumentationComment comment, InheritableComment? inheriting)
+	{
+		if (comment.Content is not null)
+		{
+			crefs.AddMentioned(comment.Content);
+		}
+
+		foreach ((_, XElement content) in inheriting?.Conflicts ?? [])
+		{
+			crefs.AddMentioned(content);
+		}
+	}
+
+	/// <summary>
+	/// Adds the types and members that the documentation of a comment comes from.
+	/// </summary>
+	/// <param name="crefs">What to add them to.</param>
+	/// <param name="comment">The comment, or <see langword="null"/> if it inherits nothing.</param>
+	private static void AddSources(CrefResolver crefs, InheritableComment? comment)
+	{
+		if (comment?.Content is null)
+		{
+			return;
+		}
+
+		foreach (XNode node in comment.Content.Nodes())
+		{
+			foreach (CrefTarget source in node.Annotations<CrefTarget>())
+			{
+				crefs.AddSource(source);
+			}
+		}
+
+		foreach ((CrefTarget source, _) in comment.Conflicts ?? [])
+		{
+			crefs.AddSource(source);
+		}
 	}
 
 	/// <summary>
@@ -183,6 +337,16 @@ public static partial class SolutionQueries
 	}
 
 	/// <summary>
+	/// Determines whether a comment inherits documentation.
+	/// </summary>
+	/// <param name="comment">The comment.</param>
+	/// <returns><see langword="true"/> if it has an element that says so; otherwise, <see langword="false"/>.</returns>
+	private static bool HasInheritdoc(DocumentationComment comment)
+	{
+		return comment.Content is not null && DocumentationInheritance.FindInheritdocs(comment.Content) is not null;
+	}
+
+	/// <summary>
 	/// Determines whether the compiler removed an include from a comment without putting anything in its place.
 	/// </summary>
 	/// <remarks>
@@ -213,6 +377,9 @@ public static partial class SolutionQueries
 	/// Reads a documentation comment.
 	/// </summary>
 	/// <param name="comment">The comment, whose crefs already have the names to use.</param>
+	/// <param name="inheriting">
+	/// What is known about what the comment inherits, or <see langword="null"/> if it inherits nothing.
+	/// </param>
 	/// <param name="typeId">The documentation ID of the type that the comment belongs to.</param>
 	/// <param name="malformedProblem">The problem to add if the compiler ignores the comment.</param>
 	/// <param name="problems">The list to add problems to, which is created for the first one.</param>
@@ -220,6 +387,7 @@ public static partial class SolutionQueries
 	/// <returns>The content of the comment, if there is any that the compiler doesn't ignore.</returns>
 	private static DocumentationSections? ReadDocumentation(
 		DocumentationComment comment,
+		InheritableComment? inheriting,
 		string typeId,
 		string malformedProblem,
 		ref List<string>? problems,
@@ -242,7 +410,13 @@ public static partial class SolutionQueries
 		if (IsIncludeMissing(comment.Symbol, comment.Xml, cancellationToken))
 		{
 			problems ??= [];
-			problems.Add("The documentation that an include refers to is missing, because its path selects something other than elements.");
+			problems.Add(MISSING_INCLUDE);
+		}
+
+		if (inheriting?.Problems is not null)
+		{
+			problems ??= [];
+			problems.AddRange(inheriting.Problems);
 		}
 
 		return documentation;
@@ -257,7 +431,8 @@ public static partial class SolutionQueries
 	/// </param>
 	/// <param name="Xml">The XML, or <see langword="null"/> if there is no comment.</param>
 	/// <param name="Content">
-	/// The elements of the XML, or <see langword="null"/> if there is no comment or the compiler ignores it.
+	/// The elements of the XML, or <see langword="null"/> if there is no comment or the compiler ignores it. Unlike
+	/// <paramref name="Xml"/>, they change when inherited documentation is added.
 	/// </param>
 	private readonly record struct DocumentationComment(ISymbol Symbol, string? Xml, XElement? Content);
 }

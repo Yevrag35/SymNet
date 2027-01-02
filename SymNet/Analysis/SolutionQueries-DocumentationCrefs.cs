@@ -135,7 +135,9 @@ public static partial class SolutionQueries
 	/// </para>
 	/// <para>
 	/// What a cref refers to becomes an annotation of its attribute, which is where <see cref="DocumentationReader"/> looks for
-	/// it. Add all comments of the answer first, and then call <see cref="ChooseNames"/>, before anything reads them.
+	/// it. <see cref="Resolve"/> only adds those, because a comment can turn out not to be a part of the answer. Call
+	/// <see cref="AddMentioned"/> and <see cref="AddSource"/> for everything that is, and then <see cref="ChooseNames"/>, before
+	/// anything reads it.
 	/// </para>
 	/// </remarks>
 	private sealed class CrefResolver
@@ -147,18 +149,18 @@ public static partial class SolutionQueries
 
 		private readonly List<(SymbolKey[] Keys, CrefTarget Target)> _ambiguous = [];
 		private readonly CancellationToken _cancellationToken;
-		private readonly CSharpCompilation _compilation;
 		private readonly INamedTypeSymbol _documentedType;
 		private readonly SymbolKeys _keys;
 		private readonly Dictionary<SymbolKey, CrefTarget> _targets = [];
 
-		// The order that the documentation mentions them in.
-		private readonly List<CrefTarget> _ordered = [];
+		// Everything that the answer names, in the order that it does, and whether the text of the documentation mentions it.
+		private readonly OrderedDictionary<CrefTarget, bool> _named = [];
+		private CSharpCompilation _compilation;
 		private SemanticModel? _model;
 		private List<string>? _unresolved;
 
 		/// <summary>
-		/// Gets the crefs that don't refer to anything.
+		/// Gets the crefs in the answer that don't refer to anything.
 		/// </summary>
 		/// <value>The crefs as they are written, without repetitions, or <see langword="null"/> if there are none.</value>
 		public IReadOnlyList<string>? Unresolved => _unresolved;
@@ -166,12 +168,12 @@ public static partial class SolutionQueries
 		/// <summary>
 		/// Initializes a new <see cref="CrefResolver"/> instance for an answer.
 		/// </summary>
-		/// <param name="loaded">The solution.</param>
-		/// <param name="compilation">The compilation that declares the documented symbol.</param>
-		/// <param name="documentedType">The type that the documentation belongs to, which isn't an extension block.</param>
+		/// <param name="keys">The identities of the symbols that the query knows.</param>
+		/// <param name="compilation">The compilation that declares the symbol that was asked about.</param>
+		/// <param name="documentedType">The type that the answer is about, which isn't an extension block.</param>
 		/// <param name="cancellationToken">The token that cancels the query.</param>
 		public CrefResolver(
-			LoadedSolution loaded,
+			SymbolKeys keys,
 			CSharpCompilation compilation,
 			INamedTypeSymbol documentedType,
 			CancellationToken cancellationToken)
@@ -179,15 +181,71 @@ public static partial class SolutionQueries
 			_cancellationToken = cancellationToken;
 			_compilation = compilation;
 			_documentedType = documentedType;
-			_keys = new SymbolKeys(loaded, cancellationToken);
+			_keys = keys;
+		}
+
+		/// <summary>
+		/// Gets a cref as its author wrote it.
+		/// </summary>
+		/// <param name="cref">The attribute, whose cref doesn't refer to anything.</param>
+		/// <returns>The text.</returns>
+		public static string GetWrittenText(XAttribute cref)
+		{
+			return cref.Value.StartsWith("!:", StringComparison.Ordinal) ? cref.Value[2..] : cref.Value;
+		}
+
+		/// <summary>
+		/// Adds everything that the crefs in a part of the answer refer to, in their order.
+		/// </summary>
+		/// <param name="comment">The comment, whose crefs are resolved. It has to be as the answer will have it.</param>
+		public void AddMentioned(XElement comment)
+		{
+			foreach (XElement element in comment.Descendants())
+			{
+				if (element.Attribute("cref") is not XAttribute cref)
+				{
+					continue;
+				}
+
+				if (cref.Annotation<CrefTarget>() is CrefTarget target)
+				{
+					// An exception inside another element is only a part of the text there.
+					if (element is not { Name.LocalName: "exception", Parent.Parent: null })
+					{
+						target.UseShortName();
+					}
+
+					_named[target] = true;
+				}
+				else if (cref.Annotation<UnresolvedCref>() is not null)
+				{
+					this.AddUnresolved(GetWrittenText(cref));
+				}
+			}
+		}
+
+		/// <summary>
+		/// Adds a type or a member that a part of the answer comes from.
+		/// </summary>
+		/// <remarks>
+		/// It gets a name that nothing else in the answer has, but isn't a reference unless the text mentions it too.
+		/// </remarks>
+		/// <param name="source">The type or the member.</param>
+		public void AddSource(CrefTarget source)
+		{
+			source.UseShortName();
+			_ = _named.TryAdd(source, false);
 		}
 
 		/// <summary>
 		/// Finds out what the crefs in a comment refer to.
 		/// </summary>
+		/// <param name="compilation">
+		/// The compilation that declares the documented symbol. If that is from a package or .NET, this is one that refers to it.
+		/// </param>
 		/// <param name="documented">The symbol that the comment belongs to, which can be an extension block.</param>
 		/// <param name="comment">The XML that the compiler created from the comment, with the included files.</param>
-		public void Add(ISymbol documented, XElement comment)
+		public void Resolve(CSharpCompilation compilation, ISymbol documented, XElement comment)
 		{
 			List<XAttribute>? crefs = null;
 			foreach (XElement element in comment.DescendantsAndSelf())
@@ -204,6 +262,13 @@ public static partial class SolutionQueries
 				return;
 			}
 
+			if (compilation != _compilation)
+			{
+				// Compilations can share a syntax tree, but not its semantic model.
+				_compilation = compilation;
+				_model = null;
+			}
+
 			(List<XmlAttributeSyntax> sources, List<XmlNodeSyntax> includes) = this.GetSources(documented);
 			OneOrListOf<ISymbol>[]? symbols = includes.Count > 0 && crefs.Count != sources.Count
 				? this.BindWithIncludes(documented, crefs, sources, includes)
@@ -215,17 +280,17 @@ public static partial class SolutionQueries
 		}
 
 		/// <summary>
-		/// Gives everything that the documentation refers to a name that nothing else in it has.
+		/// Gives everything that the answer names a name that nothing else in it has.
 		/// </summary>
 		public void ChooseNames()
 		{
-			if (_ordered.Count < 2)
+			if (_named.Count < 2)
 			{
 				return;
 			}
 
-			Dictionary<string, OneOrListOf<CrefTarget>> targetsByName = new(_ordered.Count, StringComparer.Ordinal);
-			foreach (CrefTarget target in _ordered)
+			Dictionary<string, OneOrListOf<CrefTarget>> targetsByName = new(_named.Count, StringComparer.Ordinal);
+			foreach (CrefTarget target in _named.Keys)
 			{
 				ref OneOrListOf<CrefTarget> targets = ref CollectionsMarshal.GetValueRefOrAddDefault(targetsByName, target.Name, out _);
 				targets = targets.Add(target);
@@ -249,9 +314,9 @@ public static partial class SolutionQueries
 		public IReadOnlyList<DocumentationReference>? GetReferences()
 		{
 			List<DocumentationReference>? references = null;
-			foreach (CrefTarget target in _ordered)
+			foreach ((CrefTarget target, bool isMentioned) in _named)
 			{
-				if (target.IsListed)
+				if (isMentioned && target.IsListed)
 				{
 					references ??= [];
 					references.Add(new DocumentationReference(target.Name, target.Id, target.Candidates));
@@ -259,6 +324,29 @@ public static partial class SolutionQueries
 			}
 
 			return references;
+		}
+
+		/// <summary>
+		/// Gets the instance that represents a type or a member, which all crefs to it share.
+		/// </summary>
+		/// <param name="symbol">The type or the member.</param>
+		/// <returns>The instance.</returns>
+		public CrefTarget GetTarget(ISymbol symbol)
+		{
+			SymbolKey key = _keys.Get(symbol);
+			if (!_targets.TryGetValue(key, out CrefTarget? target))
+			{
+				ISymbol definition = symbol.OriginalDefinition;
+				target = new CrefTarget(
+					definition,
+					key.DocumentationId,
+					GetAcceptedId(key, definition),
+					key.SourceFile ?? key.Project?.Path ?? definition.ContainingAssembly.Name,
+					_documentedType);
+				_targets.Add(key, target);
+			}
+
+			return target;
 		}
 
 		/// <summary>
@@ -611,9 +699,8 @@ public static partial class SolutionQueries
 				isInSolution |= id is not null;
 			}
 
-			CrefTarget target = new(symbols, isInSolution ? candidates : null, _documentedType);
+			CrefTarget target = new(symbols, candidates, isInSolution, _documentedType);
 			_ambiguous.Add((keys, target));
-			_ordered.Add(target);
 
 			return target;
 		}
@@ -685,42 +772,27 @@ public static partial class SolutionQueries
 		/// Gets the instance that represents what a cref refers to, which all crefs with the same meaning share.
 		/// </summary>
 		/// <param name="symbols">The definitions of everything that the cref can mean, of which there is at least one.</param>
-		/// <param name="isException">Whether the cref is the type of an exception, and not a part of a text.</param>
 		/// <returns>The instance.</returns>
-		private CrefTarget GetTarget(OneOrListOf<ISymbol> symbols, bool isException)
+		private CrefTarget GetTarget(OneOrListOf<ISymbol> symbols)
 		{
-			// Members of an interface with different type arguments can have the same definition.
-			Dictionary<SymbolKey, ISymbol> definitions = new(symbols.Count);
+			if (symbols.Count > 1)
+			{
+				// Members of an interface with different type arguments can have the same definition.
+				Dictionary<SymbolKey, ISymbol> definitions = new(symbols.Count);
+				foreach (ISymbol symbol in symbols)
+				{
+					_ = definitions.TryAdd(_keys.Get(symbol), symbol.OriginalDefinition);
+				}
+
+				if (definitions.Count > 1)
+				{
+					return this.GetAmbiguousTarget(definitions);
+				}
+			}
+
 			foreach (ISymbol symbol in symbols)
 			{
-				_ = definitions.TryAdd(_keys.Get(symbol), symbol.OriginalDefinition);
-			}
-
-			if (definitions.Count > 1)
-			{
-				return this.GetAmbiguousTarget(definitions);
-			}
-
-			foreach ((SymbolKey key, ISymbol symbol) in definitions)
-			{
-				if (!_targets.TryGetValue(key, out CrefTarget? target))
-				{
-					target = new CrefTarget(
-						symbol,
-						GetAcceptedId(key, symbol),
-						key.SourceFile ?? key.Project?.Path ?? symbol.ContainingAssembly.Name,
-						_documentedType,
-						isException);
-					_targets.Add(key, target);
-					_ordered.Add(target);
-				}
-
-				if (!isException)
-				{
-					target.UseShortName();
-				}
-
-				return target;
+				return this.GetTarget(symbol);
 			}
 
 			throw new UnreachableException();
@@ -766,7 +838,9 @@ public static partial class SolutionQueries
 		/// Connects a cref in the XML with what it refers to.
 		/// </summary>
 		/// <param name="documented">The symbol that the comment belongs to.</param>
-		/// <param name="cref">The attribute, which gets an annotation unless the cref doesn't refer to a type or a member.</param>
+		/// <param name="cref">
+		/// The attribute, which gets an annotation unless the cref is about something else, such as a namespace.
+		/// </param>
 		/// <param name="symbols">Everything that the cref can mean, or nothing if only its ID can tell.</param>
 		private void SetTarget(ISymbol documented, XAttribute cref, OneOrListOf<ISymbol> symbols)
 		{
@@ -777,7 +851,7 @@ public static partial class SolutionQueries
 				{
 					if (id.Length > 2 && !IsTypeParameter(documented, id[2..]))
 					{
-						this.AddUnresolved(id[2..]);
+						cref.AddAnnotation(UnresolvedCref.Instance);
 					}
 
 					return;
@@ -792,15 +866,36 @@ public static partial class SolutionQueries
 				symbols = FindById(_compilation, id);
 				if (symbols.Count == 0)
 				{
-					this.AddUnresolved(id);
+					// The compiler of a package did resolve the cref. The project just doesn't refer to what it means.
+					if (!documented.DeclaringSyntaxReferences.IsEmpty)
+					{
+						cref.AddAnnotation(UnresolvedCref.Instance);
+					}
 
 					return;
 				}
 			}
 
-			// An exception inside another element is only a part of the text there.
-			bool isException = cref.Parent is { Name.LocalName: "exception", Parent.Parent: null };
-			cref.AddAnnotation(this.GetTarget(symbols, isException));
+			cref.AddAnnotation(this.GetTarget(symbols));
+		}
+
+		/// <summary>
+		/// Represents the annotation of a cref that doesn't refer to anything.
+		/// </summary>
+		private sealed class UnresolvedCref
+		{
+			/// <summary>
+			/// Gets the only instance, because the attribute says everything else.
+			/// </summary>
+			/// <value>The instance.</value>
+			public static UnresolvedCref Instance { get; } = new();
+
+			/// <summary>
+			/// Initializes a new <see cref="UnresolvedCref"/> instance.
+			/// </summary>
+			private UnresolvedCref()
+			{
+			}
 		}
 	}
 }

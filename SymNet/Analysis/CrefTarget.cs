@@ -5,12 +5,13 @@ using SymNet.Buffers;
 namespace SymNet.Analysis;
 
 /// <summary>
-/// Represents what a cref in a documentation comment refers to, and how the text of one answer names it.
+/// Represents a type or a member that the documentation in one answer refers to or comes from, and how the answer names it.
 /// </summary>
 /// <remarks>
 /// <para>
-/// Every cref to the same symbol in an answer shares one instance, so the symbol has the same name everywhere. The names are
-/// only final after <see cref="Distinguish"/> was called for all instances that would have the same one.
+/// Every cref to the same symbol in an answer shares one instance, so the symbol has the same name everywhere, and two crefs mean
+/// the same if they have the same instance. The names are only final after <see cref="Distinguish"/> was called for all instances
+/// that would have the same one.
 /// </para>
 /// <para>
 /// An instance refers to symbols, so it must not become part of a result.
@@ -48,17 +49,22 @@ internal sealed class CrefTarget
 	private readonly INamedTypeSymbol _documentedType;
 	private readonly string _place;
 	private readonly string? _sharedName;
-	private readonly ISymbol? _symbol;
+	private string? _name;
 	private NameParts _parts;
 
 	/// <summary>
 	/// Gets everything that the cref can mean.
 	/// </summary>
 	/// <value>
-	/// The candidates in a fixed order, or <see langword="null"/> if the cref isn't ambiguous or the solution declares none of
-	/// them.
+	/// The candidates in a fixed order, or <see langword="null"/> if the cref isn't ambiguous.
 	/// </value>
 	public IReadOnlyList<ReferenceCandidate>? Candidates { get; }
+
+	/// <summary>
+	/// Gets the documentation comment ID of the symbol.
+	/// </summary>
+	/// <value>The ID, which is empty if the cref is ambiguous.</value>
+	public string DocumentationId { get; } = "";
 
 	/// <summary>
 	/// Gets the name that says which type this is without any context.
@@ -81,51 +87,65 @@ internal sealed class CrefTarget
 	/// Gets a value that indicates whether the compiler had several symbols to choose from.
 	/// </summary>
 	/// <value><see langword="true"/> if it did; otherwise, <see langword="false"/>.</value>
-	public bool IsAmbiguous => _symbol is null;
+	[MemberNotNullWhen(false, nameof(Symbol))]
+	[MemberNotNullWhen(true, nameof(Candidates))]
+	public bool IsAmbiguous => this.Symbol is null;
 
 	/// <summary>
-	/// Gets a value that indicates whether the answer lists this as a reference.
+	/// Gets a value that indicates whether the answer lists this as a reference if its text mentions it.
 	/// </summary>
 	/// <value>
 	/// <see langword="true"/> if there is an ID that a tool accepts; otherwise, <see langword="false"/>.
 	/// </value>
-	public bool IsListed => this.Id is not null || this.Candidates is not null;
+	public bool IsListed { get; }
 
 	/// <summary>
 	/// Gets the name that the text uses.
 	/// </summary>
 	/// <value>
-	/// The short name with whatever it needs to be different from the others, or the full name if only exceptions have it.
+	/// The short name with whatever it needs to be different from the others, or the full name if <see cref="UseShortName"/> wasn't
+	/// called.
 	/// </value>
-	public string Name { get; private set; }
+	public string Name => _name ??= this.GetName(_parts);
+
+	/// <summary>
+	/// Gets the symbol that the cref refers to.
+	/// </summary>
+	/// <value>
+	/// The definition of the type or the member, as one of the projects sees it, or <see langword="null"/> if the cref is ambiguous.
+	/// </value>
+	public ISymbol? Symbol { get; }
 
 	/// <summary>
 	/// Initializes a new <see cref="CrefTarget"/> instance for a cref with one meaning.
 	/// </summary>
 	/// <param name="symbol">The definition of the type or the member.</param>
+	/// <param name="documentationId">The documentation comment ID of <paramref name="symbol"/>.</param>
 	/// <param name="id">The identity, if the symbol is written in the source of the solution.</param>
 	/// <param name="place">The file, the project, or the assembly that tells it apart from one with the same ID.</param>
-	/// <param name="documentedType">The type that the comment belongs to, whose members are named without it.</param>
-	/// <param name="isException">Whether this is only known to be the type of an exception, which has its full name.</param>
-	public CrefTarget(ISymbol symbol, SymbolIdentity? id, string place, INamedTypeSymbol documentedType, bool isException)
+	/// <param name="documentedType">The type that the answer is about, whose members are named without it.</param>
+	public CrefTarget(ISymbol symbol, string documentationId, SymbolIdentity? id, string place, INamedTypeSymbol documentedType)
 	{
 		_documentedType = documentedType;
-		_parts = isException ? NameParts.Parameters | NameParts.Namespace : NameParts.None;
+		_parts = NameParts.Parameters | NameParts.Namespace;
 		_place = place;
-		_symbol = symbol;
+		this.DocumentationId = documentationId;
 		this.Id = id;
-		this.Name = this.GetName(_parts);
+		this.IsListed = id is not null;
+		this.Symbol = symbol;
 	}
 
 	/// <summary>
 	/// Initializes a new <see cref="CrefTarget"/> instance for an ambiguous cref.
 	/// </summary>
 	/// <param name="symbols">The definitions of the types or members that it can mean.</param>
-	/// <param name="candidates">The same ones as they appear in results, or <see langword="null"/> to leave them out.</param>
-	/// <param name="documentedType">The type that the comment belongs to, whose members are named without it.</param>
+	/// <param name="candidates">The same ones as they appear in results.</param>
+	/// <param name="isListed">Whether the solution declares any of them.</param>
+	/// <param name="documentedType">The type that the answer is about, whose members are named without it.</param>
 	public CrefTarget(
 		ReadOnlySpan<ISymbol> symbols,
-		IReadOnlyList<ReferenceCandidate>? candidates,
+		IReadOnlyList<ReferenceCandidate> candidates,
+		bool isListed,
 		INamedTypeSymbol documentedType)
 	{
 		_documentedType = documentedType;
@@ -142,7 +162,7 @@ internal sealed class CrefTarget
 		}
 
 		this.Candidates = candidates;
-		this.Name = _sharedName;
+		this.IsListed = isListed;
 	}
 
 	/// <summary>
@@ -178,7 +198,7 @@ internal sealed class CrefTarget
 				foreach (CrefTarget target in targets)
 				{
 					target._parts |= addition;
-					target.Name = target.GetName(target._parts);
+					target._name = null;
 				}
 
 				return;
@@ -187,7 +207,7 @@ internal sealed class CrefTarget
 	}
 
 	/// <summary>
-	/// Makes the short name the one to use, because a text names this and not only the type of an exception.
+	/// Makes the short name the one to use, because the answer names this as something other than the type of an exception.
 	/// </summary>
 	/// <remarks>
 	/// Call this before <see cref="Distinguish"/>.
@@ -196,8 +216,8 @@ internal sealed class CrefTarget
 	{
 		if (_parts != NameParts.None)
 		{
+			_name = null;
 			_parts = NameParts.None;
-			this.Name = this.GetName(NameParts.None);
 		}
 	}
 
@@ -373,9 +393,9 @@ internal sealed class CrefTarget
 	/// <returns>The name, or the one that the candidates share if the cref is ambiguous.</returns>
 	private string GetName(NameParts parts)
 	{
-		return _symbol is null
+		return this.Symbol is null
 			? _sharedName!
-			: Format(_symbol, parts, _documentedType, (parts & NameParts.Place) != 0 ? _place : null);
+			: Format(this.Symbol, parts, _documentedType, (parts & NameParts.Place) != 0 ? _place : null);
 	}
 
 	/// <summary>

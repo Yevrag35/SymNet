@@ -30,8 +30,8 @@ namespace SymNet.Analysis;
 /// <param name="Example">The example of how to use the type or the member.</param>
 /// <param name="SeeAlso">The names, addresses, or texts of what the comment refers to as related.</param>
 /// <param name="Other">
-/// The elements that have no field here, and text outside every element, in the order that they are written in. This is also
-/// where elements are that refer to documentation in another place, such as <c>inheritdoc</c> and <c>include</c>.
+/// The elements that have no field here, and text outside every element, in the order that they are written in. This is also where
+/// each <c>inheritdoc</c> is that stands for a part of another comment, because it has a <c>path</c> or is inside another element.
 /// </param>
 public sealed record DocumentationSections(
 	string? Summary,

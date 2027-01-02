@@ -42,6 +42,65 @@ internal struct DocumentationReader
 	}
 
 	/// <summary>
+	/// Appends text with a single space in place of each sequence of whitespace, and with none at the start of a line.
+	/// </summary>
+	/// <param name="text">The text to append to.</param>
+	/// <param name="value">The characters to append.</param>
+	/// <param name="start">
+	/// The position in <paramref name="text"/> where the current content starts, or a negative number to keep a space there.
+	/// </param>
+	public static void AppendCollapsed(ref SpanStringBuilder text, scoped ReadOnlySpan<char> value, int start)
+	{
+		while (true)
+		{
+			int end = value.IndexOfAny(' ', '\n', '\t');
+			if (end < 0)
+			{
+				text.Append(value);
+
+				return;
+			}
+
+			text.Append(value[..end]);
+			if (text.Length > start && text.AsSpan() is not [.., ' ' or '\n'])
+			{
+				text.Append(' ');
+			}
+
+			value = value[end..];
+			int next = value.IndexOfAnyExcept(' ', '\n', '\t');
+			if (next < 0)
+			{
+				return;
+			}
+
+			value = value[next..];
+		}
+	}
+
+	/// <summary>
+	/// Gets the name of the type of an exception.
+	/// </summary>
+	/// <param name="cref">The attribute that refers to the type.</param>
+	/// <returns>The name with its namespace, or the cref as it is written if it doesn't refer to anything.</returns>
+	public static string GetExceptionType(XAttribute cref)
+	{
+		return cref.Annotation<CrefTarget>()?.FullName ?? (cref.Value is [_, ':', _, ..] id ? id[2..] : cref.Value);
+	}
+
+	/// <summary>
+	/// Determines whether an element has anything in it that could become text.
+	/// </summary>
+	/// <param name="element">The element.</param>
+	/// <returns>
+	/// <see langword="false"/> if it is empty or only has whitespace; otherwise, <see langword="true"/>.
+	/// </returns>
+	public static bool HasContent(XElement element)
+	{
+		return element.HasElements || !string.IsNullOrWhiteSpace(element.Value);
+	}
+
+	/// <summary>
 	/// Determines whether the compiler ignores a comment because its XML is malformed.
 	/// </summary>
 	/// <param name="xml">What the compiler created from the comment, which isn't empty.</param>
@@ -50,6 +109,17 @@ internal struct DocumentationReader
 	{
 		// All that the compiler returns for a malformed comment is an XML comment with a message, which can be translated.
 		return !xml.StartsWith("<member", StringComparison.Ordinal);
+	}
+
+	/// <summary>
+	/// Determines whether an element is a part of a text, and not a section of a comment.
+	/// </summary>
+	/// <param name="name">The name of the element.</param>
+	/// <returns><see langword="true"/> if it is a part of a text; otherwise, <see langword="false"/>.</returns>
+	public static bool IsPartOfText(string name)
+	{
+		return name is "a" or "b" or "br" or "c" or "code" or "em" or "i" or "list" or "para" or "paramref" or "see" or "strong"
+			or "typeparamref" or "u";
 	}
 
 	/// <summary>
@@ -144,41 +214,6 @@ internal struct DocumentationReader
 		AppendRepeated(ref text, ' ', place.Indent);
 		AppendRepeated(ref text, '`', fence);
 		BreakLine(ref text, place);
-	}
-
-	/// <summary>
-	/// Appends text with a single space in place of each sequence of whitespace, and with none at the start of a line.
-	/// </summary>
-	/// <param name="text">The text to append to.</param>
-	/// <param name="value">The characters to append.</param>
-	/// <param name="start">The position in <paramref name="text"/> where the current content starts.</param>
-	private static void AppendCollapsed(ref SpanStringBuilder text, scoped ReadOnlySpan<char> value, int start)
-	{
-		while (true)
-		{
-			int end = value.IndexOfAny(' ', '\n', '\t');
-			if (end < 0)
-			{
-				text.Append(value);
-
-				return;
-			}
-
-			text.Append(value[..end]);
-			if (text.Length > start && text.AsSpan() is not [.., ' ' or '\n'])
-			{
-				text.Append(' ');
-			}
-
-			value = value[end..];
-			int next = value.IndexOfAnyExcept(' ', '\n', '\t');
-			if (next < 0)
-			{
-				return;
-			}
-
-			value = value[next..];
-		}
 	}
 
 	/// <summary>
@@ -330,39 +365,6 @@ internal struct DocumentationReader
 		return attribute.Annotation<CrefTarget>() is CrefTarget target && (target.IsListed || target.IsAmbiguous)
 			? target.Name
 			: attribute.Value;
-	}
-
-	/// <summary>
-	/// Gets the name of the type of an exception.
-	/// </summary>
-	/// <param name="cref">The attribute that refers to the type.</param>
-	/// <returns>The name with its namespace, or the cref as it is written if it doesn't refer to anything.</returns>
-	private static string GetExceptionType(XAttribute cref)
-	{
-		return cref.Annotation<CrefTarget>()?.FullName ?? (cref.Value is [_, ':', _, ..] id ? id[2..] : cref.Value);
-	}
-
-	/// <summary>
-	/// Determines whether an element has anything in it that could become text.
-	/// </summary>
-	/// <param name="element">The element.</param>
-	/// <returns>
-	/// <see langword="false"/> if it is empty or only has whitespace; otherwise, <see langword="true"/>.
-	/// </returns>
-	private static bool HasContent(XElement element)
-	{
-		return element.HasElements || !string.IsNullOrWhiteSpace(element.Value);
-	}
-
-	/// <summary>
-	/// Determines whether an element is a part of a text, and not a section of a comment.
-	/// </summary>
-	/// <param name="name">The name of the element.</param>
-	/// <returns><see langword="true"/> if it is a part of a text; otherwise, <see langword="false"/>.</returns>
-	private static bool IsPartOfText(string name)
-	{
-		return name is "a" or "b" or "br" or "c" or "code" or "em" or "i" or "list" or "para" or "paramref" or "see" or "strong"
-			or "typeparamref" or "u";
 	}
 
 	/// <summary>

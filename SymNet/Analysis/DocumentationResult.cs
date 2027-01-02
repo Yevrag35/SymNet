@@ -1,7 +1,8 @@
 namespace SymNet.Analysis;
 
 /// <summary>
-/// Represents what a type's or a member's own documentation comment says, including the files that it includes.
+/// Represents what the documentation comment of a type or a member says, including the files that it includes and the
+/// documentation that it inherits.
 /// </summary>
 /// <param name="Documentation">
 /// The content of the comment, or <see langword="null"/> if there is no comment, it has no content, or the compiler ignores
@@ -14,20 +15,28 @@ namespace SymNet.Analysis;
 /// </param>
 /// <param name="References">
 /// The types and members of the solution that the documentation refers to, in the order that it mentions them in, or
-/// <see langword="null"/> if there are none. Each is listed once. Those of .NET and packages are left out, and so are members
-/// that the compiler adds, because no query accepts them.
+/// <see langword="null"/> if there are none. That includes what <paramref name="ConflictingDocumentation"/> refers to. Each is
+/// listed once. Those of .NET and packages are left out, and so are members that the compiler adds, because no query accepts them.
 /// </param>
 /// <param name="UnresolvedReferences">
 /// The references that the compiler can't resolve, which is usually a mistake in the documentation, or <see langword="null"/> if
 /// there are none. They are as the author wrote them.
 /// </param>
+/// <param name="InheritedFrom">
+/// The types and members that inherited parts of the documentation were written for, or <see langword="null"/> if nothing is
+/// inherited.
+/// </param>
+/// <param name="ConflictingDocumentation">
+/// What each of several interfaces, or members of them, says if they are equally near but disagree, or <see langword="null"/> if none
+/// do. They are ordered by their names. Nothing of this is in <paramref name="Documentation"/>.
+/// </param>
 /// <param name="Problems">
-/// The reasons that documentation is missing although it is in the source, such as malformed XML or a file that can't be
-/// included, or <see langword="null"/> if there are none.
+/// The reasons that documentation is missing, such as malformed XML, a file that can't be included, or nothing to inherit from, or
+/// <see langword="null"/> if there are none.
 /// </param>
 /// <param name="Xml">
-/// The XML that the compiler created from the comment, or the source text of the comment if the compiler ignores it. It is
-/// <see langword="null"/> if it wasn't requested or there is no comment.
+/// The XML that the compiler created from the comment, before anything is inherited, or the source text of the comment if the
+/// compiler ignores it. It is <see langword="null"/> if it wasn't requested or there is no comment.
 /// </param>
 /// <param name="ExtensionBlockXml">
 /// The same as <paramref name="Xml"/>, but for the comment on the extension block that declares the member.
@@ -45,6 +54,8 @@ public sealed record DocumentationResult(
 	DocumentationSections? ExtensionBlock,
 	IReadOnlyList<DocumentationReference>? References,
 	IReadOnlyList<string>? UnresolvedReferences,
+	IReadOnlyList<InheritedDocumentation>? InheritedFrom,
+	IReadOnlyList<ConflictingDocumentation>? ConflictingDocumentation,
 	IReadOnlyList<string>? Problems,
 	string? Xml,
 	string? ExtensionBlockXml,

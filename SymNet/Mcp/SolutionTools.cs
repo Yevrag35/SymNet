@@ -24,8 +24,8 @@ public sealed partial class SolutionTools
 		SymNet answers questions about one .NET solution from the C# compiler's own view of the code. Prefer it to text
 		search for finding types, members, interface implementations, derived classes, and references. Start with
 		find_types, or with find_members when you know the name of a member but not its type, then pass the id of a result
-		to the other tools. get_documentation returns what the author wrote about a type or a member, with the ids of what that
-		refers to, so there is no need to open its file for that.
+		to the other tools. get_documentation returns what the author wrote about a type or a member, including what it inherits,
+		with the ids of what that refers to, so there is no need to open its file for that.
 		Results describe the source as it was when the solution was last loaded. It is never reloaded without a call to
 		reload_solution, which loads the current files. Every answer has a freshness when it can be outdated: Stale means that
 		files the solution was loaded from have changed, PossiblyStale that files have changed that might belong to it, such
@@ -199,7 +199,7 @@ public sealed partial class SolutionTools
 	}
 
 	/// <summary>
-	/// Gets what the source says about a type or a member in its documentation comment.
+	/// Gets what the documentation comment of a type or a member says, and what it inherits.
 	/// </summary>
 	/// <param name="symbolId">The identity of the type or the member.</param>
 	/// <param name="includeXml">
@@ -214,19 +214,25 @@ public sealed partial class SolutionTools
 	[McpServerTool(Name = "get_documentation", ReadOnly = true, OpenWorld = false)]
 	[Description("""
 		Gets the XML documentation comment of a type or a member as plain text, divided into summary, remarks, parameters,
-		exceptions, safety, and so on. Only what the author wrote is there, so an answer without documentation means that
-		there is no comment, or an empty one, unless problems says that the compiler ignores it. For a member of an extension
-		block, extensionBlock has the comment of the block, which describes the receiver. other has custom elements and text
-		outside every element. Documentation that the comment includes from an XML file is part of the answer, and problems
-		says if it couldn't be included.
+		exceptions, safety, and so on. An answer without documentation means that there is no comment, or an empty one, unless
+		problems or conflictingDocumentation says something else. For a member of an extension block, extensionBlock has the
+		comment of the block, which describes the receiver. other has custom elements and text outside every element.
+		Documentation that the comment includes from an XML file is part of the answer, and problems says if it couldn't be
+		included.
+		If the comment has an inheritdoc, the answer has what that stands for, with the parameter names and type arguments of the
+		type or member that you asked about. inheritedFrom lists the types and members that the text was written for, each with
+		the elements that come from it. One without an id is from .NET or a NuGet package. Everything else is from the comment
+		itself, which always wins: if it has remarks of its own, the inherited ones are left out. When several interfaces could
+		be meant and disagree, nothing is inherited from them, and conflictingDocumentation has what each one says. Don't treat
+		any of those as the contract without looking at the code. problems says why an inheritdoc adds nothing.
 		references lists the types and members of the solution that the text names, each with an id that the other tools accept
 		unchanged. If a name is ambiguous, it has candidates instead of an id, because nothing says which one the author meant.
 		What .NET and NuGet packages declare, and members that the compiler adds, are only named in the text and never listed.
 		unresolvedReferences has names that the compiler can't resolve. They are usually mistakes in the comment, so don't
 		search for them.
-		Inherited documentation isn't part of it. An inheritdoc in other means that the comment inherits. If it has a cref, look
-		that name up in references for the id to ask about next. Otherwise, relatedMembers from find_references lists what the
-		member overrides or implements.
+		An inheritdoc in other isn't followed, because it has a path or is inside another element. Look its cref up in references
+		for the id to ask about next. A member without a comment inherits nothing here, but relatedMembers from find_references
+		lists what it overrides or implements.
 		Documentation says what the author intended, and the code can differ from it.
 		""")]
 	public Task<DocumentationResult> GetDocumentationAsync(
